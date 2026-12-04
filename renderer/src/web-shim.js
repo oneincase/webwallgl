@@ -1838,6 +1838,7 @@
             /* 忽略 */
           }
           postFrameMsg(now);
+          flushCaptures();
         });
         rafMap[idNative] = { kind: "native", id: idNative };
         return idNative;
@@ -1882,6 +1883,7 @@
           /* 忽略 */
         }
         postFrameMsg(now);
+        flushCaptures();
       };
       rafMap[id] = { kind: "native", id: origRaf(step) };
       return id;
@@ -1905,6 +1907,106 @@
   }
 
   installRafThrottle();
+
+  // ── 抓帧（宿主请求；严格沙箱下唯一能拿到像素的通道）──────────────────────
+  // 父页读不到本 iframe 的 canvas（不透明源），像素只能在本文档内取：
+  //   · 宿主发 {__we:1, op:"capture", id, maxWidth}；
+  //   · 在**作者画完的同一拍**（rAF 交付末尾，见 flushCaptures 的调用点）读
+  //     可见面积最大的 canvas —— WebGL 的 drawing buffer 在合成后就被清空，
+  //     只有这一刻 toDataURL 才有内容；
+  //   · 页面不跑 rAF（纯 CSS / 静态 2D）时 350ms 兜底直接取：2D canvas 的内容
+  //     跨帧仍在。
+  // 只取一块画布：整页单画布是语料主流（见本文件末尾「整页画布自适配」），
+  // 多画布合成会把叠层顺序与透明混合算错，不如取主舞台。
+  var captureQueue = [];
+
+  function captureTarget() {
+    var doc = w.document;
+    if (!doc) return null;
+    var list = doc.getElementsByTagName("canvas");
+    var best = null;
+    var bestArea = 0;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c || !c.width || !c.height) continue;
+      var r = c.getBoundingClientRect();
+      if (!(r.width > 0) || !(r.height > 0)) continue;
+      var area = r.width * r.height;
+      if (area > bestArea) {
+        best = c;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
+  function captureRequest(req) {
+    if (req.done) return;
+    req.done = true;
+    var c = captureTarget();
+    if (!c) {
+      req.reply({ dataUrl: null, reason: "no-canvas" });
+      return;
+    }
+    var url;
+    try {
+      var limit = req.maxWidth > 0 ? req.maxWidth : 0;
+      if (!limit || c.width <= limit) {
+        url = c.toDataURL("image/jpeg", 0.85);
+      } else {
+        var off = w.document.createElement("canvas");
+        off.width = limit;
+        off.height = Math.max(1, Math.round(c.height * (limit / c.width)));
+        var ctx = off.getContext("2d");
+        if (!ctx) {
+          url = c.toDataURL("image/jpeg", 0.85);
+        } else {
+          ctx.drawImage(c, 0, 0, off.width, off.height);
+          url = off.toDataURL("image/jpeg", 0.85);
+        }
+      }
+    } catch (_) {
+      // 跨源内容污染画布时 toDataURL 抛 SecurityError —— 明确回因，宿主回落海报
+      req.reply({ dataUrl: null, reason: "tainted" });
+      return;
+    }
+    req.reply({ dataUrl: url || null, reason: url ? null : "empty" });
+  }
+
+  function flushCaptures() {
+    if (!captureQueue.length) return;
+    var batch = captureQueue;
+    captureQueue = [];
+    for (var i = 0; i < batch.length; i++) {
+      try {
+        captureRequest(batch[i]);
+      } catch (_) {
+        batch[i].done = true;
+        batch[i].reply({ dataUrl: null, reason: "error" });
+      }
+    }
+  }
+
+  function enqueueCapture(d, ev) {
+    var reply = function (payload) {
+      try {
+        if (ev.source && ev.source.postMessage) {
+          ev.source.postMessage(
+            { __we: 1, op: "we-capture", id: d.id, dataUrl: payload.dataUrl, reason: payload.reason },
+            "*",
+          );
+        }
+      } catch (_) {
+        /* 父页已拆 */
+      }
+    };
+    var req = { maxWidth: Number(d.maxWidth) || 0, reply: reply, done: false };
+    captureQueue.push(req);
+    // 兜底：页面不跑 rAF 时没人调用 flushCaptures（静态页 / 只画一次的 2D 画布）
+    w.setTimeout(function () {
+      captureRequest(req);
+    }, 350);
+  }
 
   // ── 宿主控制通道（postMessage）──────────────────────────────────────────
   // 常规宿主与本 iframe 同源，直接读 contentWindow.__weXxx 调用（上面那批全局）。
@@ -1964,6 +2066,9 @@
               for (var ai = 0; ai < d.a.length; ai++) arr[ai] = (Number(d.a[ai]) || 0) / 255;
               w.__wePushAudio(arr);
             }
+            break;
+          case "capture":
+            enqueueCapture(d, ev);
             break;
           case "media":
             if (w.__wePushMedia && d.ev) w.__wePushMedia(d.ev);

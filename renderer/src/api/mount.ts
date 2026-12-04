@@ -21,7 +21,7 @@ import type { WallpaperConfig, WallpaperFit } from "../types";
 import { normalizeQuality, normalizeVideoTexScale } from "../quality";
 import { normalizeOcclusionConfig, occlusionFpsCap } from "../occlusion";
 import type { QualityOptions, ResolvedQuality } from "./types";
-import { weShimCall, weShimSend } from "../web";
+import { captureCanvasDataUrl, captureWebFrame, weShimCall, weShimSend } from "../web";
 import { sniffMediaType, workshopIdFromSourceKey } from "./source";
 import { mediaColor } from "./media-source";
 import type {
@@ -628,6 +628,18 @@ export function createScene(
     },
     getProperties() {
       return { ...(rt.liveUserProps ?? {}) } as Record<string, PropertyValue>;
+    },
+
+    // 抓帧：网页壁纸的画面在 sandbox iframe 里，父页读不到它的 canvas ——
+    // 走 shim 在壁纸文档内取像（见 web.ts::captureWebFrame）；场景/画布直接读
+    // 自己的 canvas。返回 null 表示「这一类壁纸没有可取的位图」或抓帧失败，
+    // 调用方回落作者预览图即可，不要当故障。
+    captureAsync(maxWidth?: number) {
+      if (rt.cfg?.type === "web") return captureWebFrame(rt, maxWidth ?? 0);
+      const src = rt.canvas as HTMLCanvasElement | undefined;
+      return Promise.resolve(
+        src && src.width && src.height ? captureCanvasDataUrl(src, maxWidth ?? 0) : null,
+      );
     },
 
     // 宿主频谱源。只存引用，实际每帧拉取在 scene-mount 的渲染循环里。

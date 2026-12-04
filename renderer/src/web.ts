@@ -126,6 +126,88 @@ function postToShim(rt: Runtime, op: string, payload: Record<string, unknown>) {
   }
 }
 
+type PendingWebCapture = { resolve: (v: string | null) => void; timer: number };
+let webCaptureSeq = 0;
+
+/**
+ * 把一块 canvas 转成 JPEG dataURL（超过 maxWidth 时等比缩小）。
+ *
+ * 场景（preserveDrawingBuffer:true）与 legacy 同源网页壁纸共用；画布被跨源内容
+ * 污染时 toDataURL 抛 SecurityError，返回 null 由调用方回落。
+ */
+export function captureCanvasDataUrl(src: HTMLCanvasElement, maxWidth = 0): string | null {
+  try {
+    const limit = maxWidth > 0 ? maxWidth : 0;
+    if (!limit || src.width <= limit) return src.toDataURL("image/jpeg", 0.85);
+    const off = document.createElement("canvas");
+    off.width = limit;
+    off.height = Math.max(1, Math.round(src.height * (limit / src.width)));
+    const ctx = off.getContext("2d");
+    if (!ctx) return src.toDataURL("image/jpeg", 0.85);
+    ctx.drawImage(src, 0, 0, off.width, off.height);
+    return off.toDataURL("image/jpeg", 0.85);
+  } catch {
+    // 画布被跨源内容污染时 toDataURL 会抛 SecurityError
+    return null;
+  }
+}
+
+/** 同源（legacy 档）直读：取可见面积最大的 canvas，逻辑与 shim 侧 captureRequest 一致。 */
+function captureDocCanvas(doc: Document, maxWidth: number): string | null {
+  let best: HTMLCanvasElement | null = null;
+  let bestArea = 0;
+  for (const c of Array.from(doc.querySelectorAll("canvas"))) {
+    if (!c.width || !c.height) continue;
+    const r = c.getBoundingClientRect();
+    if (!(r.width > 0) || !(r.height > 0)) continue;
+    const area = r.width * r.height;
+    if (area > bestArea) {
+      best = c;
+      bestArea = area;
+    }
+  }
+  if (!best) return null;
+  return captureCanvasDataUrl(best, maxWidth);
+}
+
+/**
+ * 网页壁纸抓帧：返回 JPEG dataURL；无画布 / 被污染 / 超时一律 null。
+ *
+ * 严格沙箱（默认档）下父页读不到 iframe 的 canvas（不透明源，连 contentDocument
+ * 访问都抛），像素只能在**壁纸文档内**取：请求经 postMessage 下发给 shim，shim
+ * 在作者画完的同一拍（rAF 交付末尾）读主画布再回传 —— WebGL 的 drawing buffer
+ * 合成后即清空，晚一拍就只能拿到黑帧。legacy 档同源时直接读 contentDocument，
+ * 少一跳 postMessage。
+ *
+ * 注意：只覆盖「画面主体是 canvas」的网页壁纸（WebGL / 2D 动画，语料主流）；
+ * 纯 DOM/CSS 排版的页面没有可取的位图，返回 null 是**正确**结果，宿主应回落
+ * 作者预览图，不要拿它当故障。
+ */
+export function captureWebFrame(rt: Runtime, maxWidth = 0, timeoutMs = 2000): Promise<string | null> {
+  const f = rt.iframe as HTMLIFrameElement | null;
+  if (!f) return Promise.resolve(null);
+  try {
+    const doc = f.contentDocument;
+    if (doc) {
+      const url = captureDocCanvas(doc, maxWidth);
+      if (url) return Promise.resolve(url);
+    }
+  } catch {
+    /* 跨源（严格沙箱）：落到 postMessage */
+  }
+  const pending: Map<string, PendingWebCapture> =
+    ((rt as any).webCapturePending ??= new Map<string, PendingWebCapture>());
+  const id = `c${++webCaptureSeq}`;
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      pending.delete(id);
+      resolve(null);
+    }, Math.max(200, timeoutMs));
+    pending.set(id, { resolve, timer });
+    postToShim(rt, "capture", { id, maxWidth: Number(maxWidth) || 0 });
+  });
+}
+
 /**
  * 音频快照推送。同源直调 `__wePushAudio`（WallpaperEM 路径，零开销）；严格沙箱
  * （跨源）下改走 postMessage —— 但每帧序列化 128 个浮点太贵，故降频到 ~20fps
@@ -740,6 +822,19 @@ function attachIframe(
       if (!rt.paused) markFrame(rt, recv);
       return;
     }
+    // ③ 抓帧应答：宿主请求的像素回来了（严格沙箱下唯一通道，见 captureWebFrame）
+    // 只认本 iframe 发来的（上面的 ev.source 校验已挡住其它窗口），且只认挂起的 id
+    if (data.op === "we-capture") {
+      const pending = (rt as any).webCapturePending as Map<string, PendingWebCapture> | undefined;
+      const id = String(data.id ?? "");
+      const p = pending?.get(id);
+      if (p) {
+        pending!.delete(id);
+        window.clearTimeout(p.timer);
+        p.resolve(typeof data.dataUrl === "string" && data.dataUrl ? data.dataUrl : null);
+      }
+      return;
+    }
     // ② 页面自报的 we-frame：**只作遥测**（webFrameMeter → getState().webFps），
     // 不进 rt.frameMeter —— 否则作者脚本 `parent.postMessage({op:"we-frame"})`
     // 就能把看门狗和自适应降档（quality.ts 读 frameMeter.fps）一起骗过去
@@ -775,6 +870,15 @@ function attachIframe(
   const prevCleanup = rt.sceneCleanup;
   rt.sceneCleanup = () => {
     if (probeTimer) window.clearInterval(probeTimer);
+    // 拆帧时把挂起的抓帧请求一并了结：旧 iframe 的应答永远不会来了
+    const pending = (rt as any).webCapturePending as Map<string, PendingWebCapture> | undefined;
+    if (pending) {
+      for (const [, p] of pending) {
+        window.clearTimeout(p.timer);
+        p.resolve(null);
+      }
+      pending.clear();
+    }
     window.removeEventListener("message", onFrameMsg);
     try {
       prevCleanup?.();

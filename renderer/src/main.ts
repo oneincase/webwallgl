@@ -33,7 +33,14 @@ import type { OcclusionPayload } from "./api/types";
 import { mountWallpaper } from "./dispatch";
 import { fileSource } from "./api/source";
 import { normalizeQuality, qualityFromQuery, type QualityOptions, type ResolvedQuality } from "./quality";
-import { weShimCall, weShimSend, webSetMedia, webSetMediaControl } from "./web";
+import {
+  captureCanvasDataUrl,
+  captureWebFrame,
+  weShimCall,
+  weShimSend,
+  webSetMedia,
+  webSetMediaControl,
+} from "./web";
 import type { WallpaperConfig, WallpaperFit } from "./types";
 
 // ---- 滤镜（beta）----
@@ -232,6 +239,20 @@ declare global {
        * @param maxWidth 最大宽度，超出时等比缩小。0 或省略表示原尺寸
        */
       capture(maxWidth?: number): string | null;
+      /**
+       * 异步抓帧：网页壁纸也能拿到真画面。
+       *
+       * 网页壁纸的画面在 sandbox iframe 里，父页（同样在严格沙箱下）读不到它的
+       * canvas —— 同步的 capture() 对这类壁纸只能返回 null。本方法把请求下发给
+       * 壁纸内的 shim，由它在作者画完的同一拍取像后回传；场景及其它类型等价于
+       * capture()，只是包成 Promise。
+       *
+       * 无画布（纯 DOM/CSS 排版）/ 画布被跨源内容污染 / shim 未注入或超时 ⇒ null，
+       * 调用方应回落作者预览图。默认超时 2000ms。
+       *
+       * @param maxWidth 最大宽度，超出时等比缩小。0 或省略表示原尺寸
+       */
+      captureAsync(maxWidth?: number): Promise<string | null>;
       /** 回读当前生效的用户属性值表（扁平 `{name: value}`）。无场景时返回 null */
       getProperties(): Record<string, unknown> | null;
       /**
@@ -298,6 +319,16 @@ declare global {
 window.__wpStats = {
   frame: () => frameStats(rt),
 };
+
+/**
+ * 场景 / 画布抓帧的共用实现：`__wp.capture`（同步，宿主能力档）与
+ * `__wp.captureAsync`（异步，网页壁纸走 shim）都落到这里。
+ */
+function captureSceneFrame(maxWidth?: number): string | null {
+  const src = rt.canvas ?? document.querySelector("canvas");
+  if (!src || !src.width || !src.height) return null;
+  return captureCanvasDataUrl(src, maxWidth ?? 0);
+}
 
 window.__wp = {
   setWallpaper(cfg: WallpaperConfig) {
@@ -475,24 +506,13 @@ window.__wp = {
   // 超过 maxWidth 时经离屏 canvas 等比缩小——安卓侧缩略图只要几百像素宽，
   // 原尺寸 4K 截图的 dataURL 有几 MB，跨 JS 桥传回去很慢。
   capture(maxWidth?: number) {
-    const src = rt.canvas ?? document.querySelector("canvas");
-    if (!src || !src.width || !src.height) return null;
-    try {
-      const limit = maxWidth && maxWidth > 0 ? maxWidth : 0;
-      if (!limit || src.width <= limit) return src.toDataURL("image/jpeg", 0.85);
-
-      const scale = limit / src.width;
-      const off = document.createElement("canvas");
-      off.width = limit;
-      off.height = Math.max(1, Math.round(src.height * scale));
-      const ctx = off.getContext("2d");
-      if (!ctx) return src.toDataURL("image/jpeg", 0.85);
-      ctx.drawImage(src, 0, 0, off.width, off.height);
-      return off.toDataURL("image/jpeg", 0.85);
-    } catch {
-      // 画布被跨源内容污染时 toDataURL 会抛 SecurityError
-      return null;
-    }
+    return captureSceneFrame(maxWidth);
+  },
+  // 网页壁纸走 shim 在自己的文档里取像（严格沙箱下父页读不到它的 canvas）；
+  // 其它类型与 capture() 等价。默认 2s 超时：拿不到就返回 null，宿主回落海报。
+  captureAsync(maxWidth?: number) {
+    if (rt.cfg?.type === "web") return captureWebFrame(rt, maxWidth ?? 0);
+    return Promise.resolve(captureSceneFrame(maxWidth));
   },
   // 回读实时属性值表。与 updateWebProps 配对，让宿主的属性面板能闭环
   // （改完读回确认，以及面板初始化时拿到场景快照值而非 project.json 默认值）。
@@ -611,7 +631,7 @@ export const RENDER_PAGE_WP = [
  * 这不等于隔离：脚本沙箱自身的逃逸向量（Function 构造器 / eval 间接调用等）未修，
  * 见 docs/COMPLIANCE.md §四与 scripts/verify-sandbox.mjs 头部。
  */
-export const HOST_ONLY_WP = ["setWallpaper", "capture", "setAudioBridge"] as const;
+export const HOST_ONLY_WP = ["setWallpaper", "capture", "captureAsync", "setAudioBridge"] as const;
 
 // 初始配置优先取自 URL query（壁纸引擎窗口创建时注入，同步无竞态）。
 // 旧形态没有 source 字段 —— mediaBase/src 由 scene-mount 内部合成 httpSource。
