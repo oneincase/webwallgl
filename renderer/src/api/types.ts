@@ -648,6 +648,22 @@ export type SceneInstance = {
   getProperties(): Record<string, PropertyValue>;
 
   /**
+   * 抓一帧当前画面，返回 JPEG dataURL；拿不到时返回 null。
+   *
+   * 场景 / 画布壁纸直接读自己的 canvas。**网页壁纸**的画面在 sandbox iframe
+   * 里（strict 档默认），父页读不到它的 canvas —— 本方法经 iframe 内的 shim
+   * 在「作者画完的那一拍」取像后回传，所以是异步的。
+   *
+   * 返回 null 的四种正常情况：页面没有 canvas（纯 DOM/CSS 排版，没有位图可取）、
+   * 画布只是叠加层（画面主体是 CSS 背景 / DOM，如 bg.jpg 满幅背景 + 雪花粒子画布
+   * —— 只抓画布代表不了真帧）、画布被跨源内容污染、shim 未注入或超时（默认 2s）。
+   * 调用方回落作者预览图，不要把 null 当故障。
+   *
+   * @param maxWidth 最大宽度，超出时等比缩小。0 或省略表示原尺寸
+   */
+  captureAsync(maxWidth?: number): Promise<string | null>;
+
+  /**
    * 换音频频谱源。传 null 回落内置模拟源。
    *
    * 与挂载选项 `audio` 等价，但可在任何时刻调用 —— 宿主的频谱通道

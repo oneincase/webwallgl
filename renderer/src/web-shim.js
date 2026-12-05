@@ -1838,6 +1838,7 @@
             /* 忽略 */
           }
           postFrameMsg(now);
+          flushCaptures();
         });
         rafMap[idNative] = { kind: "native", id: idNative };
         return idNative;
@@ -1882,6 +1883,7 @@
           /* 忽略 */
         }
         postFrameMsg(now);
+        flushCaptures();
       };
       rafMap[id] = { kind: "native", id: origRaf(step) };
       return id;
@@ -1905,6 +1907,191 @@
   }
 
   installRafThrottle();
+
+  // ── 抓帧（宿主请求；严格沙箱下唯一能拿到像素的通道）──────────────────────
+  // 父页读不到本 iframe 的 canvas（不透明源），像素只能在本文档内取：
+  //   · 宿主发 {__we:1, op:"capture", id, maxWidth}；
+  //   · 在**作者画完的同一拍**（rAF 交付末尾，见 flushCaptures 的调用点）读
+  //     可见面积最大的 canvas —— WebGL 的 drawing buffer 在合成后就被清空，
+  //     只有这一刻 toDataURL 才有内容；
+  //   · 页面不跑 rAF（纯 CSS / 静态 2D）时 350ms 兜底直接取：2D canvas 的内容
+  //     跨帧仍在。
+  // 只取一块画布：整页单画布是语料主流（见本文件末尾「整页画布自适配」），
+  // 多画布合成会把叠层顺序与透明混合算错，不如取主舞台。
+  //
+  // **交付拍 ≠ 画图拍**（本机语料实测，这些形态都会取到「存在但失真」的帧）：
+  //   ① 多 rAF 链页（如 GSAP + draw 两条链，1403160205 / 1595037011）：同一 vsync
+  //      里先跑的链不画。WebGL 缓冲在上一次合成后已清空，flush 落在非画图链后面
+  //      读到的就是清空缓冲 —— 交付拍逐帧交替「黑/有内容」（实测 0/76、0/170 恒
+  //      交替），宿主抓一次 ≈ 一半概率缓存黑海报。
+  //   ② 画面主体在画布**后面**的页：827982449（bg.jpg 雨窗背景 + 0.8 透明度雪花
+  //      画布，setInterval 驱动）、845587216（人物在 body 背景，画布是 0.25 樱花层，
+  //      内部还画了不透明粉底 —— 像素判据都会被骗过去）。只抓画布在 JPEG 里要么
+  //      近黑、要么丢了人物 —— 都比 null 更糟（宿主会把坏帧当真帧缓存，而不是
+  //      回落作者预览图）。
+  // 所以取像前先判「这块画布是不是画面舞台」（canvasStageVerdict）：
+  //   · 空白（全透明 / 每像素最大通道 < 16）→ 清空缓冲或闲置画布，等下一拍重试；
+  //   · 叠加层（画布链有效 CSS 透明度 < 1、body/html 挂背景图、或 alpha 覆盖不到
+  //     一半）→ 只抓画布代表不了真实画面，这种页**只能**回 null 让宿主回落海报
+  //     （真帧要宿主级截图，见 docs/COMPLIANCE.md 的边界）。
+  // 始终空白 / 叠加层或超过 attempts 上限，同样回 null，绝不交黑帧。
+  var captureQueue = [];
+  var CAPTURE_MAX_ATTEMPTS = 20;
+
+  function captureTarget() {
+    var doc = w.document;
+    if (!doc) return null;
+    var list = doc.getElementsByTagName("canvas");
+    var best = null;
+    var bestArea = 0;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c || !c.width || !c.height) continue;
+      var r = c.getBoundingClientRect();
+      if (!(r.width > 0) || !(r.height > 0)) continue;
+      var area = r.width * r.height;
+      if (area > bestArea) {
+        best = c;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 判「这块画布是不是画面舞台」。
+   * 返回 "stage"（可抓）/ "blank"（清空缓冲、闲置画布）/ "overlay"（叠加层画布，
+   * 画面主体是 CSS 背景 / DOM）。
+   *
+   * 结构信号（本机语料实测，比像素更早识破叠加层）：
+   *   · 画布到根的有效 CSS 透明度 < 1 ⇒ 画布在和身后内容混合（845587216 的樱花层
+   *     0.25、827982449 的雪花层 0.8）—— 它自己哪怕画了不透明粉底（845 画布内部
+   *     alpha 覆盖率接近满格，像素判据骗不过）也代表不了真帧；
+   *   · body / html 挂着 background-image ⇒ 画布后面还有画面。
+   * 像素信号兜底：透明覆盖不足一半（粒子/特效画布）同判 overlay。
+   */
+  function canvasStageVerdict(c) {
+    try {
+      var op = 1;
+      var el = c;
+      while (el && el.nodeType === 1) {
+        op *= parseFloat(w.getComputedStyle(el).opacity || "1");
+        if (op < 0.99) return "overlay";
+        el = el.parentElement;
+      }
+      var bd = w.document.body;
+      var hd = w.document.documentElement;
+      if (bd && w.getComputedStyle(bd).backgroundImage !== "none") return "overlay";
+      if (hd && w.getComputedStyle(hd).backgroundImage !== "none") return "overlay";
+      var off = w.document.createElement("canvas");
+      off.width = 32;
+      off.height = 32;
+      var ctx = off.getContext("2d");
+      if (!ctx) return "stage";
+      ctx.drawImage(c, 0, 0, 32, 32);
+      var d = ctx.getImageData(0, 0, 32, 32).data;
+      var maxChannel = 0;
+      var opaque = 0;
+      for (var i = 0; i < d.length; i += 4) {
+        var m = d[i] > d[i + 1] ? (d[i] > d[i + 2] ? d[i] : d[i + 2]) : d[i + 1] > d[i + 2] ? d[i + 1] : d[i + 2];
+        if (m > maxChannel) maxChannel = m;
+        if (d[i + 3] >= 128) opaque++;
+      }
+      // 全暗 → 空白（WebGL 清空缓冲读作透明黑；闲置画布通常全透明）
+      if (maxChannel < 16) return "blank";
+      // 有内容但不透明覆盖不到一半 → 叠加层（雪花 / 粒子特效画布）
+      return opaque >= 512 ? "stage" : "overlay";
+    } catch (_) {
+      return "stage"; // 画布读不了（跨源污染）不当空白，交给 toDataURL 报 tainted
+    }
+  }
+
+  function captureRequest(req, finalPass) {
+    if (req.done) return;
+    var c = captureTarget();
+    if (!c) {
+      req.done = true;
+      req.reply({ dataUrl: null, reason: "no-canvas" });
+      return;
+    }
+    var verdict = canvasStageVerdict(c);
+    // 空白 / 叠加层：空白留在队列等下一交付拍（多链页要等画图链）；叠加层不会
+    // 变成舞台，直接终局。finalPass（兜底到期 / 次数上限）没有下一拍，同样终局
+    // —— 回 null 让宿主回落海报，绝不交黑帧。
+    if (verdict !== "stage" && (!finalPass && verdict === "blank" && req.attempts + 1 < CAPTURE_MAX_ATTEMPTS)) {
+      req.attempts++;
+      return; // 未完成，留在队列，下一交付拍再试
+    }
+    req.done = true;
+    if (verdict !== "stage") {
+      req.reply({ dataUrl: null, reason: verdict });
+      return;
+    }
+    var url;
+    try {
+      var limit = req.maxWidth > 0 ? req.maxWidth : 0;
+      if (!limit || c.width <= limit) {
+        url = c.toDataURL("image/jpeg", 0.85);
+      } else {
+        var off = w.document.createElement("canvas");
+        off.width = limit;
+        off.height = Math.max(1, Math.round(c.height * (limit / c.width)));
+        var ctx = off.getContext("2d");
+        if (!ctx) {
+          url = c.toDataURL("image/jpeg", 0.85);
+        } else {
+          ctx.drawImage(c, 0, 0, off.width, off.height);
+          url = off.toDataURL("image/jpeg", 0.85);
+        }
+      }
+    } catch (_) {
+      // 跨源内容污染画布时 toDataURL 抛 SecurityError —— 明确回因，宿主回落海报
+      req.reply({ dataUrl: null, reason: "tainted" });
+      return;
+    }
+    req.reply({ dataUrl: url || null, reason: url ? null : "empty" });
+  }
+
+  function flushCaptures() {
+    if (!captureQueue.length) return;
+    for (var i = 0; i < captureQueue.length; i++) {
+      var req = captureQueue[i];
+      req.flushed = true;
+      try {
+        captureRequest(req, false);
+      } catch (_) {
+        req.done = true;
+        req.reply({ dataUrl: null, reason: "error" });
+      }
+    }
+    // 空白待重试的（!done）留在队列里，下一交付拍继续
+    captureQueue = captureQueue.filter(function (r) {
+      return !r.done;
+    });
+  }
+
+  function enqueueCapture(d, ev) {
+    var reply = function (payload) {
+      try {
+        if (ev.source && ev.source.postMessage) {
+          ev.source.postMessage(
+            { __we: 1, op: "we-capture", id: d.id, dataUrl: payload.dataUrl, reason: payload.reason },
+            "*",
+          );
+        }
+      } catch (_) {
+        /* 父页已拆 */
+      }
+    };
+    var req = { maxWidth: Number(d.maxWidth) || 0, reply: reply, done: false, attempts: 0, flushed: false };
+    captureQueue.push(req);
+    // 兜底：页面不跑 rAF 时没人调用 flushCaptures（静态页 / 只画一次的 2D 画布）。
+    // 跑过交付拍的请求不归兜底管 —— 它的空白重试只能等下一交付拍，兜底此刻取
+    // 只会读到同一块清空缓冲。
+    w.setTimeout(function () {
+      if (!req.flushed) captureRequest(req, true);
+    }, 350);
+  }
 
   // ── 宿主控制通道（postMessage）──────────────────────────────────────────
   // 常规宿主与本 iframe 同源，直接读 contentWindow.__weXxx 调用（上面那批全局）。
@@ -1964,6 +2151,9 @@
               for (var ai = 0; ai < d.a.length; ai++) arr[ai] = (Number(d.a[ai]) || 0) / 255;
               w.__wePushAudio(arr);
             }
+            break;
+          case "capture":
+            enqueueCapture(d, ev);
             break;
           case "media":
             if (w.__wePushMedia && d.ev) w.__wePushMedia(d.ev);
