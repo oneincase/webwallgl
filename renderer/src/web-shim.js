@@ -1919,20 +1919,21 @@
   // 只取一块画布：整页单画布是语料主流（见本文件末尾「整页画布自适配」），
   // 多画布合成会把叠层顺序与透明混合算错，不如取主舞台。
   //
-  // **交付拍 ≠ 画图拍**（本机语料实测，两种形态都会取到「全黑但存在」的画布）：
-  //   ① 多 rAF 链页（如 GSAP + draw 两条链）：同一 vsync 里先跑的链不画。
-  //      WebGL 缓冲在上一次合成后已清空，flush 落在非画图链后面读到的就是
-  //      清空缓冲 —— 交付拍逐帧交替「黑/有内容」（实测 0/76、0/170 恒交替），
-  //      宿主抓一次 ≈ 一半概率缓存黑海报。
-  //   ② 画面不在 canvas 上的页（DOM/CSS 排版 + 一块闲置的黑画布）：画布存在、
-  //      可见面积还最大，读回去就是张黑图 —— 比 null 更糟（宿主会把它当真帧
-  //      缓存，而不是回落作者预览图）。
-  // 所以取像前先小样验证「这块画布是不是画面舞台」：
+  // **交付拍 ≠ 画图拍**（本机语料实测，这些形态都会取到「存在但失真」的帧）：
+  //   ① 多 rAF 链页（如 GSAP + draw 两条链，1403160205 / 1595037011）：同一 vsync
+  //      里先跑的链不画。WebGL 缓冲在上一次合成后已清空，flush 落在非画图链后面
+  //      读到的就是清空缓冲 —— 交付拍逐帧交替「黑/有内容」（实测 0/76、0/170 恒
+  //      交替），宿主抓一次 ≈ 一半概率缓存黑海报。
+  //   ② 画面主体在画布**后面**的页：827982449（bg.jpg 雨窗背景 + 0.8 透明度雪花
+  //      画布，setInterval 驱动）、845587216（人物在 body 背景，画布是 0.25 樱花层，
+  //      内部还画了不透明粉底 —— 像素判据都会被骗过去）。只抓画布在 JPEG 里要么
+  //      近黑、要么丢了人物 —— 都比 null 更糟（宿主会把坏帧当真帧缓存，而不是
+  //      回落作者预览图）。
+  // 所以取像前先判「这块画布是不是画面舞台」（canvasStageVerdict）：
   //   · 空白（全透明 / 每像素最大通道 < 16）→ 清空缓冲或闲置画布，等下一拍重试；
-  //   · 叠加层（alpha ≥ 128 的像素不到一半）→ 画面主体是 CSS 背景 / DOM，画布只画
-  //     粒子或特效（本机语料 827982449：bg.jpg 满幅背景 + setInterval 驱动的雪花
-  //     画布）—— 只抓画布在 JPEG 里就是近黑图，代表不了真实画面，这种页**只能**
-  //     回 null 让宿主回落海报（真帧要宿主级截图，见 docs/COMPLIANCE.md 的边界）。
+  //   · 叠加层（画布链有效 CSS 透明度 < 1、body/html 挂背景图、或 alpha 覆盖不到
+  //     一半）→ 只抓画布代表不了真实画面，这种页**只能**回 null 让宿主回落海报
+  //     （真帧要宿主级截图，见 docs/COMPLIANCE.md 的边界）。
   // 始终空白 / 叠加层或超过 attempts 上限，同样回 null，绝不交黑帧。
   var captureQueue = [];
   var CAPTURE_MAX_ATTEMPTS = 20;
@@ -1958,12 +1959,30 @@
   }
 
   /**
-   * 小样（32×32）判「这块画布是不是画面舞台」。
+   * 判「这块画布是不是画面舞台」。
    * 返回 "stage"（可抓）/ "blank"（清空缓冲、闲置画布）/ "overlay"（叠加层画布，
    * 画面主体是 CSS 背景 / DOM）。
+   *
+   * 结构信号（本机语料实测，比像素更早识破叠加层）：
+   *   · 画布到根的有效 CSS 透明度 < 1 ⇒ 画布在和身后内容混合（845587216 的樱花层
+   *     0.25、827982449 的雪花层 0.8）—— 它自己哪怕画了不透明粉底（845 画布内部
+   *     alpha 覆盖率接近满格，像素判据骗不过）也代表不了真帧；
+   *   · body / html 挂着 background-image ⇒ 画布后面还有画面。
+   * 像素信号兜底：透明覆盖不足一半（粒子/特效画布）同判 overlay。
    */
   function canvasStageVerdict(c) {
     try {
+      var op = 1;
+      var el = c;
+      while (el && el.nodeType === 1) {
+        op *= parseFloat(w.getComputedStyle(el).opacity || "1");
+        if (op < 0.99) return "overlay";
+        el = el.parentElement;
+      }
+      var bd = w.document.body;
+      var hd = w.document.documentElement;
+      if (bd && w.getComputedStyle(bd).backgroundImage !== "none") return "overlay";
+      if (hd && w.getComputedStyle(hd).backgroundImage !== "none") return "overlay";
       var off = w.document.createElement("canvas");
       off.width = 32;
       off.height = 32;

@@ -45,7 +45,9 @@ check(/getBoundingClientRect\(\)/.test(shim) && /bestArea/.test(shim), "shim：�
 // 宿主会把它当真帧缓存，而不是回落作者预览图。
 check(/function canvasStageVerdict\(/.test(shim), "shim：取像前先小样判舞台（canvasStageVerdict）");
 check(/getImageData\(0, 0, 32, 32\)/.test(shim), "shim：舞台判定用 32×32 小样（不整帧读像素）");
-check(/d\[i \+ 3\] >= 128/.test(shim) && />= 512/.test(shim), "shim：叠加层判据 = alpha 覆盖率（不透明像素不足一半 → 画面主体不在画布上，只抓画布代表不了真帧）");
+check(/d\[i \+ 3\] >= 128/.test(shim) && />= 512/.test(shim), "shim：叠加层像素判据 = alpha 覆盖率（不透明像素不足一半 → 画面主体不在画布上）");
+check(/op \*= parseFloat\(w\.getComputedStyle\(el\)\.opacity/.test(shim) && /op < 0\.99/.test(shim), "shim：叠加层结构判据 = 画布链有效 CSS 透明度 <1（画布内部画了不透明粉底也代表不了真帧，845587216）");
+check(/backgroundImage !== "none"/.test(shim), "shim：叠加层结构判据 = body/html 挂背景图（画布后面还有画面，827982449）");
 check(/verdict = canvasStageVerdict\(c\)/.test(shim) && /req\.reply\(\{ dataUrl: null, reason: verdict \}\)/.test(shim), "shim：空白 / 叠加层终局回 null + 可判定原因，绝不交黑帧");
 check(/req\.attempts\+\+/.test(shim) && /CAPTURE_MAX_ATTEMPTS/.test(shim), "shim：空白重试有次数上限（防纯黑画面页无限重试）");
 check(/filter\(function \(r\) \{\s*(\r?\n\s*)?return !r\.done;/.test(shim), "shim：flush 后空白待重试请求留在队列（下一交付拍继续）");
