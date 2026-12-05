@@ -1918,7 +1918,24 @@
   //     跨帧仍在。
   // 只取一块画布：整页单画布是语料主流（见本文件末尾「整页画布自适配」），
   // 多画布合成会把叠层顺序与透明混合算错，不如取主舞台。
+  //
+  // **交付拍 ≠ 画图拍**（本机语料实测，两种形态都会取到「全黑但存在」的画布）：
+  //   ① 多 rAF 链页（如 GSAP + draw 两条链）：同一 vsync 里先跑的链不画。
+  //      WebGL 缓冲在上一次合成后已清空，flush 落在非画图链后面读到的就是
+  //      清空缓冲 —— 交付拍逐帧交替「黑/有内容」（实测 0/76、0/170 恒交替），
+  //      宿主抓一次 ≈ 一半概率缓存黑海报。
+  //   ② 画面不在 canvas 上的页（DOM/CSS 排版 + 一块闲置的黑画布）：画布存在、
+  //      可见面积还最大，读回去就是张黑图 —— 比 null 更糟（宿主会把它当真帧
+  //      缓存，而不是回落作者预览图）。
+  // 所以取像前先小样验证「这块画布是不是画面舞台」：
+  //   · 空白（全透明 / 每像素最大通道 < 16）→ 清空缓冲或闲置画布，等下一拍重试；
+  //   · 叠加层（alpha ≥ 128 的像素不到一半）→ 画面主体是 CSS 背景 / DOM，画布只画
+  //     粒子或特效（本机语料 827982449：bg.jpg 满幅背景 + setInterval 驱动的雪花
+  //     画布）—— 只抓画布在 JPEG 里就是近黑图，代表不了真实画面，这种页**只能**
+  //     回 null 让宿主回落海报（真帧要宿主级截图，见 docs/COMPLIANCE.md 的边界）。
+  // 始终空白 / 叠加层或超过 attempts 上限，同样回 null，绝不交黑帧。
   var captureQueue = [];
+  var CAPTURE_MAX_ATTEMPTS = 20;
 
   function captureTarget() {
     var doc = w.document;
@@ -1940,12 +1957,55 @@
     return best;
   }
 
-  function captureRequest(req) {
+  /**
+   * 小样（32×32）判「这块画布是不是画面舞台」。
+   * 返回 "stage"（可抓）/ "blank"（清空缓冲、闲置画布）/ "overlay"（叠加层画布，
+   * 画面主体是 CSS 背景 / DOM）。
+   */
+  function canvasStageVerdict(c) {
+    try {
+      var off = w.document.createElement("canvas");
+      off.width = 32;
+      off.height = 32;
+      var ctx = off.getContext("2d");
+      if (!ctx) return "stage";
+      ctx.drawImage(c, 0, 0, 32, 32);
+      var d = ctx.getImageData(0, 0, 32, 32).data;
+      var maxChannel = 0;
+      var opaque = 0;
+      for (var i = 0; i < d.length; i += 4) {
+        var m = d[i] > d[i + 1] ? (d[i] > d[i + 2] ? d[i] : d[i + 2]) : d[i + 1] > d[i + 2] ? d[i + 1] : d[i + 2];
+        if (m > maxChannel) maxChannel = m;
+        if (d[i + 3] >= 128) opaque++;
+      }
+      // 全暗 → 空白（WebGL 清空缓冲读作透明黑；闲置画布通常全透明）
+      if (maxChannel < 16) return "blank";
+      // 有内容但不透明覆盖不到一半 → 叠加层（雪花 / 粒子特效画布）
+      return opaque >= 512 ? "stage" : "overlay";
+    } catch (_) {
+      return "stage"; // 画布读不了（跨源污染）不当空白，交给 toDataURL 报 tainted
+    }
+  }
+
+  function captureRequest(req, finalPass) {
     if (req.done) return;
-    req.done = true;
     var c = captureTarget();
     if (!c) {
+      req.done = true;
       req.reply({ dataUrl: null, reason: "no-canvas" });
+      return;
+    }
+    var verdict = canvasStageVerdict(c);
+    // 空白 / 叠加层：空白留在队列等下一交付拍（多链页要等画图链）；叠加层不会
+    // 变成舞台，直接终局。finalPass（兜底到期 / 次数上限）没有下一拍，同样终局
+    // —— 回 null 让宿主回落海报，绝不交黑帧。
+    if (verdict !== "stage" && (!finalPass && verdict === "blank" && req.attempts + 1 < CAPTURE_MAX_ATTEMPTS)) {
+      req.attempts++;
+      return; // 未完成，留在队列，下一交付拍再试
+    }
+    req.done = true;
+    if (verdict !== "stage") {
+      req.reply({ dataUrl: null, reason: verdict });
       return;
     }
     var url;
@@ -1975,16 +2035,20 @@
 
   function flushCaptures() {
     if (!captureQueue.length) return;
-    var batch = captureQueue;
-    captureQueue = [];
-    for (var i = 0; i < batch.length; i++) {
+    for (var i = 0; i < captureQueue.length; i++) {
+      var req = captureQueue[i];
+      req.flushed = true;
       try {
-        captureRequest(batch[i]);
+        captureRequest(req, false);
       } catch (_) {
-        batch[i].done = true;
-        batch[i].reply({ dataUrl: null, reason: "error" });
+        req.done = true;
+        req.reply({ dataUrl: null, reason: "error" });
       }
     }
+    // 空白待重试的（!done）留在队列里，下一交付拍继续
+    captureQueue = captureQueue.filter(function (r) {
+      return !r.done;
+    });
   }
 
   function enqueueCapture(d, ev) {
@@ -2000,11 +2064,13 @@
         /* 父页已拆 */
       }
     };
-    var req = { maxWidth: Number(d.maxWidth) || 0, reply: reply, done: false };
+    var req = { maxWidth: Number(d.maxWidth) || 0, reply: reply, done: false, attempts: 0, flushed: false };
     captureQueue.push(req);
-    // 兜底：页面不跑 rAF 时没人调用 flushCaptures（静态页 / 只画一次的 2D 画布）
+    // 兜底：页面不跑 rAF 时没人调用 flushCaptures（静态页 / 只画一次的 2D 画布）。
+    // 跑过交付拍的请求不归兜底管 —— 它的空白重试只能等下一交付拍，兜底此刻取
+    // 只会读到同一块清空缓冲。
     w.setTimeout(function () {
-      captureRequest(req);
+      if (!req.flushed) captureRequest(req, true);
     }, 350);
   }
 

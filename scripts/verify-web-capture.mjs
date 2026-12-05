@@ -36,9 +36,19 @@ check(/op: "we-capture"/.test(shim), "shim：回包 op 必须是 we-capture（�
 check(/function flushCaptures\(\)/.test(shim), "shim：存在 flushCaptures");
 const flushSites = (shim.match(/postFrameMsg\(now\);\s*(\r?\n\s*)?flushCaptures\(\);/g) || []).length;
 check(flushSites >= 2, "shim：两条 rAF 交付路径（原生 / 节流）末尾都 flush（WebGL drawing buffer 只在那一拍有内容）");
-check(/w\.setTimeout\(function \(\) \{\s*(\r?\n\s*)?captureRequest\(req\);/.test(shim), "shim：不跑 rAF 的页面有兜底取像");
+check(/if \(!req\.flushed\) captureRequest\(req, true\)/.test(shim), "shim：兜底取像只归零交付请求管（交付拍的空白重试只能等下一拍，兜底只会读到同一块清空缓冲）");
 check(/reason: "no-canvas"/.test(shim) && /reason: "tainted"/.test(shim), "shim：无画布 / 跨源污染要回可判定原因");
 check(/getBoundingClientRect\(\)/.test(shim) && /bestArea/.test(shim), "shim：按可见面积取主画布");
+
+// 舞台验证与重试（本机语料实测的三种「取到坏图」形态：多 rAF 链交付拍交替黑/内容、
+// DOM 排版页的闲置黑画布、CSS 背景 + 粒子叠加层画布）——不验证就交黑/近黑帧，
+// 宿主会把它当真帧缓存，而不是回落作者预览图。
+check(/function canvasStageVerdict\(/.test(shim), "shim：取像前先小样判舞台（canvasStageVerdict）");
+check(/getImageData\(0, 0, 32, 32\)/.test(shim), "shim：舞台判定用 32×32 小样（不整帧读像素）");
+check(/d\[i \+ 3\] >= 128/.test(shim) && />= 512/.test(shim), "shim：叠加层判据 = alpha 覆盖率（不透明像素不足一半 → 画面主体不在画布上，只抓画布代表不了真帧）");
+check(/verdict = canvasStageVerdict\(c\)/.test(shim) && /req\.reply\(\{ dataUrl: null, reason: verdict \}\)/.test(shim), "shim：空白 / 叠加层终局回 null + 可判定原因，绝不交黑帧");
+check(/req\.attempts\+\+/.test(shim) && /CAPTURE_MAX_ATTEMPTS/.test(shim), "shim：空白重试有次数上限（防纯黑画面页无限重试）");
+check(/filter\(function \(r\) \{\s*(\r?\n\s*)?return !r\.done;/.test(shim), "shim：flush 后空白待重试请求留在队列（下一交付拍继续）");
 
 // ── web.ts：请求下发 + 应答解析 + 拆帧清理 ──
 check(/export function captureWebFrame\(/.test(web), "web.ts：导出 captureWebFrame");
