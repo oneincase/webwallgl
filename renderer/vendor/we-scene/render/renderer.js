@@ -3421,8 +3421,11 @@ export function createRenderer(canvas, opts = {}) {
   // 自己效果链后的 FBO。带模型的源每帧开头由 renderCompositeSources 填充；
   // 空 composelayer 源在主循环走到该层 z 序时由 captureEmptyComposeAtZOrder 回读画布填入。
   const compositeFBOs = new Map()
-  // [we-scene patch 3448845950] GL_MAX_TEXTURE_SIZE 缓存（0 = 未取）
-  let maxTextureSize = 0
+  // [we-scene patch 3448845950] GL_MAX_TEXTURE_SIZE 缓存。创建时取一次（值对上下文恒定），
+  // 稳态热路径（视频/动图逐帧上传、合成源钳制）只读缓存 —— perf P0（docs/PERF-PLAN-2026-11.md）：
+  // 每帧 getParameter 在多视频层壁纸（3818986268）上占稳态 CPU ~4.6%。
+  // 全文件对 gl.MAX_TEXTURE_SIZE 的直查只允许两处：这里初始化 + 合成源钳制的惰性兜底（verify-arch 守卫）。
+  let maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0
   // 空 composelayer 合成源：预渲染阶段无法回读（后面的层还没画），先记下名字，
   // 主循环按图层顺序捕获。oid → Set<完整纹理名>
   const pendingEmptyCompose = new Map()
@@ -4692,9 +4695,10 @@ export function createRenderer(canvas, opts = {}) {
           // 甚至 3840），4K 源被降到 2048 再放大，观感明显发糊 —— 实测日志
           // `video tex ready 2048x1152 (src 3840x2160)` 就是这个损失。
           const targetMax = Math.max(width || 0, height || 0)
-          const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0
+          // [perf P0 2026-11] 逐帧上传不再查 GL：读创建时取好的 maxTextureSize 缓存
+          //（0 = 上下文异常，跳过硬件钳制，语义同旧代码的 maxTex > 0 判断）。
           let limit = VIDEO_TEX_HARD_CAP
-          if (maxTex > 0) limit = Math.min(limit, maxTex)
+          if (maxTextureSize > 0) limit = Math.min(limit, maxTextureSize)
           if (targetMax > 0) limit = Math.min(limit, targetMax)
           // 渲染目标异常小（首帧前 width/height 可能是 0/1）时别把纹理压成一条线
           limit = Math.max(limit, VIDEO_TEX_MIN_CAP)
@@ -4815,9 +4819,10 @@ export function createRenderer(canvas, opts = {}) {
           let vw = img.naturalWidth || texObj.width
           let vh = img.naturalHeight || texObj.height
           const targetMax = Math.max(width || 0, height || 0)
-          const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0
+          // [perf P0 2026-11] 逐帧上传不再查 GL：读创建时取好的 maxTextureSize 缓存
+          //（0 = 上下文异常，跳过硬件钳制，语义同旧代码的 maxTex > 0 判断）。
           let limit = VIDEO_TEX_HARD_CAP
-          if (maxTex > 0) limit = Math.min(limit, maxTex)
+          if (maxTextureSize > 0) limit = Math.min(limit, maxTextureSize)
           if (targetMax > 0) limit = Math.min(limit, targetMax)
           limit = Math.max(limit, VIDEO_TEX_MIN_CAP)
           let scale = 1
