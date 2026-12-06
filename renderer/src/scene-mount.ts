@@ -4032,6 +4032,16 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
       // WKWebView 上 BGM 会以全音量漏出来（元素 muted 路由后不生效）。
       bgm.setVolume(effectiveUserVolume(rt, cfg));
       const bgmCleanup = () => bgm.dispose();
+      // P1-4：AudioContext 的创建（实测 42–55ms）从 attach 挪到了 flush，flush 排在
+      // 首帧**两帧之后**的独立任务里 —— onFirstFrame 在首帧画完的同一 rAF 任务里触发，
+      // 只垫一个 setTimeout 仍会被首帧统计（fps 要第二帧才 >0）算进 TTFF；双 rAF 让
+      // 建图成本落在第三帧（对 60fps 的观感与口径都不可见）。频谱桥晚两帧起步。
+      // onFirstFrame 是单槽 —— 与渐显的包装同链：先调前者，再排 flush。
+      const bgmPrevFirst = rt.onFirstFrame;
+      rt.onFirstFrame = () => {
+        if (bgmPrevFirst) bgmPrevFirst();
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => bgm.flush(), 0)));
+      };
       for (const layer of scene.layers) {
         if (!layer.sound || !layer.sound.length) continue;
         try {
@@ -4072,6 +4082,9 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
                     /* 忽略 */
                   }
                 }
+                // 脚本触发的 play 可能发生在首帧 flush 之前：先补路由，保证可听性
+                // 一开始就由主增益接管（WebKit 上路由后元素 muted 不再生效，见上）。
+                bgm.flush();
                 bgm.resume();
                 void au.play().catch(() => {});
                 // 脚本显式播放的曲目 = 「正在播放」的媒体（面板歌名/显隐的数据源）。
@@ -4107,6 +4120,9 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             wallpaperAudio.register(au, layer.name || "");
             if (!layer.soundprops?.startsilent && !rt.paused) {
               soundWant.add(au);
+              // 装配期自动开播不 flush（那会把 AudioContext 的 ~45ms 拉回首帧前）：
+              // 此时元素尚未路由，按元素自身 muted/volume 出声，首帧后的 flush 再把
+              // 它接进增益图（听感上是一次平滑的通路切换，静音配置全程无声）。
               bgm.resume();
               void au.play().catch(() => {});
             }
