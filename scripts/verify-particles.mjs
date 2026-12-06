@@ -1708,6 +1708,9 @@ function runParticleRotation3D() {
   //    官方语义：引擎 `VecRandom` 逐分量 `min[c] + rand()*(max[c]-min[c])`；参考实现
   //    linux-wallpaperengine 的 particle_spawner.cpp 里 colorrandom 就是逐分量循环。
   {
+    // [2026-12-06 修] 2320d4a 把 mk 挪进后面独立的块里，这里的引用悬空——脚本一跑
+    // 到 colorrandom 判据就 ReferenceError 整个报废。补回本块的 mk（与 :2642 同款）。
+    const mk = (model) => new ParticleSystem(null, model, null, { origin: [100, 500, 0], scale: [1, 1, 1], angles: [0, 0, 0] });
     const live = (model) => {
       const ps = mk(model);
       for (let i = 0; i < 90; i++) ps.advance(1 / 60);

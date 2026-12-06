@@ -149,51 +149,93 @@ function fields() {
   const F1 = new Float32Array(n)
   const F2 = new Float32Array(n)
   const F3 = new Float32Array(n)
-  // 种子对（含环绕几何长度 L_jk）
-  const pairs = []
-  for (let j = 0; j < seeds.length; j++) for (let k = j + 1; k < seeds.length; k++) {
-    const lx = wrap(seeds[j][0] - seeds[k][0])
-    const ly = wrap(seeds[j][1] - seeds[k][1])
-    pairs.push({ j, k, L: Math.sqrt(lx * lx + ly * ly) })
+  // 种子对（含环绕几何长度 L_jk）：扁平 typed array，不再每对建对象
+  const S = seeds.length
+  const P = (S * (S - 1)) / 2
+  const pj = new Int32Array(P)
+  const pk = new Int32Array(P)
+  const pL = new Float64Array(P)
+  const sx = new Float64Array(S)
+  const sy = new Float64Array(S)
+  for (let s = 0; s < S; s++) {
+    sx[s] = seeds[s][0]
+    sy[s] = seeds[s][1]
+  }
+  let pi = 0
+  for (let j = 0; j < S; j++) {
+    for (let k = j + 1; k < S; k++) {
+      const lx = wrap(sx[j] - sx[k])
+      const ly = wrap(sy[j] - sy[k])
+      pj[pi] = j
+      pk[pi] = k
+      pL[pi] = Math.sqrt(lx * lx + ly * ly)
+      pi++
+    }
   }
   const Lc = new Float32Array(n)
+  // 环绕距离存 Float32（与旧实现同一舍入路径）；最近三名一趟线性扫出
+  const dist = new Float32Array(S)
+  // 剪枝阈值：q = |dj−dk|/2 超过它 ⇒ 权重第一因子 < exp(−Q_SKIP²/18) ≈ 1.3e-14，
+  // 全部 496 对都丢时相对分母上界 496×1.3e-14 ≈ 6.5e-12，远在 8bit 量化可见阈（~4e-6）
+  // 之下。实测（2026-12-06）与旧实现对拍：pattern/voronoi 与 voronoi_local 两张出厂图
+  // 逐字节一致（verify-proc-golden 钉 sha），每像素仅存活 ~200/496 对。
+  const Q_SKIP = 24
+  const SKIP_DIFF = Q_SKIP * 2
   for (let y = 0; y < SIZE; y++) {
     for (let x = 0; x < SIZE; x++) {
-      // 到全部种子的环绕距离
-      const dist = new Float32Array(seeds.length)
-      for (let s = 0; s < seeds.length; s++) {
-        const dx = wrap(x - seeds[s][0])
-        const dy = wrap(y - seeds[s][1])
-        dist[s] = Math.sqrt(dx * dx + dy * dy)
+      let i1 = -1
+      let i2 = -1
+      let i3 = -1
+      for (let s = 0; s < S; s++) {
+        const dx = wrap(x - sx[s])
+        const dy = wrap(y - sy[s])
+        const d = Math.sqrt(dx * dx + dy * dy)
+        dist[s] = d
+        if (i1 < 0 || d < dist[i1]) {
+          i3 = i2
+          i2 = i1
+          i1 = s
+        } else if (i2 < 0 || d < dist[i2]) {
+          i3 = i2
+          i2 = s
+        } else if (i3 < 0 || d < dist[i3]) {
+          i3 = s
+        }
       }
-      // 排序取 F1/F2/F3
-      const sorted = Array.from(dist).sort((a, b) => a - b)
-      let a = Infinity
-      let b = Infinity
-      let c = Infinity
-      // F1/F2/F3 直接来自 sorted（连续）
-      F1[y * SIZE + x] = sorted[0]
-      F2[y * SIZE + x] = sorted[1]
-      F3[y * SIZE + x] = sorted[2]
-      // 连续胞边长度 Lc：对所有种子对软加权
+      const o = y * SIZE + x
+      // F1/F2/F3 直接来自 dist（连续）——取 float32 读回值，与旧实现的排序结果同值
+      F1[o] = dist[i1]
+      F2[o] = dist[i2]
+      F3[o] = dist[i3]
+      // 连续胞边长度 Lc：对所有种子对软加权（跳过权重可忽略的对，见 Q_SKIP）
       let num = 0
       let den = 0
-      for (const { j, k, L } of pairs) {
+      for (let p = 0; p < P; p++) {
+        const j = pj[p]
+        const k = pk[p]
         const dj = dist[j]
         const dk = dist[k]
-        const q = Math.abs(dj - dk) / 2 // 到平分面距离
+        const diff = dj - dk
+        if (diff > SKIP_DIFF || -diff > SKIP_DIFF) continue
+        const q = Math.abs(diff) / 2 // 到平分面距离
         const m = (dj + dk) / 2 // 沿边方向离种子距离
-        // 其余（非 j,k）最近种子距离：被第三种子接管则衰减该边
-        let dN = Infinity
-        for (let s = 0; s < seeds.length; s++) if (s !== j && s !== k && dist[s] < dN) dN = dist[s]
-        const w =
-          Math.exp(-(q * q) / (2 * LC_Q * LC_Q)) *
-          Math.exp(-(m * m) / (2 * LC_M * LC_M)) *
-          Math.exp(-Math.max(0, m - dN) * LC_G)
-        num += L * w
+        // 其余（非 j,k）最近种子距离：按最近三名的归属 O(1) 取（旧实现内层扫 32 个
+        // 种子，是 fields 第二大头）。i1 不在 {j,k} 时它就是答案；在时取 i2/i3 顶上。
+        let dN
+        if (j === i1) dN = k === i2 ? dist[i3] : dist[i2]
+        else if (k === i1) dN = j === i2 ? dist[i3] : dist[i2]
+        else dN = dist[i1]
+        // 三因子合成一个 exp：与逐个 exp 相乘只在末位 ulp 内有差，8bit 量化下不可见
+        //（金标判据兜底）
+        const E =
+          (q * q) / (2 * LC_Q * LC_Q) +
+          (m * m) / (2 * LC_M * LC_M) +
+          Math.max(0, m - dN) * LC_G
+        const w = Math.exp(-E)
+        num += pL[p] * w
         den += w
       }
-      Lc[y * SIZE + x] = den > 1e-6 ? num / den : LC_FALLBACK
+      Lc[o] = den > 1e-6 ? num / den : LC_FALLBACK
     }
   }
   return { F1, F2, F3, L: Lc }

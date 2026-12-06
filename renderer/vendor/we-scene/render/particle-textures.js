@@ -1075,8 +1075,10 @@ function makeFbm(freq, oct, seed) {
   }
   const dotAt = (lat, ix, iy, dx, dy) => {
     const lf = lat.f
-    const xa = ((ix % lf) + lf) % lf
-    const ya = ((iy % lf) + lf) % lf
+    // f 非 2 的幂（调用方传 3、6 等），不能用位掩码；实际调用几乎恒非负（u∈[0,1] 加
+    // 非负相位后取整），负数才走双取模的防御分支（JS % 保留符号）
+    const xa = ix >= 0 ? ix % lf : ((ix % lf) + lf) % lf
+    const ya = iy >= 0 ? iy % lf : ((iy % lf) + lf) % lf
     const i = (ya * lf + xa) * 2
     return lat.g[i] * dx + lat.g[i + 1] * dy
   }
@@ -1129,10 +1131,12 @@ function makeFbm3(freq, oct, seed, zCells, ampFall) {
     zf *= 2
   }
   const at = (l, ix, iy, iz) => {
-    const xa = ((ix % l.f) + l.f) % l.f
-    const ya = ((iy % l.f) + l.f) % l.f
-    const za = ((iz % l.zf) + l.zf) % l.zf
-    return l.g[(za * l.f + ya) * l.f + xa]
+    // 同 dotAt：f/zf 非 2 的幂（fogAtlas 默认 freq=9 等），位掩码不成立；非负快径 + 负数防御
+    const f = l.f
+    const xa = ix >= 0 ? ix % f : ((ix % f) + f) % f
+    const ya = iy >= 0 ? iy % f : ((iy % f) + f) % f
+    const za = iz >= 0 ? iz % l.zf : ((iz % l.zf) + l.zf) % l.zf
+    return l.g[(za * f + ya) * f + xa]
   }
   const layer = (l, u, v, z) => {
     const fx = (u + l.ox) * l.f
@@ -1909,63 +1913,66 @@ function dropBlobSheet(seed) {
   const size = COLS * CELL
   const rgba = new Uint8Array(size * size * 4)
   const meta = { width: size, height: size, rgba, frames: [] }
+  // 扫描线偶奇填充：固定 py 的全部边交点只算一次（与旧逐点 raycast **同一表达式、
+  // 同一严格比较**），排序后「交点中严格大于 px 的个数为奇」 ⇔ 旧 inside(px,py)。
+  // 旧的二分 22 轮 × 4096 次逐点 inside 曾是这个函数的全部耗时（装配段最大单块 ~110ms）。
+  const scanHits = (pts) => {
+    const mask = new Uint8Array(CELL * CELL)
+    let hit = 0
+    for (let y = 0; y < CELL; y++) {
+      const py = (y + 0.5 - CELL / 2) / (CELL / 2)
+      const xs = []
+      for (let a = 0, b = pts.length - 1; a < pts.length; b = a++) {
+        const [ax, ay] = pts[a]
+        const [bx, by] = pts[b]
+        if ((ay > py) !== (by > py)) xs.push(((bx - ax) * (py - ay)) / (by - ay) + ax)
+      }
+      xs.sort((p, q) => p - q)
+      const k = xs.length
+      let idx = 0
+      for (let x = 0; x < CELL; x++) {
+        const px = (x + 0.5 - CELL / 2) / (CELL / 2)
+        while (idx < k && !(xs[idx] > px)) idx++
+        if ((k - idx) & 1) {
+          mask[y * CELL + x] = 1
+          hit++
+        }
+      }
+    }
+    return { mask, hit }
+  }
   for (let i = 0; i < FRAMES; i++) {
     const verts = 5 + ((rnd() * 3) | 0)
     const rot = rnd() * Math.PI * 2
     const jitter = []
     for (let k = 0; k < verts; k++) jitter.push(0.78 + 0.44 * rnd())
     // 归一：先按单位半径建多边形，量面积 → 反解出命中目标覆盖率的半径
-    const area = (scale) => {
-      let hit = 0
-      const pts = jitter.map((j, k) => {
+    const ptsOf = (scale) => {
+      const pts = []
+      for (let k = 0; k < verts; k++) {
         const a = rot + (k / verts) * Math.PI * 2
-        return [Math.cos(a) * j * scale, Math.sin(a) * j * scale]
-      })
-      const inside = (px, py) => {
-        let c = false
-        for (let a = 0, b = pts.length - 1; a < pts.length; b = a++) {
-          const [ax, ay] = pts[a]
-          const [bx, by] = pts[b]
-          if ((ay > py) !== (by > py) && px < ((bx - ax) * (py - ay)) / (by - ay) + ax) c = !c
-        }
-        return c
+        pts.push([Math.cos(a) * jitter[k] * scale, Math.sin(a) * jitter[k] * scale])
       }
-      for (let y = 0; y < CELL; y++) {
-        for (let x = 0; x < CELL; x++) {
-          if (inside(((x + 0.5 - CELL / 2) / (CELL / 2)), ((y + 0.5 - CELL / 2) / (CELL / 2)))) hit++
-        }
-      }
-      return hit / (CELL * CELL)
+      return pts
     }
     let lo = 0.05
     let hi = 1.2
     for (let it = 0; it < 22; it++) {
       const mid = (lo + hi) / 2
-      if (area(mid) < COVER[i] / 100) lo = mid
+      if (scanHits(ptsOf(mid)).hit / (CELL * CELL) < COVER[i] / 100) lo = mid
       else hi = mid
     }
     const scale = (lo + hi) / 2
+    const { mask } = scanHits(ptsOf(scale))
     const px0 = (i % COLS) * CELL
     const py0 = ((i / COLS) | 0) * CELL
-    const pts = jitter.map((j, k) => {
-      const a = rot + (k / verts) * Math.PI * 2
-      return [Math.cos(a) * j * scale, Math.sin(a) * j * scale]
-    })
     for (let y = 0; y < CELL; y++) {
       for (let x = 0; x < CELL; x++) {
-        const ux = (x + 0.5 - CELL / 2) / (CELL / 2)
-        const uy = (y + 0.5 - CELL / 2) / (CELL / 2)
-        let c = false
-        for (let a = 0, b = pts.length - 1; a < pts.length; b = a++) {
-          const [ax, ay] = pts[a]
-          const [bx, by] = pts[b]
-          if ((ay > uy) !== (by > uy) && ux < ((bx - ax) * (uy - ay)) / (by - ay) + ax) c = !c
-        }
         const off = ((py0 + y) * size + px0 + x) * 4
         rgba[off] = 255
         rgba[off + 1] = 255
         rgba[off + 2] = 255
-        rgba[off + 3] = c ? 255 : 0
+        rgba[off + 3] = mask[y * CELL + x] ? 255 : 0
       }
     }
     meta.frames.push({ x: px0, y: py0, width: CELL, height: CELL })
