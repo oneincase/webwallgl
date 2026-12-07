@@ -3,7 +3,7 @@ import { hlsl2glsl } from './hlsl2glsl.js'
 // WebGL2 pass 管线：copy → 效果链（FBO 乒乓）→ 合成。层 FBO 正立（v-down）。
 // ALIGN/makeTexture* re-export 供 hittest / verify 与本文件共用同一份。
 import { COLOR_BLEND_GL, BLEND_PREP, COMPOSITE_BLEND_FRAG, COPY_VERT, COPY_FRAG, COPY_LIT_VERT, COPY_LIT_FRAG, COMPOSITE_FRAG, BACKDROP_FRAG, FXAA_FRAG, BLOOM_LIGHTMAP_VERT, BLOOM_LIGHTMAP_FRAG, BLOOM_BLUR_VERT, BLOOM_BLUR_FRAG, BLOOM_APPLY_FRAG, TONEMAP_FRAG, layerQuadVerts, passQuadVerts, passQuadVertsYUp, localQuadVerts, localQuadVertsYup, GL_TYPES, ALIGN } from './renderer-glsl.js'
-import { linkProgram, compile, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
+import { linkProgram, linkProgramParallel, compile, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
 import { createGlRegistry } from './gl-registry.js'
 import { createAnimation, linkAnimations } from './animation.js'
 // applyBlending：WE 32 个混合模式的 CPU 逐字实现，供 applyColorBlendCPU 在
@@ -877,6 +877,12 @@ export function createRenderer(canvas, opts = {}) {
   // [we-scene patch] GPU 资源登记表（docs/ENGINE-REVIEW-2026-10.md §3.1）：创建点登记、
   // 正常释放路径销账、dispose 全量兜底。设计取舍与「为什么不 Proxy 包装 gl」见 gl-registry.js 头注。
   const glReg = createGlRegistry(gl)
+  // [P1-3] 并行编译扩展：getEffectProgram 的链接在可用时走 linkProgramParallel —— 提交
+  // 即返回，驱动后台编译与下一个 shader 的 hlsl2glsl 转译/装配重叠。失败路径与同步
+  // linkProgram 逐字等价（glsl-repair 修复重链同一程序 / 删对象+抛同款错误）。
+  // 内置 10 程序保持同步：它们是一次性的系统级缓存（Metal 冷只在本机首跑付一次），
+  // 且首帧渲染入口就依赖它们，异步化会牵动所有绘制路径。
+  const khrAsync = gl.getExtension('KHR_parallel_shader_compile') || null
   const shaderResolver = opts.shaderResolver || (async () => null)
   const diag = opts.diag || (() => {})
   // [we-scene patch] WebGL 上下文丢失（docs/ENGINE-REVIEW-2026-10.md §3.2）。
@@ -1483,7 +1489,13 @@ export function createRenderer(canvas, opts = {}) {
       if (missing.size === 0) {
         let prog
         try {
-          prog = glReg.program(linkProgram(gl, vertGlsl, fragGlsl))
+          if (khrAsync) {
+            // [P1-3] 并行提交 + 后台轮询；注册与 uniform 枚举都在 waitReady 之后
+            //（未链接完的程序不能 useProgram/枚举 uniform）。
+            prog = glReg.program(await linkProgramParallel(gl, vertGlsl, fragGlsl, {}, khrAsync).waitReady())
+          } else {
+            prog = glReg.program(linkProgram(gl, vertGlsl, fragGlsl))
+          }
         } catch (e) {
           progCache.set(key, null)
           // [we-scene patch 2026-10-03] 把**出错那一行转译产物**带进错误信息：

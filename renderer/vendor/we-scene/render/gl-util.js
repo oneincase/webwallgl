@@ -47,6 +47,124 @@ function linkProgram(gl, vsSrc, fsSrc, opts) {
 // 原始源码 → 修复后源码（null = 修不好）。同一 shader 在多个图层/壁纸间反复编译，修复只做一次。
 const repairCache = new Map()
 
+/**
+ * [P1-3] 并行编译/链接（KHR_parallel_shader_compile，PERF-PLAN P1-3）：提交后**不查任何
+ * 状态**立即返回 `{ prog, waitReady }` —— 驱动在后台线程编译，主线程 meanwhile 转译下一个
+ * shader/做装配。waitReady() 轮询 COMPLETION_STATUS_KHR（每次查询即时返回、不阻塞），
+ * 全部完成后按 linkProgram 同一套纪律收尾：
+ *   成功   → 释放 shader 中间物，resolve(prog)（调用方从一开始持有的同一对象）；
+ *   编译失败→ 走同步 compile() 的 glsl-repair 修复链，修复后重链**同一个程序**；
+ *   仍失败 → 删对象 + 抛同款错误（链接失败带 info log）。
+ * 即：任何失败路径的行为与同步 linkProgram **逐字等价**，成功路径只是把等待挪到了后台。
+ * `khr` 缺失时调用方必须走 linkProgram（同步）。opts 语义同 linkProgram。
+ */
+function linkProgramParallel(gl, vsSrc, fsSrc, opts, khr) {
+  const attribs = (opts && opts.attribs) || [
+    [0, 'a_Position'],
+    [1, 'a_TexCoord'],
+  ]
+  const vs = gl.createShader(gl.VERTEX_SHADER)
+  gl.shaderSource(vs, vsSrc)
+  gl.compileShader(vs)
+  const fs = gl.createShader(gl.FRAGMENT_SHADER)
+  gl.shaderSource(fs, fsSrc)
+  gl.compileShader(fs)
+  const p = gl.createProgram()
+  gl.attachShader(p, vs)
+  gl.attachShader(p, fs)
+  for (const [index, name] of attribs) gl.bindAttribLocation(p, index, name)
+  gl.linkProgram(p)
+  let settled = false
+  const waitReady = () =>
+    new Promise((resolve, reject) => {
+      if (settled) return
+      // 兜底：驱动异常导致 COMPLETION_STATUS 永不完成时（15s ≫ C 口径实测的单程序
+      // 冷编译上限），按编译失败处理——上层照旧写 null 哨兵/报诊断跳过该 pass，
+      // 装载不会挂死。程序对象留给驱动（此时删不安全）。
+      const bail = setTimeout(() => {
+        if (settled) return
+        settled = true
+        reject(new Error('shader 并行编译超时（15s 无完成状态）'))
+      }, 15000)
+      const settle = (fn, arg) => {
+        if (settled) return
+        settled = true
+        clearTimeout(bail)
+        fn(arg)
+      }
+      const poll = () => {
+        if (settled) return
+        let done
+        try {
+          done =
+            gl.getShaderParameter(vs, khr.COMPLETION_STATUS_KHR) &&
+            gl.getShaderParameter(fs, khr.COMPLETION_STATUS_KHR) &&
+            gl.getProgramParameter(p, khr.COMPLETION_STATUS_KHR)
+        } catch (e) {
+          // 上下文丢失等：按失败收尾（清理 + 抛），不给调用方留半成品
+          settle(reject, e)
+          gl.deleteProgram(p)
+          try { gl.deleteShader(vs) } catch (e2) { /* 忽略 */ }
+          try { gl.deleteShader(fs) } catch (e2) { /* 忽略 */ }
+          return
+        }
+        if (!done) {
+          setTimeout(poll, 0)
+          return
+        }
+        settle(() => { }, null)
+        const vsOk = gl.getShaderParameter(vs, gl.COMPILE_STATUS)
+        const fsOk = gl.getShaderParameter(fs, gl.COMPILE_STATUS)
+        if (vsOk && fsOk && gl.getProgramParameter(p, gl.LINK_STATUS)) {
+          gl.detachShader(p, vs)
+          gl.detachShader(p, fs)
+          gl.deleteShader(vs)
+          gl.deleteShader(fs)
+          resolve(p)
+          return
+        }
+        // —— 失败恢复：与同步路径等价（detach 旧的，坏的用 compile() 的 repair 链重建，
+        //    修不好按生死纪律清理并抛），修复后重链同一个程序对象 ——
+        gl.detachShader(p, vs)
+        gl.detachShader(p, fs)
+        try {
+          if (!vsOk) {
+            gl.deleteShader(vs)
+            vs = compile(gl, gl.VERTEX_SHADER, vsSrc)
+          }
+          if (!fsOk) {
+            gl.deleteShader(fs)
+            fs = compile(gl, gl.FRAGMENT_SHADER, fsSrc)
+          }
+        } catch (e) {
+          gl.deleteProgram(p)
+          try { gl.deleteShader(vs) } catch (e2) { /* 忽略 */ }
+          try { gl.deleteShader(fs) } catch (e2) { /* 忽略 */ }
+          reject(e)
+          return
+        }
+        gl.attachShader(p, vs)
+        gl.attachShader(p, fs)
+        gl.linkProgram(p)
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+          const log = gl.getProgramInfoLog(p)
+          gl.deleteProgram(p)
+          gl.deleteShader(vs)
+          gl.deleteShader(fs)
+          reject(new Error('着色器链接失败: ' + log))
+          return
+        }
+        gl.detachShader(p, vs)
+        gl.detachShader(p, fs)
+        gl.deleteShader(vs)
+        gl.deleteShader(fs)
+        resolve(p)
+      }
+      poll()
+    })
+  return { prog: p, waitReady }
+}
+
 function tryCompile(gl, type, src) {
   const s = gl.createShader(type)
   gl.shaderSource(s, src)
@@ -153,7 +271,7 @@ export function makeTextureMip(gl, levels, rg88 = false, opts = null) {
   return tex
 }
 
-export { linkProgram, compile, parseVec3Local }
+export { linkProgram, linkProgramParallel, compile, parseVec3Local }
 
 /**
  * [we-scene patch 2026-09-20] **压缩纹理上传**（DXT1/DXT3/DXT5/BC7/ETC1/ETC2）。
