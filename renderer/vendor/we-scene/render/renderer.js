@@ -3,7 +3,7 @@ import { hlsl2glsl } from './hlsl2glsl.js'
 // WebGL2 pass 管线：copy → 效果链（FBO 乒乓）→ 合成。层 FBO 正立（v-down）。
 // ALIGN/makeTexture* re-export 供 hittest / verify 与本文件共用同一份。
 import { COLOR_BLEND_GL, BLEND_PREP, COMPOSITE_BLEND_FRAG, COPY_VERT, COPY_FRAG, COPY_LIT_VERT, COPY_LIT_FRAG, COMPOSITE_FRAG, BACKDROP_FRAG, FXAA_FRAG, BLOOM_LIGHTMAP_VERT, BLOOM_LIGHTMAP_FRAG, BLOOM_BLUR_VERT, BLOOM_BLUR_FRAG, BLOOM_APPLY_FRAG, TONEMAP_FRAG, layerQuadVerts, passQuadVerts, passQuadVertsYUp, localQuadVerts, localQuadVertsYup, GL_TYPES, ALIGN } from './renderer-glsl.js'
-import { linkProgram, compile, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
+import { linkProgram, linkProgramParallel, compile, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
 import { createGlRegistry } from './gl-registry.js'
 import { createAnimation, linkAnimations } from './animation.js'
 // applyBlending：WE 32 个混合模式的 CPU 逐字实现，供 applyColorBlendCPU 在
@@ -877,6 +877,12 @@ export function createRenderer(canvas, opts = {}) {
   // [we-scene patch] GPU 资源登记表（docs/ENGINE-REVIEW-2026-10.md §3.1）：创建点登记、
   // 正常释放路径销账、dispose 全量兜底。设计取舍与「为什么不 Proxy 包装 gl」见 gl-registry.js 头注。
   const glReg = createGlRegistry(gl)
+  // [P1-3] 并行编译扩展：getEffectProgram 的链接在可用时走 linkProgramParallel —— 提交
+  // 即返回，驱动后台编译与下一个 shader 的 hlsl2glsl 转译/装配重叠。失败路径与同步
+  // linkProgram 逐字等价（glsl-repair 修复重链同一程序 / 删对象+抛同款错误）。
+  // 内置 10 程序保持同步：它们是一次性的系统级缓存（Metal 冷只在本机首跑付一次），
+  // 且首帧渲染入口就依赖它们，异步化会牵动所有绘制路径。
+  const khrAsync = gl.getExtension('KHR_parallel_shader_compile') || null
   const shaderResolver = opts.shaderResolver || (async () => null)
   const diag = opts.diag || (() => {})
   // [we-scene patch] WebGL 上下文丢失（docs/ENGINE-REVIEW-2026-10.md §3.2）。
@@ -1323,6 +1329,10 @@ export function createRenderer(canvas, opts = {}) {
 
   // 效果 shader 缓存：key = effectComboKey(shaderName, combos)
   const progCache = new Map()
+  // [P1-2] 在途程序表：key → 编译中的 Promise。prewarmPrograms（装配末尾预建）与首帧
+  // 渲染、prepareMeshMaterial 并发请求同一 (shader, combos) 时共享同一次编译 —— 不重复
+  // 链接，也不会出现「首帧抢跑 → null 永久哨兵」的 F17 竞态（哨兵只在真编译失败后写）。
+  const progInflight = new Map()
   const includeCache = new Map()
   const shaderSrcCache = new Map()
   // 解析 material 元数据：uniform 声明行注释里的 {"material":"speedx","default":1} → { speedx: { uniform, default } }
@@ -1459,6 +1469,10 @@ export function createRenderer(canvas, opts = {}) {
       if (hit === null) throw new Error('shader=' + shaderName + ' 编译失败（已缓存）')
       return hit
     }
+    // [P1-2] 在途去重：并发调用共享同一次编译（见 progInflight 注释）
+    const inflight = progInflight.get(key)
+    if (inflight) return inflight
+    const build = (async () => {
     // include 同步缓存：miss 时记录并补拉，重试转译
     for (let attempt = 0; attempt < 4; attempt++) {
       const missing = new Set()
@@ -1475,7 +1489,13 @@ export function createRenderer(canvas, opts = {}) {
       if (missing.size === 0) {
         let prog
         try {
-          prog = glReg.program(linkProgram(gl, vertGlsl, fragGlsl))
+          if (khrAsync) {
+            // [P1-3] 并行提交 + 后台轮询；注册与 uniform 枚举都在 waitReady 之后
+            //（未链接完的程序不能 useProgram/枚举 uniform）。
+            prog = glReg.program(await linkProgramParallel(gl, vertGlsl, fragGlsl, {}, khrAsync).waitReady())
+          } else {
+            prog = glReg.program(linkProgram(gl, vertGlsl, fragGlsl))
+          }
         } catch (e) {
           progCache.set(key, null)
           // [we-scene patch 2026-10-03] 把**出错那一行转译产物**带进错误信息：
@@ -1549,6 +1569,11 @@ export function createRenderer(canvas, opts = {}) {
       }))
     }
     throw new Error('include 解析失败: ' + shaderName)
+    })()
+    progInflight.set(key, build)
+    return build.finally(() => {
+      progInflight.delete(key)
+    })
   }
 
   const whiteTex = glReg.texture(makeTexture(gl, new Uint8Array([255, 255, 255, 255]), 1, 1))
@@ -3421,8 +3446,11 @@ export function createRenderer(canvas, opts = {}) {
   // 自己效果链后的 FBO。带模型的源每帧开头由 renderCompositeSources 填充；
   // 空 composelayer 源在主循环走到该层 z 序时由 captureEmptyComposeAtZOrder 回读画布填入。
   const compositeFBOs = new Map()
-  // [we-scene patch 3448845950] GL_MAX_TEXTURE_SIZE 缓存（0 = 未取）
-  let maxTextureSize = 0
+  // [we-scene patch 3448845950] GL_MAX_TEXTURE_SIZE 缓存。创建时取一次（值对上下文恒定），
+  // 稳态热路径（视频/动图逐帧上传、合成源钳制）只读缓存 —— perf P0（docs/PERF-PLAN-2026-11.md）：
+  // 每帧 getParameter 在多视频层壁纸（3818986268）上占稳态 CPU ~4.6%。
+  // 全文件对 gl.MAX_TEXTURE_SIZE 的直查只允许两处：这里初始化 + 合成源钳制的惰性兜底（verify-arch 守卫）。
+  let maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0
   // 空 composelayer 合成源：预渲染阶段无法回读（后面的层还没画），先记下名字，
   // 主循环按图层顺序捕获。oid → Set<完整纹理名>
   const pendingEmptyCompose = new Map()
@@ -4692,9 +4720,10 @@ export function createRenderer(canvas, opts = {}) {
           // 甚至 3840），4K 源被降到 2048 再放大，观感明显发糊 —— 实测日志
           // `video tex ready 2048x1152 (src 3840x2160)` 就是这个损失。
           const targetMax = Math.max(width || 0, height || 0)
-          const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0
+          // [perf P0 2026-11] 逐帧上传不再查 GL：读创建时取好的 maxTextureSize 缓存
+          //（0 = 上下文异常，跳过硬件钳制，语义同旧代码的 maxTex > 0 判断）。
           let limit = VIDEO_TEX_HARD_CAP
-          if (maxTex > 0) limit = Math.min(limit, maxTex)
+          if (maxTextureSize > 0) limit = Math.min(limit, maxTextureSize)
           if (targetMax > 0) limit = Math.min(limit, targetMax)
           // 渲染目标异常小（首帧前 width/height 可能是 0/1）时别把纹理压成一条线
           limit = Math.max(limit, VIDEO_TEX_MIN_CAP)
@@ -4815,9 +4844,10 @@ export function createRenderer(canvas, opts = {}) {
           let vw = img.naturalWidth || texObj.width
           let vh = img.naturalHeight || texObj.height
           const targetMax = Math.max(width || 0, height || 0)
-          const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0
+          // [perf P0 2026-11] 逐帧上传不再查 GL：读创建时取好的 maxTextureSize 缓存
+          //（0 = 上下文异常，跳过硬件钳制，语义同旧代码的 maxTex > 0 判断）。
           let limit = VIDEO_TEX_HARD_CAP
-          if (maxTex > 0) limit = Math.min(limit, maxTex)
+          if (maxTextureSize > 0) limit = Math.min(limit, maxTextureSize)
           if (targetMax > 0) limit = Math.min(limit, targetMax)
           limit = Math.max(limit, VIDEO_TEX_MIN_CAP)
           let scale = 1
@@ -5761,6 +5791,68 @@ export function createRenderer(canvas, opts = {}) {
         )
         return false
       }
+    },
+    /**
+     * [P1-2] 首帧程序预建（PERF-PLAN P1-2）：贴图就绪后、渲染循环开始前，按渲染循环
+     * **同一套合并规则**（combos / 场景覆盖 / oscilloscope 特例 / textureFallbacks 回落）
+     * 算出首帧要请求的全部 (shader, combos, textures) 并发建好。progCache 命中后首帧
+     * 只剩绘制，hlsl2glsl 转译与链接开销移进装配段与其它装配工作重叠。
+     * 失败在这里**静默**：首帧按旧路径请求时会重试并照旧报诊断/写 null 哨兵，行为不变。
+     * 可见性与渲染循环同口径（visible === false 跳过；脚本中途翻可见的层回退首帧编译）。
+     * 本函数**永不抛**：内部任何意外都降级为 console.warn，装配/首帧行为不变。
+     * @param textures 渲染循环同一张「名字 → 纹理」表（scene-mount 装配时的 textures），
+     *   textureFallbacks 回落判定用它（与 renderEffectChain 同口径）。
+     */
+    async prewarmPrograms(layers, textures) {
+     try {
+      const specs = []
+      const seen = new Set()
+      for (const layer of layers || []) {
+        if (!layer || layer.visible === false) continue
+        for (const eff of layer.effects || []) {
+          const passes = eff.materialPasses || []
+          for (let pi = 0; pi < passes.length; pi++) {
+            const mp = passes[pi]
+            const ov = eff.passes && eff.passes[pi]
+            if (!mp || !mp.shader) continue
+            // —— 以下与 renderEffectChain 的 pass 头部逐条对应（改那边必须同步这里）——
+            const combos = { ...(mp.combos || {}), ...((ov && ov.combos) || {}) }
+            if (/audio_responsive_oscilloscope/i.test(mp.shader || '')) {
+              const oc = (ov && ov.combos) || {}
+              const mc = mp.combos || {}
+              if (oc.WRITEALPHA === undefined && mc.WRITEALPHA === undefined) combos.WRITEALPHA = 1
+              if (oc.TRANSPARENCY === undefined && mc.TRANSPARENCY === undefined) combos.TRANSPARENCY = 1
+            }
+            const mpT = mp.textures || []
+            const ovT = (ov && ov.textures) || []
+            const mergedTex = []
+            for (let i = 0; i < Math.max(mpT.length, ovT.length); i++) {
+              mergedTex[i] = ovT[i] !== undefined && ovT[i] !== null ? ovT[i] : mpT[i] !== undefined ? mpT[i] : null
+            }
+            if (ov && Array.isArray(ov.textureFallbacks)) {
+              for (let i = 0; i < mergedTex.length; i++) {
+                const nm = mergedTex[i]
+                if (typeof nm !== 'string' || nm === '') continue
+                if (textures && textures.get(nm)) continue
+                const fb = ov.textureFallbacks[i]
+                if (fb) mergedTex[i] = fb
+              }
+            }
+            // 去重口径含纹理名（texCombos 只在 getEffectProgram 内并入键；同名同
+            // combos 的重复 pass 在这里就挡掉，省掉无谓的缓存查询）。
+            const dedupe =
+              mp.shader + '\u0000' + effectComboKey(mp.shader, combos) + '\u0000' +
+              mergedTex.map((t) => (t == null ? '\u0001' : String(t))).join('\u0002')
+            if (seen.has(dedupe)) continue
+            seen.add(dedupe)
+            specs.push({ shader: mp.shader, combos, textures: mergedTex })
+          }
+        }
+      }
+      await Promise.all(specs.map((s) => getEffectProgram(s.shader, s.combos, s.textures).catch(() => {})))
+     } catch (err) {
+      console.warn('[we-scene] 程序预建失败（忽略，首帧按旧路径编译）:', (err && err.message) || err)
+     }
     },
     // [we-scene patch 2026-10-03] 注入**模型几何提供者**（宿主的 mdl 渲染器实例）：
     // 材质 shader 路径要用它的 resolveMeshes/resolveMesh 取交错 VBO 与索引缓冲。

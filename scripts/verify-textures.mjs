@@ -2129,8 +2129,14 @@ async function texFailureIsolation() {
   check(!!slice, `必须能在 scene-mount.ts 里定位到 loadTex 切片（\`${LOADTEX_START}\` … \`${LOADTEX_END}\`）`);
   const real = await loadTexIsolationResult(srcText);
   check(real.ok, `loadTex 必须把 reject 折成 null + 带名 warn，并保留缓存/在途去重（${real.why}）`);
-  // 接线：texJobs 仍统一 await；隔离在源头而不是漏掉某个 push 点
-  check(/await Promise\.all\(texJobs\);/.test(srcText), "texJobs 必须仍统一 await（隔离在 loadTex 源头）");
+  // 接线：texJobs 仍统一 await；隔离在源头而不是漏掉某个 push 点。
+  // （渐显 3.1 后统一 await 落在 texJobsSettled：非渐显臂 = texJobs 本身，渐显臂 =
+  //   fadeStaged 逐个加延迟 —— 判据同时钉住「await 仍在」与「派生自 texJobs」两件事。）
+  check(
+    /await Promise\.all\(texJobsSettled\);/.test(srcText) &&
+      /const texJobsSettled = fadeOn \? countJobSettle\(fadeStaged, [\s\S]{0,120}?\) : texJobs;/.test(srcText),
+    "texJobs 必须仍统一 await（隔离在 loadTex 源头；texJobsSettled 必须直接派生自 texJobs）",
+  );
   // [B] 变异红测：删 catch / 删 return null ⇒ 上面那条必须转红
   const noCatch = srcText.replace(".catch((e) => {", ".then((e) => {");
   const noNull = srcText.replace(/return null;\n        \}\);/, "});");

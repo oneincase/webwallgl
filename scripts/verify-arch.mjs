@@ -945,6 +945,20 @@ check(
   }
 }
 
+// ---------- 门禁 21：GL_MAX_TEXTURE_SIZE 直查白名单（perf P0，docs/PERF-PLAN-2026-11.md §2） ----------
+{
+  // 稳态热路径（视频/动图逐帧上传、合成源钳制）只读 createRenderer 的 maxTextureSize
+  // 缓存；全文件直查 GL 的白名单只有两处：创建时初始化 + 合成源惰性兜底。
+  // 新增直查（尤其 renderLayer 的逐帧上传路径）会让多视频层壁纸稳态 CPU 回升 ——
+  // 请改读缓存；确需新位点时更新这里的上限并注释写明。
+  const rendererSrc = fs.readFileSync(path.join(VENDOR, "render/renderer.js"), "utf8");
+  const direct = rendererSrc.split("getParameter(gl.MAX_TEXTURE_SIZE)").length - 1;
+  check(
+    direct <= 2,
+    `GL_MAX_TEXTURE_SIZE 直查白名单（perf P0）：render/renderer.js 直查 ${direct} 处（上限 2：创建时初始化 + 合成源惰性兜底）—— 逐帧路径读 maxTextureSize 缓存`,
+  );
+}
+
 // ---------- 汇总 ----------
 if (errors.length) {
   console.error(`verify-arch：${errors.length} 处边界破坏`);

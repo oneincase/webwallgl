@@ -33,6 +33,16 @@
  *   --settle <ms>    首帧后等待进入稳态的时间（默认 1500）
  *   --budget <ms>    单张总时限，超时算 fail（默认 60000）
  *   --occlude        遮挡 A/B（减法协议拆贡献）：基线后同页量五个稳态窗口
+ *   --again <n>      复装口径：首装测完后在同一浏览器里重载 n 遍再各量一次首帧。
+ *                    首装=首次见到这张壁纸（bake 冷），复装=用户第二次起的每次装载
+ *                    （bake 热）—— perf-bench 默认只量首装，而 P1 的主要收益在首装。
+ *
+ *   「shader 冷」口径（本机首跑）实测（2026-12-06）**无法按需复现**：注释/无用函数/
+ *   死代码/mediump/mix+step 五种 GLSL 层的盐，全部被 ANGLE 翻译期剥掉、折叠，或被
+ *   Metal 系统缓存按优化后形态的键判定同源（mix+step 首遍 124ms 冷、同构复跑 3.5ms 暖）；
+ *   CFFIXED_USER_HOME / MTL_SHADER_CACHE_DIR 也隔不出 Metal 缓存。盲插语句又进不了
+ *   任意 shader 的 main()。所以本机首跑只用 scripts/_probe-p1-timeline.mjs 的一次性
+ *   首装实测观测，不作验收口径。
  *                    —— fps24/fps40（纯降帧，setSceneFps 压上限、不推遮挡）+ pause/
  *                    heavy/light（1s 心跳推送合成遮挡窗，降帧+剔除叠加）。
  *                    剔除贡献 = 纯降帧 − 组合；降帧贡献 = 基线 − 纯降帧。
@@ -315,7 +325,7 @@ const FPS_PROBE = `(() => {
 const TRACE_HOOK = `(() => {
   const S = (window.__trace = {
     t0: performance.now(),
-    net: [], decode: [], upload: { calls: 0, bytes: 0, ms: 0 }, shader: { compiles: 0, links: 0, ms: 0 },
+    net: [], decode: [], upload: { calls: 0, bytes: 0, ms: 0 }, shader: { compiles: 0, links: 0, ms: 0, statusQueries: 0, statusMs: 0 },
     draws: 0, drawsMs: 0, gl: { texImage: 0, texStorage: 0, bufferData: 0, bufferBytes: 0 }, frames: null,
   });
   const now = () => performance.now();
@@ -349,7 +359,7 @@ const TRACE_HOOK = `(() => {
     window.createImageBitmap = function () {
       const args = arguments;
       const t = now();
-      const rec = { t, ms: 0, w: 0, h: 0 };
+      const rec = { t, ms: 0, w: 0, h: 0, probe: window.__hostCapsProbe === true };
       S.decode.push(rec);
       return ocib.apply(this, args).then((bmp) => {
         rec.ms = now() - t; rec.w = bmp.width; rec.h = bmp.height;
@@ -434,6 +444,18 @@ const TRACE_HOOK = `(() => {
       S.shader.links++; S.shader.ms += now() - t;
       return r;
     });
+    // 完成查询（getShaderParameter/getProgramParameter）：编译/链接发出后**同步等结果**的
+    // 代价都在这里，一次一次到 GPU 进程的往返 —— compileShader/linkProgram 本身几乎是零。
+    // 不量它们，「shader Nms」就是盲区（PERF-PLAN §1.1 的教训）。
+    for (const qn of ["getShaderParameter", "getProgramParameter"]) {
+      wrapGL(P, qn, (orig, self, args) => {
+        const t = now();
+        const r = orig.apply(self, args);
+        S.shader.statusQueries++;
+        S.shader.statusMs += now() - t;
+        return r;
+      });
+    }
     wrapGL(P, "bufferData", (orig, self, args) => {
       const t = now();
       const r = orig.apply(self, args);
@@ -499,6 +521,7 @@ function parseArgs(argv) {
     else if (k === "--lib") a.lib = v();
     else if (k === "--out") a.out = v();
     else if (k === "--no-cache") a.cache = true;
+    else if (k === "--again") a.again = Number(v()) || 0;
     else if (k === "--help" || k === "-h") a.help = true;
     else throw new Error(`未知参数：${k}`);
   }
@@ -579,8 +602,34 @@ function aggregateProfile(profile, intervalMs) {
   return { totalMs: +total.toFixed(0), top };
 }
 
+/** __trace 的汇总表达式（首装与复装两处共用）。decodeMs 是并发调用的墙钟**求和**，
+ *  会把「等主线程空闲」也算进去；decodeSpanMs = 首张开始 → 末张就绪，才是关键路径口径。 */
+const TRACE_SUMMARY = `(() => {
+  const S = window.__trace; if (!S) return null;
+  const sum = (list, k) => list.reduce((a, b) => a + (b[k] || 0), 0);
+  const net = S.net.slice().sort((a, b) => ((b.body || 0) + b.head) - ((a.body || 0) + a.head));
+  // 宿主能力探针（renderer/src/host-caps.ts）自己的解码不进指标（发生在装载结束后，
+  // 会撑爆关键路径口径）；只随 decodeTop 带一条供辨认。
+  const dec = S.decode.filter((r) => !r.probe).sort((a, b) => b.ms - a.ms);
+  let span = 0;
+  if (dec.length) {
+    const starts = dec.map((r) => r.t);
+    const ends = dec.map((r) => r.t + r.ms);
+    span = Math.max(...ends) - Math.min(...starts);
+  }
+  return {
+    netCount: S.net.length, netMs: Math.round(sum(S.net, "head") + sum(S.net, "body")),
+    netTop: net.slice(0, 6).map((r) => ({ url: r.url, head: Math.round(r.head), body: Math.round(r.body || 0), bytes: r.bytes || r.declared || 0, status: r.status, error: r.error })),
+    decodeCount: dec.length, decodeMs: Math.round(sum(dec, "ms")), decodeSpanMs: Math.round(span),
+    decodeTop: dec.slice(0, 6).map((r) => ({ ms: Math.round(r.ms), w: r.w, h: r.h, kind: r.kind, error: r.error })),
+    upload: { calls: S.upload.calls, bytes: S.upload.bytes, ms: Math.round(S.upload.ms) },
+    shader: { compiles: S.shader.compiles, links: S.shader.links, ms: Math.round(S.shader.ms), statusQueries: S.shader.statusQueries, statusMs: Math.round(S.shader.statusMs) },
+    draws: S.draws,
+  };
+})()`;
+
 /** 一张壁纸：开新 target → 计时 → 稳态采样 → 关闭 */
-async function measureOne(session, { item, url, steady, settle, budget, trace, profile, allowCache, dpr, occlude, fpsBase }) {
+async function measureOne(session, { item, url, steady, settle, budget, trace, profile, allowCache, dpr, occlude, fpsBase, again = 0 }) {
   const rec = {
     itemId: item.itemId,
     title: item.title,
@@ -736,29 +785,51 @@ async function measureOne(session, { item, url, steady, settle, budget, trace, p
     }
 
     if (trace) {
-      rec.trace = await page
-        .evaluate(`(() => {
-        const S = window.__trace; if (!S) return null;
-        const sum = (list, k) => list.reduce((a, b) => a + (b[k] || 0), 0);
-        const net = S.net.slice().sort((a, b) => ((b.body || 0) + b.head) - ((a.body || 0) + a.head));
-        const dec = S.decode.slice().sort((a, b) => b.ms - a.ms);
-        return {
-          netCount: S.net.length, netMs: Math.round(sum(S.net, "head") + sum(S.net, "body")),
-          netTop: net.slice(0, 6).map((r) => ({ url: r.url, head: Math.round(r.head), body: Math.round(r.body || 0), bytes: r.bytes || r.declared || 0, status: r.status, error: r.error })),
-          decodeCount: S.decode.length, decodeMs: Math.round(sum(S.decode, "ms")),
-          decodeTop: dec.slice(0, 6).map((r) => ({ ms: Math.round(r.ms), w: r.w, h: r.h, kind: r.kind, error: r.error })),
-          upload: { calls: S.upload.calls, bytes: S.upload.bytes, ms: Math.round(S.upload.ms) },
-          shader: { compiles: S.shader.compiles, links: S.shader.links, ms: Math.round(S.shader.ms) },
-          draws: S.draws,
-        };
-      })()`)
-        .catch(() => null);
+      rec.trace = await page.evaluate(TRACE_SUMMARY).catch(() => null);
     }
 
     // 烘焙的正式统计字段（__memStats().bake）：A/B 报告要能看出命中/补烘，而不是只看耗时
     rec.bakeStats = await page
       .evaluate("(() => { const m = window.__memStats && window.__memStats(); return (m && m.bake) || null; })()")
       .catch(() => null);
+
+    // 复装口径（--again N）：同一浏览器里重载 N 遍再各量一次首帧。第一遍重载前先给
+    // 补烘队列（首帧后逐条写 Cache-API，条间 8ms）留收尾时间 —— 这样复装才是 bake 热
+    // （= 用户第二次起的每次装载）；首装本身已经由 settle+steady+遮挡窗给了它充足时间。
+    if (again > 0 && !rec.fail) {
+      rec.again = [];
+      for (let i = 0; i < again; i++) {
+        await sleep(2500);
+        const nav2 = Date.now();
+        await page.cdp.send("Page.navigate", { url });
+        const deadline2 = Date.now() + budget;
+        let ff2 = null;
+        while (Date.now() < deadline2) {
+          ff2 = await page.evaluate("window.__perf && window.__perf.firstFrameMs").catch(() => null);
+          if (typeof ff2 === "number" && ff2 > 0) break;
+          ff2 = null;
+          await sleep(25);
+        }
+        const r2 = { pass: i + 1, wallMs: Date.now() - nav2 };
+        if (ff2 == null) {
+          r2.fail = "复装首帧超时";
+          rec.again.push(r2);
+          console.log(`  ↻ 复装#${i + 1} ✗ ${r2.fail}`);
+          break;
+        }
+        r2.ttffMs = Math.round(ff2);
+        if (trace) r2.trace = await page.evaluate(TRACE_SUMMARY).catch(() => null);
+        r2.bakeStats = await page
+          .evaluate("(() => { const m = window.__memStats && window.__memStats(); return (m && m.bake) || null; })()")
+          .catch(() => null);
+        rec.again.push(r2);
+        console.log(
+          `  ↻ 复装#${i + 1} ${String(r2.ttffMs).padStart(6)}ms` +
+            (r2.trace ? `  解码 跨${r2.trace.decodeSpanMs}ms(和${r2.trace.decodeMs},n${r2.trace.decodeCount}) shader ${r2.trace.shader.ms}ms(查询 ${r2.trace.shader.statusMs}ms×${r2.trace.shader.statusQueries})` : "") +
+            (r2.bakeStats ? `  bake[命中 ${r2.bakeStats.hits} 补烘 ${r2.bakeStats.baked}]` : ""),
+        );
+      }
+    }
     rec.diag = (session.__diag ?? []).slice(diagFrom).slice(profile ? -60 : -12);
     rec.errors = (await page.evaluate("window.__perf && window.__perf.errors").catch(() => [])) ?? [];
     return rec;
@@ -810,7 +881,7 @@ export async function main(argv = process.argv) {
   console.log(
     `[perf-bench] 库 ${lib.length} 张，本次 ${selected.length} 张（${Object.entries(typeCount)
       .map(([k, v]) => `${k}×${v}`)
-      .join(" / ")}），trace=${args.trace} profile=${args.profile} 后端=${args.software ? "software" : "gpu"} dpr=${args.dpr || "auto"} fps=${args.fps} bake=${args.noBake ? "off" : "on"} ${args.noQuality ? "quality=auto" : `aa=${args.aa ?? "off"} pp=${args.pp ?? "high"} pq=${args.pq ?? "high"}`}`,
+      .join(" / ")}），trace=${args.trace} profile=${args.profile} 后端=${args.software ? "software" : "gpu"} dpr=${args.dpr || "auto"} fps=${args.fps} bake=${args.noBake ? "off" : "on"}${args.again ? ` 复装×${args.again}` : ""} ${args.noQuality ? "quality=auto" : `aa=${args.aa ?? "off"} pp=${args.pp ?? "high"} pq=${args.pq ?? "high"}`}`,
   );
 
   const { server, port, diag } = await startServer({ dist: args.dist, lib: args.lib, allowCache: args.cache });
@@ -867,7 +938,8 @@ export async function main(argv = process.argv) {
             dpr: args.dpr,
             occlude: args.occlude,
             fpsBase: args.fps || 60,
-          });
+            again: args.again,
+                      });
         } catch (e) {
           rec = { itemId: item.itemId, title: item.title, type: item.type, sizeBytes: item.sizeBytes, fail: String(e.message).slice(0, 200) };
         }
@@ -879,7 +951,7 @@ export async function main(argv = process.argv) {
               (rec.bakeStats
                 ? `  bake[命中 ${rec.bakeStats.hits} 补烘 ${rec.bakeStats.baked} 未命中 ${rec.bakeStats.misses} ${rec.bakeStats.backend}]`
                 : "") +
-              (rec.trace ? `  ${rec.trace.netCount}req/${rec.trace.netMs}ms 解码 ${rec.trace.decodeMs}ms(${rec.trace.decodeCount}) 上传 ${rec.trace.upload.ms}ms(${(rec.trace.upload.bytes / 1e6).toFixed(1)}MB) shader ${rec.trace.shader.ms}ms(${rec.trace.shader.compiles}c)` : ""),
+              (rec.trace ? `  ${rec.trace.netCount}req/${rec.trace.netMs}ms 解码 跨${rec.trace.decodeSpanMs}ms(和${rec.trace.decodeMs},n${rec.trace.decodeCount}) 上传 ${rec.trace.upload.ms}ms(${(rec.trace.upload.bytes / 1e6).toFixed(1)}MB) shader ${rec.trace.shader.ms}ms(${rec.trace.shader.compiles}c + 查询 ${rec.trace.shader.statusMs}ms×${rec.trace.shader.statusQueries})` : ""),
           );
           if (rec.occlusion) {
             for (const [mode, o] of Object.entries(rec.occlusion)) {
@@ -981,6 +1053,16 @@ export async function main(argv = process.argv) {
   console.log(
     `ttff 中位数 ${Math.round(med(ok.map((r) => r.ttffMs)))}ms｜cpu% 中位数 ${med(ok.map((r) => r.steady.cpuPercent))}%｜fps 中位数 ${med(ok.map((r) => r.steady.fpsAvg))}｜失败 ${results.length - ok.length}/${results.length}`,
   );
+  if (args.again > 0) {
+    const goods = ok.flatMap((r) => r.again ?? []).filter((x) => !x.fail);
+    const all = ok.flatMap((r) => r.again ?? []);
+    if (all.length) {
+      const vals = goods.map((x) => x.ttffMs).sort((a, b) => a - b);
+      console.log(
+        `复装（bake 热）n=${goods.length}/${all.length} ttff 中位数 ${vals.length ? Math.round(vals[Math.floor(vals.length / 2)]) : "-"}ms / P90 ${vals.length ? Math.round(vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.9))]) : "-"}ms / 最大 ${vals.length ? Math.round(vals[vals.length - 1]) : "-"}ms`,
+      );
+    }
+  }
   console.log(`JSON: ${outFile}`);
   return results.some((r) => r.fail) ? 1 : 0;
 }

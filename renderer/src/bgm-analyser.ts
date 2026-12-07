@@ -39,6 +39,13 @@ export type BgmAnalyser = {
    * 三端都可靠的音量/静音开关。
    */
   setVolume(v: number): void;
+  /**
+   * 把 attach 登记过的元素真正路由进 WebAudio 图。AudioContext 的创建实测 42–55ms
+   * （P1-4），由调用方在首帧之后的独立任务里调用，不再占装配/首帧的时间。
+   * 无 AudioContext 环境（Node / 被策略禁用）静默放弃：元素保持未路由，声音照常
+   * 走元素自身的 muted/volume 语义。
+   */
+  flush(): void;
   dispose(): void;
 };
 
@@ -83,21 +90,35 @@ export function createBgmAnalyser(): BgmAnalyser {
     }
   };
 
+  // P1-4：attach 只登记，建图（含 new AudioContext，实测 42–55ms）挪到 flush()。
+  // 未路由期间元素走自身的 muted/volume（WebKit 上本就生效），flush 后由主增益接管。
+  const pending: HTMLAudioElement[] = [];
+
   const attach = (audio: HTMLAudioElement) => {
     if (!audio || attached.has(audio)) return;
-    if (!ensureCtx() || !ctx || !analyser) return;
-    try {
-      const node = ctx.createMediaElementSource(audio);
-      node.connect(analyser);
-      // 出声通路必须经过主增益再进 destination：直连会让 WKWebView 忽略元素的
-      // muted/volume（见 setVolume 注释），静音失效。
-      if (masterGain) node.connect(masterGain);
-      attached.add(audio);
-      routed.add(audio);
-      elements.push(audio);
-    } catch {
-      // 元素已被别处接过 source（理论上 WeakSet 已挡）等：放弃分析，声音照常。
-      attached.add(audio);
+    attached.add(audio);
+    pending.push(audio);
+  };
+
+  const flush = (): void => {
+    if (!pending.length) return;
+    if (!ensureCtx() || !ctx || !analyser) {
+      // 无 AudioContext：放弃分析，元素保持未路由（声音照常，属性语义不变）
+      pending.length = 0;
+      return;
+    }
+    for (const audio of pending.splice(0, pending.length)) {
+      try {
+        const node = ctx.createMediaElementSource(audio);
+        node.connect(analyser);
+        // 出声通路必须经过主增益再进 destination：直连会让 WKWebView 忽略元素的
+        // muted/volume（见 setVolume 注释），静音失效。
+        if (masterGain) node.connect(masterGain);
+        routed.add(audio);
+        elements.push(audio);
+      } catch {
+        // 元素已被别处接过 source（理论上 attached 已挡）等：放弃分析，声音照常。
+      }
     }
   };
 
@@ -147,9 +168,10 @@ export function createBgmAnalyser(): BgmAnalyser {
     masterGain = null;
     freq = null;
     elements.length = 0;
+    pending.length = 0;
   };
 
-  return { attach, routes, readBands, resume, setVolume, dispose };
+  return { attach, flush, routes, readBands, resume, setVolume, dispose };
 }
 
 /**

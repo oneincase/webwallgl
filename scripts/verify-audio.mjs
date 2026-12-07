@@ -538,6 +538,47 @@ export function update(value) {
     const ones = [...s.left64].filter((v) => v >= 0.999).length;
     check(ones < 64, `典型音乐不应全频段钳满（${ones}/64 段=1）`);
   }
+  // P1-4（2026-12-06）：AudioContext 的创建（无头真机实测 42–55ms）不得发生在 attach 里
+  // —— attach 只登记，建图挪到 flush()，由 scene-mount 在首帧后的独立任务里调。
+  {
+    const src = fs.readFileSync(join(ROOT, "renderer/src/bgm-analyser.ts"), "utf8");
+    const attachSlice = /const attach = \(audio: HTMLAudioElement\) => \{[\s\S]*?\n  \};/.exec(src)?.[0] ?? "";
+    check(!!attachSlice, "P1-4: bgm-analyser 应能定位 attach 切片");
+    check(!/ensureCtx|createMediaElementSource|new AC\(/.test(attachSlice),
+      "P1-4: attach 不得建图/建上下文（ensureCtx 与 createMediaElementSource 必须只在 flush 路径）");
+    check(/const flush = \(\): void => \{/.test(src), "P1-4: analyser 必须有 flush()（延迟建图入口）");
+    // 无 AudioContext 环境（Node 即是）：attach→flush 全程不得抛、不得路由、频谱为 null
+    {
+      const a = bgm.createBgmAnalyser();
+      const el = { paused: true };
+      let threw = "";
+      try {
+        a.attach(el);
+        a.attach(el); // 幂等
+        a.flush();
+      } catch (e) {
+        threw = String((e && e.message) || e);
+      }
+      check(threw === "", `P1-4: 无 AudioContext 下 attach+flush 不得抛（${threw}）`);
+      check(a.routes(el) === false, "P1-4: 无 AudioContext 时 flush 后必须保持未路由（放弃分析，声音照常）");
+      check(a.readBands() === null, "P1-4: 无 AudioContext 时 readBands 必须为 null");
+      a.setVolume(0.5);
+      a.dispose();
+    }
+    // 接线判据：首帧链上必须排 flush；脚本触发的 play() 路径必须先补路由
+    const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const flushWired = /rt\.onFirstFrame = \(\) => \{[\s\S]{0,200}?bgm\.flush\(\)/.test(msrc);
+    check(flushWired, "P1-4: scene-mount 必须把 bgm.flush 挂进首帧链（AudioContext 挪到首帧后）");
+    check(/bgm\.flush\(\);[\s\S]{0,120}?bgm\.resume\(\)/.test(msrc),
+      "P1-4: startsilent 的脚本 play() 路径必须先补路由（flush）再放声");
+    // 变异红测：摘掉首帧 flush 接线（整条双 rAF 排程）⇒ 接线判据必须转红。
+    // 接线形态若变，本条「命中源码」会转红提醒同步更新变异。
+    const MUT_WIRING = "requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => bgm.flush(), 0)));";
+    const mutated = msrc.replace(MUT_WIRING, "");
+    check(mutated !== msrc, "P1-4: 变异（摘 flush 接线）必须命中源码（判据失去牙齿）");
+    check(flushWired && !/rt\.onFirstFrame = \(\) => \{[\s\S]{0,200}?bgm\.flush\(\)/.test(mutated),
+      "P1-4: 变异（摘 flush 接线）必须让接线判据转红");
+  }
 }
 
 if (errors.length) {

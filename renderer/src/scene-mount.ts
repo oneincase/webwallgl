@@ -4,6 +4,7 @@ import { classifyDiag } from "./diag-level";
 import { occlusionFpsCap, roiWorldRects, type WorldRect } from "./occlusion";
 // 3.1 渐显：进度纯函数（离线判据直接跑）与 job 完成计数包装。
 import { countJobSettle, fadeOpacityOf } from "./fade-in";
+import { probeHostCaps } from "./host-caps";
 import { estimateGpuBytes as estimateGpuBytesPure, footprintTarget, isSmallTexture, layerFootprintPx, looksOpaque as looksOpaquePure, pickMipLevel as pickMipLevelPure, resourcesOff, scaleFrames, targetLong, texResScale } from "./resource-scale";
 import { httpSource, workshopIdFromSourceKey } from "./api/source";
 // M12（EDITOR-COMPLETION-PLAN §2 B1 / B2）：增量装配的数组手术与 overlay 几何 / GL pass。
@@ -3599,6 +3600,11 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         };
       }
       await Promise.all(texJobsSettled);
+      // P1-2：首帧效果/材质程序预建。贴图就绪后立刻按渲染循环同口径并发编译，
+      // 与装配段（粒子/文本/BGM/相机）重叠；kickLoop 前 await 收尾，首帧零编译。
+      // 失败在 prewarmPrograms 内静默：首帧按旧路径重试并照旧报诊断，行为不变。
+      const prewarmPrograms: Promise<void> | null =
+        typeof renderer.prewarmPrograms === "function" ? renderer.prewarmPrograms(scene.layers, textures) : null;
       if (fadeOn) {
         // 终点 = 资源全部就绪（首帧时刻）：预览循环停摆、opacity 拉满；真循环首帧
         // 清内联样式（包 onFirstFrame 而不是改 renderLoopImpl —— 首帧语义不动）。
@@ -4032,6 +4038,16 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
       // WKWebView 上 BGM 会以全音量漏出来（元素 muted 路由后不生效）。
       bgm.setVolume(effectiveUserVolume(rt, cfg));
       const bgmCleanup = () => bgm.dispose();
+      // P1-4：AudioContext 的创建（实测 42–55ms）从 attach 挪到了 flush，flush 排在
+      // 首帧**两帧之后**的独立任务里 —— onFirstFrame 在首帧画完的同一 rAF 任务里触发，
+      // 只垫一个 setTimeout 仍会被首帧统计（fps 要第二帧才 >0）算进 TTFF；双 rAF 让
+      // 建图成本落在第三帧（对 60fps 的观感与口径都不可见）。频谱桥晚两帧起步。
+      // onFirstFrame 是单槽 —— 与渐显的包装同链：先调前者，再排 flush。
+      const bgmPrevFirst = rt.onFirstFrame;
+      rt.onFirstFrame = () => {
+        if (bgmPrevFirst) bgmPrevFirst();
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => bgm.flush(), 0)));
+      };
       for (const layer of scene.layers) {
         if (!layer.sound || !layer.sound.length) continue;
         try {
@@ -4072,6 +4088,9 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
                     /* 忽略 */
                   }
                 }
+                // 脚本触发的 play 可能发生在首帧 flush 之前：先补路由，保证可听性
+                // 一开始就由主增益接管（WebKit 上路由后元素 muted 不再生效，见上）。
+                bgm.flush();
                 bgm.resume();
                 void au.play().catch(() => {});
                 // 脚本显式播放的曲目 = 「正在播放」的媒体（面板歌名/显隐的数据源）。
@@ -4107,6 +4126,9 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             wallpaperAudio.register(au, layer.name || "");
             if (!layer.soundprops?.startsilent && !rt.paused) {
               soundWant.add(au);
+              // 装配期自动开播不 flush（那会把 AudioContext 的 ~45ms 拉回首帧前）：
+              // 此时元素尚未路由，按元素自身 muted/volume 出声，首帧后的 flush 再把
+              // 它接进增益图（听感上是一次平滑的通路切换，静音配置全程无声）。
               bgm.resume();
               void au.play().catch(() => {});
             }
@@ -8849,6 +8871,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         applyLiveProps(pendingWire);
         pendingWire = null;
       }
+      // P1-2：收尾程序预建（大多已在装配段重叠完成；这里兜住尾差）——首帧零编译。
+      if (prewarmPrograms) await prewarmPrograms;
       kickLoop();
       {
         const ortho = (scene as any).general?.orthogonalprojection;
@@ -8885,6 +8909,10 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         }
       }
       reportDiag(rt, cfg, `renderer started: ${scene.layers.length} layers`, "info");
+      // P1 宿主能力探针（PERF-PLAN §7.6）：一行 diag 报 WebKit 关键能力/开销（KHR 扩展、
+      // Blob Worker、Worker 解码+回传、主线程解码尾巴、AudioContext 创建），首帧 2s 后
+      // 空闲时跑，绝不抛；本机 Chrome 的读数见各子项提交记录，WebKit 读数以此为准。
+      void probeHostCaps().then((line) => reportDiag(rt, cfg, line, "info"));
     } catch (e) {
       // 渐显开启时任何失败出口都必须还原可见性：降级页/onError 面对的是画布，
       // 留着 opacity:0 等于把兜底一起吞掉（fade-in.ts 头注释的时序契约第 3 条）。
