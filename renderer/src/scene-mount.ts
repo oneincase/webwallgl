@@ -3599,6 +3599,11 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         };
       }
       await Promise.all(texJobsSettled);
+      // P1-2：首帧效果/材质程序预建。贴图就绪后立刻按渲染循环同口径并发编译，
+      // 与装配段（粒子/文本/BGM/相机）重叠；kickLoop 前 await 收尾，首帧零编译。
+      // 失败在 prewarmPrograms 内静默：首帧按旧路径重试并照旧报诊断，行为不变。
+      const prewarmPrograms: Promise<void> | null =
+        typeof renderer.prewarmPrograms === "function" ? renderer.prewarmPrograms(scene.layers, textures) : null;
       if (fadeOn) {
         // 终点 = 资源全部就绪（首帧时刻）：预览循环停摆、opacity 拉满；真循环首帧
         // 清内联样式（包 onFirstFrame 而不是改 renderLoopImpl —— 首帧语义不动）。
@@ -8865,6 +8870,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         applyLiveProps(pendingWire);
         pendingWire = null;
       }
+      // P1-2：收尾程序预建（大多已在装配段重叠完成；这里兜住尾差）——首帧零编译。
+      if (prewarmPrograms) await prewarmPrograms;
       kickLoop();
       {
         const ortho = (scene as any).general?.orthogonalprojection;

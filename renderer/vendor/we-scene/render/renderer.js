@@ -1323,6 +1323,10 @@ export function createRenderer(canvas, opts = {}) {
 
   // 效果 shader 缓存：key = effectComboKey(shaderName, combos)
   const progCache = new Map()
+  // [P1-2] 在途程序表：key → 编译中的 Promise。prewarmPrograms（装配末尾预建）与首帧
+  // 渲染、prepareMeshMaterial 并发请求同一 (shader, combos) 时共享同一次编译 —— 不重复
+  // 链接，也不会出现「首帧抢跑 → null 永久哨兵」的 F17 竞态（哨兵只在真编译失败后写）。
+  const progInflight = new Map()
   const includeCache = new Map()
   const shaderSrcCache = new Map()
   // 解析 material 元数据：uniform 声明行注释里的 {"material":"speedx","default":1} → { speedx: { uniform, default } }
@@ -1459,6 +1463,10 @@ export function createRenderer(canvas, opts = {}) {
       if (hit === null) throw new Error('shader=' + shaderName + ' 编译失败（已缓存）')
       return hit
     }
+    // [P1-2] 在途去重：并发调用共享同一次编译（见 progInflight 注释）
+    const inflight = progInflight.get(key)
+    if (inflight) return inflight
+    const build = (async () => {
     // include 同步缓存：miss 时记录并补拉，重试转译
     for (let attempt = 0; attempt < 4; attempt++) {
       const missing = new Set()
@@ -1549,6 +1557,11 @@ export function createRenderer(canvas, opts = {}) {
       }))
     }
     throw new Error('include 解析失败: ' + shaderName)
+    })()
+    progInflight.set(key, build)
+    return build.finally(() => {
+      progInflight.delete(key)
+    })
   }
 
   const whiteTex = glReg.texture(makeTexture(gl, new Uint8Array([255, 255, 255, 255]), 1, 1))
@@ -5766,6 +5779,68 @@ export function createRenderer(canvas, opts = {}) {
         )
         return false
       }
+    },
+    /**
+     * [P1-2] 首帧程序预建（PERF-PLAN P1-2）：贴图就绪后、渲染循环开始前，按渲染循环
+     * **同一套合并规则**（combos / 场景覆盖 / oscilloscope 特例 / textureFallbacks 回落）
+     * 算出首帧要请求的全部 (shader, combos, textures) 并发建好。progCache 命中后首帧
+     * 只剩绘制，hlsl2glsl 转译与链接开销移进装配段与其它装配工作重叠。
+     * 失败在这里**静默**：首帧按旧路径请求时会重试并照旧报诊断/写 null 哨兵，行为不变。
+     * 可见性与渲染循环同口径（visible === false 跳过；脚本中途翻可见的层回退首帧编译）。
+     * 本函数**永不抛**：内部任何意外都降级为 console.warn，装配/首帧行为不变。
+     * @param textures 渲染循环同一张「名字 → 纹理」表（scene-mount 装配时的 textures），
+     *   textureFallbacks 回落判定用它（与 renderEffectChain 同口径）。
+     */
+    async prewarmPrograms(layers, textures) {
+     try {
+      const specs = []
+      const seen = new Set()
+      for (const layer of layers || []) {
+        if (!layer || layer.visible === false) continue
+        for (const eff of layer.effects || []) {
+          const passes = eff.materialPasses || []
+          for (let pi = 0; pi < passes.length; pi++) {
+            const mp = passes[pi]
+            const ov = eff.passes && eff.passes[pi]
+            if (!mp || !mp.shader) continue
+            // —— 以下与 renderEffectChain 的 pass 头部逐条对应（改那边必须同步这里）——
+            const combos = { ...(mp.combos || {}), ...((ov && ov.combos) || {}) }
+            if (/audio_responsive_oscilloscope/i.test(mp.shader || '')) {
+              const oc = (ov && ov.combos) || {}
+              const mc = mp.combos || {}
+              if (oc.WRITEALPHA === undefined && mc.WRITEALPHA === undefined) combos.WRITEALPHA = 1
+              if (oc.TRANSPARENCY === undefined && mc.TRANSPARENCY === undefined) combos.TRANSPARENCY = 1
+            }
+            const mpT = mp.textures || []
+            const ovT = (ov && ov.textures) || []
+            const mergedTex = []
+            for (let i = 0; i < Math.max(mpT.length, ovT.length); i++) {
+              mergedTex[i] = ovT[i] !== undefined && ovT[i] !== null ? ovT[i] : mpT[i] !== undefined ? mpT[i] : null
+            }
+            if (ov && Array.isArray(ov.textureFallbacks)) {
+              for (let i = 0; i < mergedTex.length; i++) {
+                const nm = mergedTex[i]
+                if (typeof nm !== 'string' || nm === '') continue
+                if (textures && textures.get(nm)) continue
+                const fb = ov.textureFallbacks[i]
+                if (fb) mergedTex[i] = fb
+              }
+            }
+            // 去重口径含纹理名（texCombos 只在 getEffectProgram 内并入键；同名同
+            // combos 的重复 pass 在这里就挡掉，省掉无谓的缓存查询）。
+            const dedupe =
+              mp.shader + '\u0000' + effectComboKey(mp.shader, combos) + '\u0000' +
+              mergedTex.map((t) => (t == null ? '\u0001' : String(t))).join('\u0002')
+            if (seen.has(dedupe)) continue
+            seen.add(dedupe)
+            specs.push({ shader: mp.shader, combos, textures: mergedTex })
+          }
+        }
+      }
+      await Promise.all(specs.map((s) => getEffectProgram(s.shader, s.combos, s.textures).catch(() => {})))
+     } catch (err) {
+      console.warn('[we-scene] 程序预建失败（忽略，首帧按旧路径编译）:', (err && err.message) || err)
+     }
     },
     // [we-scene patch 2026-10-03] 注入**模型几何提供者**（宿主的 mdl 渲染器实例）：
     // 材质 shader 路径要用它的 resolveMeshes/resolveMesh 取交错 VBO 与索引缓冲。
