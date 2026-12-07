@@ -359,7 +359,7 @@ const TRACE_HOOK = `(() => {
     window.createImageBitmap = function () {
       const args = arguments;
       const t = now();
-      const rec = { t, ms: 0, w: 0, h: 0 };
+      const rec = { t, ms: 0, w: 0, h: 0, probe: window.__hostCapsProbe === true };
       S.decode.push(rec);
       return ocib.apply(this, args).then((bmp) => {
         rec.ms = now() - t; rec.w = bmp.width; rec.h = bmp.height;
@@ -608,17 +608,19 @@ const TRACE_SUMMARY = `(() => {
   const S = window.__trace; if (!S) return null;
   const sum = (list, k) => list.reduce((a, b) => a + (b[k] || 0), 0);
   const net = S.net.slice().sort((a, b) => ((b.body || 0) + b.head) - ((a.body || 0) + a.head));
-  const dec = S.decode.slice().sort((a, b) => b.ms - a.ms);
+  // 宿主能力探针（renderer/src/host-caps.ts）自己的解码不进指标（发生在装载结束后，
+  // 会撑爆关键路径口径）；只随 decodeTop 带一条供辨认。
+  const dec = S.decode.filter((r) => !r.probe).sort((a, b) => b.ms - a.ms);
   let span = 0;
-  if (S.decode.length) {
-    const starts = S.decode.map((r) => r.t);
-    const ends = S.decode.map((r) => r.t + r.ms);
+  if (dec.length) {
+    const starts = dec.map((r) => r.t);
+    const ends = dec.map((r) => r.t + r.ms);
     span = Math.max(...ends) - Math.min(...starts);
   }
   return {
     netCount: S.net.length, netMs: Math.round(sum(S.net, "head") + sum(S.net, "body")),
     netTop: net.slice(0, 6).map((r) => ({ url: r.url, head: Math.round(r.head), body: Math.round(r.body || 0), bytes: r.bytes || r.declared || 0, status: r.status, error: r.error })),
-    decodeCount: S.decode.length, decodeMs: Math.round(sum(S.decode, "ms")), decodeSpanMs: Math.round(span),
+    decodeCount: dec.length, decodeMs: Math.round(sum(dec, "ms")), decodeSpanMs: Math.round(span),
     decodeTop: dec.slice(0, 6).map((r) => ({ ms: Math.round(r.ms), w: r.w, h: r.h, kind: r.kind, error: r.error })),
     upload: { calls: S.upload.calls, bytes: S.upload.bytes, ms: Math.round(S.upload.ms) },
     shader: { compiles: S.shader.compiles, links: S.shader.links, ms: Math.round(S.shader.ms), statusQueries: S.shader.statusQueries, statusMs: Math.round(S.shader.statusMs) },

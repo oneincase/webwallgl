@@ -4,6 +4,7 @@ import { classifyDiag } from "./diag-level";
 import { occlusionFpsCap, roiWorldRects, type WorldRect } from "./occlusion";
 // 3.1 渐显：进度纯函数（离线判据直接跑）与 job 完成计数包装。
 import { countJobSettle, fadeOpacityOf } from "./fade-in";
+import { probeHostCaps } from "./host-caps";
 import { estimateGpuBytes as estimateGpuBytesPure, footprintTarget, isSmallTexture, layerFootprintPx, looksOpaque as looksOpaquePure, pickMipLevel as pickMipLevelPure, resourcesOff, scaleFrames, targetLong, texResScale } from "./resource-scale";
 import { httpSource, workshopIdFromSourceKey } from "./api/source";
 // M12（EDITOR-COMPLETION-PLAN §2 B1 / B2）：增量装配的数组手术与 overlay 几何 / GL pass。
@@ -8908,6 +8909,10 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         }
       }
       reportDiag(rt, cfg, `renderer started: ${scene.layers.length} layers`, "info");
+      // P1 宿主能力探针（PERF-PLAN §7.6）：一行 diag 报 WebKit 关键能力/开销（KHR 扩展、
+      // Blob Worker、Worker 解码+回传、主线程解码尾巴、AudioContext 创建），首帧 2s 后
+      // 空闲时跑，绝不抛；本机 Chrome 的读数见各子项提交记录，WebKit 读数以此为准。
+      void probeHostCaps().then((line) => reportDiag(rt, cfg, line, "info"));
     } catch (e) {
       // 渐显开启时任何失败出口都必须还原可见性：降级页/onError 面对的是画布，
       // 留着 opacity:0 等于把兜底一起吞掉（fade-in.ts 头注释的时序契约第 3 条）。
