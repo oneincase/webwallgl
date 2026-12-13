@@ -521,7 +521,18 @@ const ids = fs.existsSync(LIB)
   if (!/ps\.setVisible\(!!layer\.visible\)/.test(mount) && !/setVisible\(!!layer\.visible\)/.test(mount)) {
     fail("applyLiveProps / 装配必须按 layer.visible 同步粒子 setVisible");
   }
-  ok("scene-mount：隐藏层也装粒子；热更 visible 绑定不被拖拽脚本短路；粒子 override/显隐可热更");
+  // #33：文字层的内容/字号同样是装配期烘进 layer 的副本；热更分支缺回写就会出现
+  // 「诊断有 props hot、画面仍是默认串」。只认 applyLiveProps 块内的分支，避免
+  // 注释或装配期代码把这条静态判据假绿。
+  const liveStart = mount.indexOf("const applyLiveProps");
+  const liveEnd = liveStart >= 0 ? mount.indexOf("pauseImpl", liveStart) : -1;
+  const liveBlock = liveStart >= 0 && liveEnd > liveStart ? mount.slice(liveStart, liveEnd) : "";
+  if (!/boundUserName\(src\.text\)/.test(liveBlock)
+    || !/boundUserName\(src\.pointsize\)/.test(liveBlock)
+    || !/layer\.textPointsize\s*=/.test(liveBlock)) {
+    fail("applyLiveProps 必须回写 text/pointsize 的用户绑定（#33 文字层热更）");
+  }
+  ok("scene-mount：隐藏层也装粒子；热更 visible 绑定不被拖拽脚本短路；粒子 override/显隐与文字/字号可热更");
 
   const d = load("3299228616");
   if (!d) {

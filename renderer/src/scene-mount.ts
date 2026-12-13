@@ -7880,6 +7880,24 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
           if (uA && uA in changed) layer.alpha = scn.parseNum(src.alpha, 1);
           const uB = boundUserName(src.brightness);
           if (uB && uB in changed) layer.brightness = scn.parseNum(src.brightness, 1);
+          // #33：文字内容 / 字号是装配期烘进 `layer` 的副本（parse 时只解一次），
+          // `applyLiveProps` 此前没有对应分支 ⇒ 「自定义文字」热更只改了
+          // `src.text.value`，画面仍是默认串。与 visible/color/alpha/scale 同一口径：
+          // 只回写本次有变化的绑定。字号变化只重排版，不重新推导 boxW/boxH（与其它
+          // 尺寸类属性同一已知限制）。
+          if (layer.isText) {
+            const uTxt = boundUserName(src.text);
+            if (uTxt && uTxt in changed) {
+              const tv = src.text && typeof src.text === "object" ? src.text.value : src.text;
+              layer.text = tv === null || tv === undefined ? "" : String(tv);
+            }
+            const uPt = boundUserName(src.pointsize);
+            if (uPt && uPt in changed) {
+              const pv = src.pointsize && typeof src.pointsize === "object" ? src.pointsize.value : src.pointsize;
+              const n = Number(pv);
+              if (Number.isFinite(n) && n > 0) layer.textPointsize = Math.max(1, n);
+            }
+          }
           // scale 绑 slider（标量广播成三分量）：写 local 槽并重合成子树 world，与编辑器拖缩放同一路径
           const uS = boundUserName(src.scale);
           if (uS && uS in changed) void setLayerPropsImpl(layer.id, { scale: scn.parseVec3(src.scale) }).catch(() => {});
