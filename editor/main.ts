@@ -65,7 +65,8 @@ import { createElementAudioSource, type ElementAudioSource } from "./audio-live"
 import { mountPerfPanel } from "./ui/perf-panel";
 import { bindThemeButton } from "../shared/workbench/theme";
 import { applyEditorStatic, et, hasText } from "./i18n";
-import { resetEditorLayout } from "./layout";
+import { canvasTools } from "./ui/canvas-tools";
+import { editorPanels, resetEditorLayout } from "./layout";
 import { clampPoint, createPointerStudio } from "./pointer-studio";
 import { overlayAssets, type OverlayAssets } from "./assets";
 import {
@@ -777,6 +778,15 @@ onChangeLang(() => {
 });
 
 // ---------- 视口：按宽高比摆舞台 ----------
+
+const viewTools = canvasTools(viewportEl, stageEl, mode => {
+  inspTab = mode === "base" ? "props" : mode;
+  editorPanels.right.setCollapsed(false);
+  editorPanels.bottom.setCollapsed(mode !== "logic");
+  document.querySelector<HTMLElement>('#ed-right [data-tab="inspector"]')?.click();
+  setTlDockH(mode === "anim" ? 255 : 145);
+  renderInspector();
+});
 
 function layoutStage() {
   const style = getComputedStyle(viewportEl);
@@ -2581,6 +2591,67 @@ async function runExport(id: string) {
 
 let lastPick: { key: string; idx: number } | null = null;
 
+stageEl.addEventListener("dblclick", e => {
+  const n = selectedNode();
+  if (!n || n.kind !== "text" || !overlay || isLocked(n.id) || isScriptedText(n.obj)) return;
+  if (isBoundText(n.obj)) {
+    document.querySelector<HTMLElement>('[data-tab="config"]')?.click();
+    return;
+  }
+  const target = doc;
+  const r = viewportEl.getBoundingClientRect();
+  const input = document.createElement("textarea");
+  input.className = "ed-inline-text";
+  input.value = textValue(n.obj);
+  input.title = et("ws.edit");
+  input.style.left = Math.max(0,Math.min(r.width-330,e.clientX-r.left))+"px";
+  input.style.top = Math.max(0,Math.min(r.height-90,e.clientY-r.top))+"px";
+  viewportEl.append(input);
+  input.focus();
+  input.select();
+  input.onkeydown = ev => {
+    if (ev.isComposing) return;
+    if (ev.key === "Escape") { input.value = textValue(n.obj); input.blur(); }
+    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); input.blur(); }
+  };
+  input.onblur = () => {
+    input.remove();
+    if (target === doc && input.value !== textValue(n.obj))
+      void textEdit(n, "tx.content", [getTextFields(n.obj).font], o => setTextValue(o,input.value));
+  };
+});
+
+// Alt-click still cycles overlapping layers. Only a completed drag creates a copy.
+stageEl.addEventListener("pointerdown", e => {
+  if (!e.altKey || e.button || !editor || !doc || selectedId === null || isLocked(selectedId) || geomModal()) return;
+  const start = canvasPoint(e);
+  const source = selectedId;
+  const p = editor.getLayerProps(Number(source));
+  if (!start || !p || !overSelected(start.x,start.y)) return;
+  const target = doc;
+  stageEl.setPointerCapture(e.pointerId);
+  const finish = (ev: PointerEvent) => {
+    if (ev.pointerId !== e.pointerId) return;
+    stageEl.removeEventListener("pointerup", finish);
+    stageEl.removeEventListener("pointercancel", finish);
+    if (ev.type === "pointercancel" || doc !== target) return;
+    const end = canvasPoint(ev);
+    if (!end || Math.hypot(end.x-start.x,end.y-start.y) < DRAG_THRESHOLD) return;
+    const d = editor?.screenDeltaToLocal(Number(source),end.x-start.x,end.y-start.y);
+    if (!d) return;
+    suppressClick = true;
+    structEdit(et("log.duplicated",{name:nodeName(source)}), project => {
+      const id = duplicateLayer(project,source,et("layer.copySuffix"));
+      if (id === null) return;
+      const copy = findNode(project.roots,id)!;
+      writeObjProps(copy.obj,{origin:[p.origin[0]+d[0],p.origin[1]+d[1],p.origin[2]]});
+      return id;
+    });
+  };
+  stageEl.addEventListener("pointerup",finish);
+  stageEl.addEventListener("pointercancel",finish);
+});
+
 stageEl.addEventListener("click", (e) => {
   if (!editor || !doc) return;
   if (suppressClick) {
@@ -2594,8 +2665,9 @@ stageEl.addEventListener("click", (e) => {
     log(et("log.pickPerspective"), "warn");
     return;
   }
-  const r = canvas.getBoundingClientRect();
-  const hits = editor.hitTestAt(e.clientX - r.left, e.clientY - r.top).filter((h) => !isLocked(h.id));
+  const point = canvasPoint(e);
+  if (!point) return;
+  const hits = editor.hitTestAt(point.x, point.y).filter((h) => !isLocked(h.id));
   if (e.shiftKey && hits.length) {
     toggleSelect(hits[0].id);
     return;
@@ -2679,6 +2751,7 @@ const liveEdits = new Map<string, Patch>();
 let dirty = false;
 
 function resetHistory() {
+  viewTools.reset();
   edits.clear();
   liveEdits.clear();
   pendingKeys.clear();
@@ -3095,6 +3168,15 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   // 命令服务优先（插件可登记 / 覆盖快捷键）；内核起来之前走下面的内置链
+  if (!e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey && !tlSel && selectedId !== null &&
+      /^Arrow(Up|Down|Left|Right)$/.test(e.key) && !document.querySelector("dialog[open]") &&
+      !(e.target as HTMLElement).closest("#ed-left, #ed-right, [contenteditable], [role=separator], #tl-dock")) {
+    const step = e.shiftKey ? 10 : 1;
+    e.preventDefault();
+    batchTransform(e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0,
+      e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0);
+    return;
+  }
   if (app?.commands.handleKey(e)) {
     e.preventDefault();
     return;
@@ -3167,14 +3249,15 @@ function drawOverlay() {
   const cr = canvas?.getBoundingClientRect() ?? null;
   if (!cr) return;
   const sr = stageEl.getBoundingClientRect();
-  overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr, (cr.top - sr.top) * dpr);
+  overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr / viewTools.scale, (cr.top - sr.top) * dpr / viewTools.scale);
+  viewTools.guides(overlayCtx,w,h,dpr);
   if (marquee) drawMarquee();
   overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
   if (!editor || selectedId === null) return;
   if (extraSel.size) drawExtraOutlines();
   const outline = editor.getLayerOutline(Number(selectedId));
   if (!outline) return;
-  overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr, (cr.top - sr.top) * dpr);
+  overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr / viewTools.scale, (cr.top - sr.top) * dpr / viewTools.scale);
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0078d4";
   const lockedSel = isLocked(selectedId);
   gizmo = lockedSel ? null : gizmoOf(outline.anchor, outline.corners);
@@ -3336,7 +3419,7 @@ function drawExtraOutlines() {
   const dpr = window.devicePixelRatio || 1;
   const sr = stageEl.getBoundingClientRect();
   const cr = canvas.getBoundingClientRect();
-  overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr, (cr.top - sr.top) * dpr);
+  overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr / viewTools.scale, (cr.top - sr.top) * dpr / viewTools.scale);
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0078d4";
   for (const id of extraSel) {
     const o = editor.getLayerOutline(Number(id));
@@ -3404,7 +3487,7 @@ function snapSetup(
     if (b) others.push(b);
   }
   const r = canvas.getBoundingClientRect();
-  return { box, snap: snapTargets(sceneFrame(fitEl.value, r.width, r.height, res.w, res.h), others) };
+  return { box, snap: snapTargets(sceneFrame(fitEl.value, r.width / viewTools.scale, r.height / viewTools.scale, res.w, res.h), others) };
 }
 
 const DRAG_FIELD: Record<DragMode, keyof EditorLayerProps> = { move: "origin", scale: "scale", rotate: "angles" };
@@ -3413,7 +3496,7 @@ function canvasPoint(e: PointerEvent | MouseEvent): { x: number; y: number } | n
   const canvas = stageEl.querySelector<HTMLCanvasElement>("canvas:not(#ed-overlay)");
   if (!canvas) return null;
   const r = canvas.getBoundingClientRect();
-  return { x: e.clientX - r.left, y: e.clientY - r.top };
+  return { x: (e.clientX - r.left) / viewTools.scale, y: (e.clientY - r.top) / viewTools.scale };
 }
 
 function overSelected(x: number, y: number): boolean {
@@ -3482,8 +3565,8 @@ stageEl.addEventListener("pointermove", (e) => {
     let mx = dx;
     let my = dy;
     snapGuides = null;
-    if (drag.box && drag.snap && !(e.metaKey || e.ctrlKey)) {
-      const r = snapMove(drag.box, dx, dy, drag.snap);
+    if (viewTools.snap && drag.box && drag.snap && !(e.metaKey || e.ctrlKey)) {
+      const r = snapMove(drag.box, dx, dy, drag.snap, 6 / viewTools.scale);
       mx = r.dx;
       my = r.dy;
       if (r.gx.length || r.gy.length) snapGuides = { gx: r.gx, gy: r.gy };
@@ -6051,6 +6134,56 @@ const ALIGN_ICON: Record<AlignMode, string> = {
   vdist: "M2 2h12 M2 14h12 M5 6.5h6v3H5z",
 };
 
+function batchTransform(dx: number, dy: number, factor = 1, degrees = 0, pivot = "middle", alpha?: number) {
+  if (!editor || !doc || ![dx, dy, factor, degrees].every(Number.isFinite) || factor <= 0) return;
+  const ids = topLevelIds(doc, selectionNodes().map(n => n.id)).filter(id => !isLocked(id));
+  const items = ids.flatMap(id => {
+    const outline = editor!.getLayerOutline(Number(id));
+    const p = editor!.getLayerProps(Number(id));
+    return outline && p ? [{id, p: structuredClone(p), anchor: outline.anchor}] : [];
+  });
+  if (!items.length) return;
+  const box = boxOf(items.map(it => it.anchor))!;
+  const center = pivot === "first" ? items[0].anchor : [(box.x0+box.x1)/2,(box.y0+box.y1)/2];
+  const a = degrees * RAD;
+  const cmds: PropsCmd[] = [];
+  for (const {id, p, anchor} of items) {
+    const x = pivot === "personal" ? 0 : anchor[0]-center[0];
+    const y = pivot === "personal" ? 0 : anchor[1]-center[1];
+    const delta = editor.screenDeltaToLocal(Number(id),
+      dx + factor*(x*Math.cos(a)+y*Math.sin(a))-x, dy + factor*(y*Math.cos(a)-x*Math.sin(a))-y);
+    const after: Patch = {};
+    if (delta && Math.hypot(...delta) > 1e-6) after.origin = [p.origin[0]+delta[0],p.origin[1]+delta[1],p.origin[2]];
+    if (factor !== 1) after.scale = [p.scale[0]*factor,p.scale[1]*factor,p.scale[2]];
+    if (degrees) after.angles = [p.angles[0],p.angles[1],p.angles[2]+a];
+    if (alpha !== undefined && Number.isFinite(alpha)) after.alpha = Math.min(1,Math.max(0,alpha));
+    if (!Object.keys(after).length) continue;
+    cmds.push({ id, name:nodeName(id), before:pickProps(p,Object.keys(after) as (keyof EditorLayerProps)[]), after });
+  }
+  for (const c of cmds) void applyPatch(c.id, c.after);
+  commitMany(et("ws.batch"),cmds);
+  renderInspector();
+}
+
+function transformForm() {
+  const form = document.createElement("form");
+  form.className = "ed-batch";
+  form.innerHTML = `<select aria-label="${et("ws.pivot")}">
+    <option value="middle">${et("ws.middle")}</option><option value="first">${et("ws.first")}</option>
+    <option value="personal">${et("ws.personal")}</option></select>
+    <input type="number" step="any" min="0" max="100" placeholder="${et("f.alpha")} %" />
+    <input type="number" min=".01" step="any" placeholder="${et("f.scale")} %" />
+    <input type="number" step="any" placeholder="${et("f.angles")} °" />
+    <button class="ed-btn" type="submit">${et("ws.apply")}</button>`;
+  form.onsubmit = e => {
+    e.preventDefault();
+    const [alpha, percent, angle] = form.querySelectorAll("input");
+    batchTransform(0,0, Number(percent.value||100)/100, Number(angle.value), form.querySelector("select")!.value,
+      alpha.value ? Number(alpha.value)/100 : undefined);
+  };
+  return form;
+}
+
 function multiGroup(): HTMLElement {
   const group = document.createElement("div");
   group.className = "ed-insp-group ed-multi";
@@ -6074,6 +6207,7 @@ function multiGroup(): HTMLElement {
     bar.appendChild(b);
   }
   group.appendChild(bar);
+  group.appendChild(transformForm());
   group.appendChild(note(et("multi.hint")));
   return group;
 }
@@ -13465,7 +13599,7 @@ function renderInspector() {
 
 const uiPrefs = createSettings("webwallgl-editor.ui.");
 /** 用户上次选的检视器标签；当前图层没有这一页时临时落到第一页，不覆盖偏好 */
-let inspTab = uiPrefs.get<string>("inspectorTab", DEFAULT_INSPECTOR_TAB);
+let inspTab = viewTools.mode.value === "base" ? uiPrefs.get<string>("inspectorTab", DEFAULT_INSPECTOR_TAB) : viewTools.mode.value;
 
 function inspectorTabDef(id: string): InspectorTab {
   return inspectorTabs.get(id) ?? { id, order: 9000, title: id };

@@ -2821,3 +2821,18 @@ input.ed-al-name {
   color: var(--wb-fg-mute);
   font-size: var(--wb-font-xs);
 }
+
+/* View-only tools occupy the free end of the tab strip. */
+.ed-canvas-tools { display:flex; gap:2px; align-items:center; margin-left:auto; overflow-x:auto; scrollbar-width:none; }
+.ed-canvas-tools button, .ed-canvas-tools select, .ed-track-tools button, .ed-track-tools select {
+  color:inherit; font:inherit; background:transparent; border:1px solid transparent; border-radius:5px; padding:3px 5px;
+  flex:none; cursor:pointer; min-width:23px; font-variant-numeric:tabular-nums;
+}
+.ed-canvas-tools button:hover, .ed-track-tools button:hover { background:var(--wb-line); }
+.ed-canvas-tools button[aria-pressed=true], .ed-track-tools button[aria-pressed=true] { color:var(--accent); background:color-mix(in srgb,var(--accent) 16%,transparent); }
+.ed-canvas-tools [data-action=fit] { min-width:47px; }
+.ed-panning, .ed-panning #ed-stage canvas { cursor:grab !important; }
+.ed-panning:active { cursor:grabbing !important; }
+.ed-inline-text { position:absolute; z-index:10; width:min(320px,85%); min-height:64px; padding:10px; border-radius:6px; background:#181b22; color:white; border:1px solid var(--accent); }
+.ed-batch { display:grid; grid-template-columns:1fr 1fr; gap:6px; padding:6px 0; }
+.ed-batch > * { min-width:0; }
