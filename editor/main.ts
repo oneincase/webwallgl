@@ -14564,6 +14564,8 @@ void checkVirtualResume();
 // 再看有没有未保存编辑的快照（计划 §2 C3）：两条横幅各有各的 DOM 与文案，互不顶替
 void checkDraftRecovery();
 
+import {animatePage} from "./ui/studio-animate";
+import {animateObject,available,motionField,type Action} from "./animate";
 import {designPage,componentPage} from "./ui/studio-design";
 import {fxPage} from "./ui/studio-fx";
 import {studio,tr} from "./ui/studio";
@@ -14580,12 +14582,41 @@ const diagnostics={
  drafts:scriptDrafts,locked:isLocked,update:(n:LayerNode,key:string,code:string)=>objEdit(tr("编辑脚本","Edit script"),n.id,o=>setScript(o,key,code)),
  check:async()=>{
  const target=doc!,missing=new Set<string>();
- const result=await runExportPipeline("pkg",target,()=>collectCurrent(null,missing),{dryRun:true,meta:{plugins:usedPlugins()}});
+ const image=await capturePreview();
+ if(target!==doc)throw Error(tr("工程已切换","Project changed"));
+ const result=await runExportPipeline("pkg",target,()=>collectCurrent(image,missing),{dryRun:true,meta:{plugins:usedPlugins()}});
  for(const path of missing)result.diags.push({level:"error",source:"assets",code:"missing",path,message:tr("无法读取","Unreadable")});
  return result
  },
  publish:()=>void runExport("pkg")
 };
+function applyAnimationPlan(n:LayerNode,plan:Action[],strength:number,seconds:number){
+ const assets=overlay;
+ if(!assets||!doc||isLocked(n.id)||plan.some(id=>!available(n,id)))return;
+ const obj=structuredClone(n.obj);
+ const staged:Array<{name:string;data:Uint8Array;owner:string}>=[];
+ let particle:{id:string;slug:string}|undefined;
+ for(const id of plan){
+ if(motionField(id)){
+ if(!animateObject(obj,id,strength,seconds))throw Error(id)
+ }else if(id==="wave"){
+ const d=effectById(id)!;
+ if(addEffect(obj,id)===null)throw Error(id);
+ for(const f of effectFiles(d,getLang()))staged.push({...f,owner:effectFileOf(id)})
+ }else{
+ const used=new Set([...assets.list(),...referencedParticles(doc)]);
+ const slug=particleSlug(id,p=>used.has(p)||assets.has(p));
+ for(const f of particleLayerFiles(doc,id,slug))staged.push({...f,owner:particlePathOf(slug)});
+ particle={id,slug}
+ }
+ }
+ structEdit(tr("一键动态化","Quick animation"),d=>{
+ for(const f of staged)assets.put(f.name,f.data,f.owner);
+ Object.assign(n.obj,obj);
+ if(particle)addParticleLayer(d,particle.id,et("pt."+particle.id),particle.slug);
+ return n.id
+ })
+}
 const closeStudio=studio({
  current:()=>doc?.scene&&overlay?{doc,node:selectedNode(),assets:overlay,location:projectDir?.name??libItem?.itemId??doc.title}:null,
  history:()=>edits.labels(),undo:undoRedo,select:n=>selectLayer(n.id),
@@ -14626,6 +14657,7 @@ const closeStudio=studio({
  })],
  ["配置","Design",p=>designPage(p,designer)],
  ["组件","Components",p=>componentPage(p,designer)],
+ ["动态化","Animate",p=>animatePage(p,isLocked(p.node?.id??null),(plan,strength,seconds)=>applyAnimationPlan(p.node!,plan,strength,seconds))],
  ["调试","Debug",async p=>{const m=await import("./ui/studio-debug");if(!p.signal.aborted)m.debug(p,diagnostics)}],
  ["发布检查","Publish",async p=>{const m=await import("./ui/studio-debug");if(!p.signal.aborted)await m.publish(p,diagnostics)}],
  ]
