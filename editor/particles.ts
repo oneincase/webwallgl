@@ -271,7 +271,7 @@ export function particleMaterialDef(preset: ParticlePreset): Record<string, unkn
   };
 }
 
-function sceneSize(doc: EditorDoc): [number, number] {
+export function sceneSize(doc: EditorDoc): [number, number] {
   const ortho = (doc.scene?.general as Record<string, unknown> | undefined)?.orthogonalprojection as
     | Record<string, unknown>
     | undefined;

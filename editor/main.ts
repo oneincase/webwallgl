@@ -11420,6 +11420,12 @@ function effectsGroup(node: LayerNode): HTMLElement {
       ),
       iconBtn("ed-fx-up", "↑", et("fx.up"), () => objEdit(et("log.fxMoved", { name: label }), node.id, (o) => moveEffect(o, v.index, -1)), v.index === 0),
       iconBtn("ed-fx-down", "↓", et("fx.down"), () => objEdit(et("log.fxMoved", { name: label }), node.id, (o) => moveEffect(o, v.index, 1)), v.index === views.length - 1),
+      iconBtn("ed-fx-copy", "⧉", tr("复制效果","Duplicate effect"), () =>
+        objEdit(tr("复制效果","Duplicate effect"), node.id, o => {
+          if (!Array.isArray(o.effects) || !o.effects[v.index]) return false;
+          o.effects.splice(v.index+1,0,structuredClone(o.effects[v.index]));
+          return true;
+        })),
       iconBtn("ed-fx-del", "✕", et("fx.del"), () => objEdit(et("log.fxRemoved", { name: label }), node.id, (o) => removeEffect(o, v.index))),
     );
     item.appendChild(head);
@@ -14557,6 +14563,7 @@ void checkVirtualResume();
 // 再看有没有未保存编辑的快照（计划 §2 C3）：两条横幅各有各的 DOM 与文案，互不顶替
 void checkDraftRecovery();
 
+import {fxPage} from "./ui/studio-fx";
 import {studio,tr} from "./ui/studio";
 import {saveVersion,readVersion} from "./versions";
 const closeStudio=studio({
@@ -14583,5 +14590,19 @@ const closeStudio=studio({
  await openWith(title,async()=>opened,{origin:{kind:"local"},docDriven:true,after:()=>adoptProject(dir)});
  await flushAutosave()
  },
- tabs:[]
+ tabs:[
+ ["效果与粒子","Effects",p=>fxPage(p,{
+ locked:isLocked,title:id=>fxTitle(effectById(id)!),texture:n=>modelTexFile(n,0),add:addParticle,
+ apply(n,mutate,files,path){
+ if(isLocked(n.id)||!overlay)return;
+ for(const f of files)overlay.put(f.name,f.data,path);
+ objEdit(tr("添加效果","Add effect"),n.id,mutate)
+ },
+ write(path,before,after){
+ const cmd=fileCommand(tr("编辑发射器","Edit emitter"),{path,bytes:before},{path,bytes:after});
+ if(!cmd)return;
+ edits.push(cmd);syncHistoryButtons();markDirty();applyParticleBytes(path,after);renderInspector();renderStatus()
+ }
+ })],
+ ]
 });
