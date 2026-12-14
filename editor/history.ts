@@ -82,6 +82,11 @@ export class EditHistory {
 
   constructor(readonly limit = HISTORY_LIMIT) {}
 
+  labels() {
+    const label = (cmd: EditCmd) => "label" in cmd ? cmd.label : cmd.name;
+    return [...this.redoStack.map(c=>"↷ "+label(c)), ...this.undoStack.slice().reverse().map(c=>"↶ "+label(c))];
+  }
+
   get canUndo() {
     return this.undoStack.length > 0;
   }

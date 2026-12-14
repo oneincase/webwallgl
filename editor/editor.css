@@ -3145,3 +3145,21 @@ label:has(.ed-field-tools) small.ed-conflict {
 #ed-inspector .ed-field-tools button:focus-visible {
   outline: 1px solid var(--wb-accent);
 }
+
+/* Studio */
+dialog.studio {width:min(860px,92vw);height:min(720px,88vh);background:#20232b;color:#e0e5ee;border:1px solid #474e5f;border-radius:12px;padding:18px;font:13px/1.55 system-ui;box-shadow:0 18px 80px #0007}
+.studio::backdrop {background:#080b1259}
+.studio[open]{display:flex;flex-direction:column;gap:12px}
+.studio nav,.studio-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.studio-row{padding:7px 0;border-bottom:1px solid #ffffff12}
+.studio-row>span,.studio-row>strong{flex:1;min-width:110px;overflow-wrap:anywhere}
+.studio .ed-btn{height:auto;min-height:30px;padding:4px 10px;border:1px solid #ffffff21;border-radius:6px;color:inherit}
+.studio .ed-btn:hover{background:#ffffff18}
+.studio .studio-primary{background:#365fa6;color:white}
+.studio-body{overflow:auto;flex:1;overflow-wrap:anywhere;padding-right:6px}
+.studio :is(input,select,textarea){max-width:100%;padding:6px;background:#15171d;color:inherit;border:1px solid #474e5f;border-radius:5px}
+.studio input[type=search],.studio textarea{box-sizing:border-box;width:100%}
+.studio summary{cursor:pointer;padding:6px}
+.studio img{display:block;max-width:160px;max-height:90px}
+.studio [hidden]{display:none}
+.studio canvas{max-width:100%;touch-action:none;cursor:crosshair}

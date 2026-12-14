@@ -1154,6 +1154,7 @@ async function openWith(name: string, load: () => Promise<Opened>, opts: OpenOpt
   }
   await hostProbe;
   if (gen !== openGen) return;
+  closeStudio();
   current?.source.dispose?.();
   stopPreview();
   overlay =
@@ -2551,6 +2552,9 @@ async function flushAutosave(): Promise<boolean> {
     }
     for (const f of files) ownedPaths.add(f.path);
     if (doc === snap) {
+      if (snap?.scene && changed.length && !unreadable.size) {
+        void saveVersion(currentDraftSlot(),snap.title,files,preview,true).catch(e=>log(String(e),"warn"));
+      }
       dirty = false;
       syncDocTitle();
       log(et("log.autosaved", { name: dir.name }));
@@ -14552,3 +14556,32 @@ void (async () => {
 void checkVirtualResume();
 // 再看有没有未保存编辑的快照（计划 §2 C3）：两条横幅各有各的 DOM 与文案，互不顶替
 void checkDraftRecovery();
+
+import {studio,tr} from "./ui/studio";
+import {saveVersion,readVersion} from "./versions";
+const closeStudio=studio({
+ current:()=>doc?.scene&&overlay?{doc,node:selectedNode(),assets:overlay,location:projectDir?.name??libItem?.itemId??doc.title}:null,
+ history:()=>edits.labels(),undo:undoRedo,select:n=>selectLayer(n.id),
+ async save(){
+ const target=doc;if(!target?.scene)return;
+ const missing=new Set<string>(),image=await capturePreview();
+ if(target!==doc)return;
+ const files=await collectCurrent(image,missing);
+ if(!files||target!==doc||missing.size)throw Error(tr("工程不完整","Incomplete project")+" "+[...missing].join(", "));
+ await saveVersion(currentDraftSlot(),target.title,files,image)
+ },
+ async restore(id){
+ const files=await readVersion(id);
+ if(!files)throw Error(tr("版本已过期","Version expired"));
+ const opened=await openLocalFiles(files.map(f=>({path:f.path,file:new File([f.data.slice()],f.path.split("/").pop()!)})));
+ if(!opened.doc.scene)throw Error(tr("无法读取场景","Cannot read scene"));
+ if(dirty||saving){await flushDraftSnapshot(true);if(!confirm(tr("当前工程尚未保存完毕，仍要切换？","Unsaved changes. Switch anyway?")))return}
+ const title=opened.doc.title+tr(" 副本"," copy");
+ opened.doc.title=title;if(opened.doc.project)opened.doc.project.title=title;
+ const dir=await createVirtualProject(title);
+ await writeToDirectory(dir,files);
+ await openWith(title,async()=>opened,{origin:{kind:"local"},docDriven:true,after:()=>adoptProject(dir)});
+ await flushAutosave()
+ },
+ tabs:[]
+});
