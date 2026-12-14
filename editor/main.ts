@@ -13479,10 +13479,10 @@ function propEdit(label: string, name: string, mutate: (d: EditorDoc) => boolean
   );
 }
 
-function propValueControl(p: PropView, editable: boolean): HTMLElement {
+function propValueControl(p: PropView, editable: boolean, test?: (value: unknown) => void): HTMLElement {
   const box = document.createElement("div");
   box.className = "ed-fx-param";
-  const commit = (v: unknown) => propEdit(et("log.upValue", { name: p.name }), p.name, (d) => setPropValue(d, p.name, v));
+  const commit = test ?? ((v: unknown) => propEdit(et("log.upValue", { name: p.name }), p.name, (d) => setPropValue(d, p.name, v)));
   if (p.type === "slider") {
     const inp = document.createElement("input");
     inp.type = "range";
@@ -13561,7 +13561,7 @@ function userPropsGroup(): HTMLElement {
     head.className = "ed-fx-head";
     const name = document.createElement("span");
     name.className = "ed-fx-name";
-    name.textContent = `${p.name} · ${et(`up.type.${p.type}`)}`;
+    name.textContent = `${p.name} · ${String(p.type)==="group"?tr("分组","Group"):et(`up.type.${p.type}`)}`;
     const del = document.createElement("button");
     del.type = "button";
     del.className = "ed-icon ed-prop-del";
@@ -13583,7 +13583,8 @@ function userPropsGroup(): HTMLElement {
     text.addEventListener("change", () => propEdit(et("log.upMeta", { name: p.name }), p.name, (d) => setPropText(d, p.name, text.value)));
     const valueLabel = document.createElement("label");
     valueLabel.textContent = et("up.value");
-    form.append(textLabel, text, valueLabel, propValueControl(p, editable));
+    form.append(textLabel, text);
+    if(String(p.type)!=="group")form.append(valueLabel, propValueControl(p, editable));
     if (p.type === "slider") {
       const rl = document.createElement("label");
       rl.textContent = et("up.range");
@@ -14563,9 +14564,17 @@ void checkVirtualResume();
 // 再看有没有未保存编辑的快照（计划 §2 C3）：两条横幅各有各的 DOM 与文案，互不顶替
 void checkDraftRecovery();
 
+import {designPage,componentPage} from "./ui/studio-design";
 import {fxPage} from "./ui/studio-fx";
 import {studio,tr} from "./ui/studio";
 import {saveVersion,readVersion} from "./versions";
+const designer={
+ edit:(fn:(d:EditorDoc)=>boolean)=>structEdit(tr("设计配置","Design settings"),d=>fn(d)?selectedId:undefined),
+ selection:selectionNodes,locked:isLocked,preview:previewProp,
+ control:(v:PropView,fn:(value:unknown)=>void)=>propValueControl(v,true,fn),
+ paste:(clip:LayerClip)=>structEdit(tr("插入组件","Insert component"),d=>pasteLayerClip(d,clip,[24,-24])[0]),
+ add:addText
+};
 const closeStudio=studio({
  current:()=>doc?.scene&&overlay?{doc,node:selectedNode(),assets:overlay,location:projectDir?.name??libItem?.itemId??doc.title}:null,
  history:()=>edits.labels(),undo:undoRedo,select:n=>selectLayer(n.id),
@@ -14604,5 +14613,7 @@ const closeStudio=studio({
  edits.push(cmd);syncHistoryButtons();markDirty();applyParticleBytes(path,after);renderInspector();renderStatus()
  }
  })],
+ ["配置","Design",p=>designPage(p,designer)],
+ ["组件","Components",p=>componentPage(p,designer)],
  ]
 });
