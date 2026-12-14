@@ -813,6 +813,8 @@ export type EditorFrameOptions = Pick<EditorCaptureOptions, "time" | "width" | "
  * **父级相对**（local）值，angles 为弧度，color 为 0..1 RGB。
  */
 export type EditorLayerProps = {
+  /** Text layers only. Font size in WE points. */
+  pointsize?: number;
   origin: [number, number, number];
   scale: [number, number, number];
   angles: [number, number, number];

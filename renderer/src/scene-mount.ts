@@ -6198,6 +6198,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
           angles: "localAngles",
         };
         const fieldSlot = (layer: any, field: string): string => {
+          if (field === "pointsize") return "textPointsize";
           const slot = LOCAL_SLOT[field];
           // localOrigin 缺失只可能是 isPostProcess 之外的旧路径合成层（createLayer
           // 克隆等），退回 world 槽，行为与改动前一致。
@@ -7296,6 +7297,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
                 // setVolume，无节流要求）。2477602742 火车包络、3521337568 BGM 淡入。
                 run.layer.soundprops.volume = out;
                 run.layer.soundCtl?.setVolume?.(out);
+              } else if (field === "pointsize") {
+                if (Number.isFinite(out)) run.layer.textPointsize = Math.max(1, out);
               } else if (field === "maxwidth") {
                 // [we-scene patch] 文字限宽动画：写排版真正读的 textMaxwidth
                 //（此前写 layer.maxwidth 死槽；重排触发已入 lastKey）。
@@ -8197,6 +8200,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
           alpha: Number.isFinite(Number(base.alpha)) ? Number(base.alpha) : 1,
           color: vec3(base.color, 1),
           // M4 A7：亮度乘子。引擎缺省 1（parse.js 的 parseNum(o.brightness, 1)）。
+          ...(l.isText ? { pointsize: l.textPointsize } : {}),
           brightness: Number.isFinite(Number(base.brightness)) ? Number(base.brightness) : 1,
         };
       };
@@ -8239,6 +8243,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             for (const ps of particleSystemsByLayer.get(layer.id) ?? []) ps.setVisible(!!layer.visible);
           }
         }
+        if (l.isText && p.pointsize !== undefined && Number.isFinite(p.pointsize) && p.pointsize > 0)
+          l.textPointsize = Math.max(1, p.pointsize);
         if (p.alpha !== undefined || p.color || p.brightness !== undefined) {
           const tinted = l.matTint && l.tintBase;
           const base = tinted ? l.tintBase : l;

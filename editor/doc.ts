@@ -195,6 +195,7 @@ export function writeObjProps(obj: SceneObject, patch: Partial<EditorLayerProps>
   if (patch.origin) put("origin", vecStr(patch.origin));
   if (patch.scale) put("scale", vecStr(patch.scale));
   if (patch.angles) put("angles", vecStr(patch.angles));
+  if (patch.pointsize !== undefined && Number.isFinite(patch.pointsize) && patch.pointsize > 0) put("pointsize", Math.max(1, patch.pointsize));
   if (patch.visible !== undefined) put("visible", patch.visible);
   if (patch.alpha !== undefined) put("alpha", Math.round(patch.alpha * 1e5) / 1e5);
   if (patch.color) put("color", vecStr(patch.color));

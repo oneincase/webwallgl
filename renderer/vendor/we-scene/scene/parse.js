@@ -662,7 +662,7 @@ export function parseScene(sceneJson, project) {
       // 的动画值是**相对基准的增量**，求值时要叠加回去。
       objectAnimations: (() => {
         const out = {}
-        for (const f of ['scale', 'origin', 'color', 'alpha', 'brightness', 'angles', 'visible', 'volume', 'maxwidth', 'zoom']) {
+        for (const f of ['scale', 'origin', 'color', 'alpha', 'brightness', 'angles', 'visible', 'volume', 'maxwidth', 'zoom', 'pointsize']) {
           const v = o[f]
           if (v && typeof v === 'object' && v.animation && typeof v.animation === 'object' && v.animation.options) {
             out[f] = { animation: v.animation, value: v.value }

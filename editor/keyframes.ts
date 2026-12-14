@@ -37,6 +37,7 @@ export const ANIM_FIELDS = [
   "volume",
   "maxwidth",
   "zoom",
+  "pointsize",
 ] as const;
 export type AnimField = (typeof ANIM_FIELDS)[number];
 export const CHANNELS: Record<AnimField, number> = {
@@ -49,6 +50,7 @@ export const CHANNELS: Record<AnimField, number> = {
   visible: 1,
   volume: 1,
   maxwidth: 1,
+  pointsize: 1,
   zoom: 1,
 };
 
@@ -75,6 +77,7 @@ export const ANIM_FIELD_KINDS: Record<AnimField, readonly string[] | null> = {
   volume: ["sound"],
   maxwidth: ["text"],
   zoom: ["camera"],
+  pointsize: ["text"],
 };
 
 /** 某图层种类能用哪些关键帧字段（顺序 = ANIM_FIELDS 顺序，UI 与判据共用同一口径） */
@@ -143,6 +146,7 @@ const BASE_DEFAULT: Record<AnimField, number> = {
   visible: 1,
   volume: 1,
   maxwidth: 0,
+  pointsize: 24,
   zoom: 1,
 };
 
@@ -243,6 +247,7 @@ function defaultRaw(field: AnimField): unknown {
   // 形状按引擎的解析器给（parse.js）：parseBool 认布尔，parseNum 认数字，parseVec3 只认 "x y z" 串
   if (field === "visible") return true;
   if (field === "volume" || field === "zoom") return 1;
+  if (field === "pointsize") return 24;
   if (field === "maxwidth") return 0;
   return field === "alpha" || field === "brightness" ? 1 : field === "scale" || field === "color" ? "1 1 1" : "0 0 0";
 }
@@ -250,7 +255,7 @@ function defaultRaw(field: AnimField): unknown {
 /** 关键帧值 → 字段静态原始值的形状（关动画时写回）：同 defaultRaw 的按解析器给形 */
 function staticRaw(field: AnimField, vals: readonly number[]): unknown {
   if (field === "visible") return vals[0] !== 0;
-  if (field === "volume" || field === "maxwidth" || field === "zoom" || field === "alpha" || field === "brightness") return r5(vals[0]);
+  if (CHANNELS[field] === 1) return r5(vals[0]);
   return vals.map((v) => String(r5(v))).join(" ");
 }
 

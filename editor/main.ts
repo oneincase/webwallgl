@@ -65,6 +65,8 @@ import { createElementAudioSource, type ElementAudioSource } from "./audio-live"
 import { mountPerfPanel } from "./ui/perf-panel";
 import { bindThemeButton } from "../shared/workbench/theme";
 import { applyEditorStatic, et, hasText } from "./i18n";
+import { fieldTools, numberTools } from "./ui/field-tools";
+import type { EditableField } from "./field-capabilities";
 import { canvasTools } from "./ui/canvas-tools";
 import { editorPanels, resetEditorLayout } from "./layout";
 import { clampPoint, createPointerStudio } from "./pointer-studio";
@@ -10438,6 +10440,50 @@ const fromHex = (hex: string): [number, number, number] => [1, 3, 5].map((i) => 
  * 可编辑的变换 / 外观表单。数值框 input 时实时热改（不入栈），change 时以
  * 获得焦点那一刻的值为 before 入撤销栈 —— 拖滑条、连按方向键都只记一条。
  */
+function decorateField(label: HTMLElement, node: LayerNode, field: EditableField) {
+  const read = () => field === "text" ? textValue(node.obj) : liveValue(node,field);
+  fieldTools(label,node,field,{
+    editable: !!editor && !!doc?.scene && !!current?.assets && !isLocked(node.id),
+    read,
+    key() {
+      if (field === "text" || !canAnimate(node)) return;
+      const value = liveValue(node,field);
+      if (isAnimated(node.obj, field)) return keyEdit(node,{[field]:value});
+      const frame = Math.round(nowTime()*30);
+      objEdit(et("log.animOn",{layer:nodeName(node.id),field:et(ANIM_LABEL[field])}),node.id,o => {
+        if (!enableAnim(o,field,value,{length:Math.max(90,frame+1)})) return false;
+        if (frame > 0) setKey(o,field,frame,value);
+        return true;
+      });
+    },
+    write(value) {
+      if (field === "text") {
+        void textEdit(node,"tx.content",[getTextFields(node.obj).font],o => setTextValue(o,String(value ?? "")));
+        return;
+      }
+      const v = Array.isArray(value) ? value : baseValue({},field);
+      if (isAnimated(node.obj,field)) return keyEdit(node,{[field]:v});
+      if (field === "pointsize" || field === "maxwidth") {
+        void textEdit(node,ANIM_LABEL[field],[getTextFields(node.obj).font],o => setTextField(o,field,v[0]));
+        return;
+      }
+      edit(node.id,{[field]:field === "visible" ? !!v[0] : v.length === 1 ? v[0] : v});
+      renderInspector();
+      renderTree();
+    },
+    logic(script) {
+      inspTab = "logic";
+      renderInspector();
+      const target = inspectorEl.querySelector<HTMLElement>(script ?
+        `.ed-script[data-target="${field}"] textarea, #script-add` : `[data-bind="${field}"]`) ??
+        inspectorEl.querySelector<HTMLElement>(".ed-bindings");
+      if (script && target instanceof HTMLSelectElement) target.value = field;
+      target?.scrollIntoView({block:"center"});
+      target?.focus();
+    },
+  });
+}
+
 function editGroup(node: LayerNode): HTMLElement {
   const group = document.createElement("div");
   group.className = "ed-insp-group";
@@ -10469,9 +10515,10 @@ function editGroup(node: LayerNode): HTMLElement {
     commit({ id, name: nodeName(id), before: pickProps(before, keys), after: pickProps(after, keys) });
     before = after;
   };
-  const label = (key: string) => {
+  const label = (key: string, field?: EditableField) => {
     const l = document.createElement("label");
     l.textContent = et(key);
+    if (field) decorateField(l,node,field);
     form.appendChild(l);
   };
   label("f.name");
@@ -10494,7 +10541,7 @@ function editGroup(node: LayerNode): HTMLElement {
   });
   form.appendChild(nameInp);
   const vecRow = (key: string, field: "origin" | "scale" | "angles", scale = 1, step = "1") => {
-    label(key);
+    label(key,field);
     const inputs: HTMLInputElement[] = [];
     for (let i = 0; i < 3; i++) {
       const inp = document.createElement("input");
@@ -10507,6 +10554,7 @@ function editGroup(node: LayerNode): HTMLElement {
         if (v.every(Number.isFinite)) live({ [field]: v });
       });
       inp.addEventListener("change", () => done([field]));
+      numberTools(inp);
       inputs.push(inp);
       form.appendChild(inp);
     }
@@ -10515,7 +10563,7 @@ function editGroup(node: LayerNode): HTMLElement {
   vecRow("f.scale", "scale", 1, "0.01");
   vecRow("f.angleDeg", "angles", RAD, "1");
 
-  label("f.alpha");
+  label("f.alpha","alpha");
   const alphaBox = document.createElement("div");
   alphaBox.className = "span3";
   const alpha = document.createElement("input");
@@ -10535,7 +10583,7 @@ function editGroup(node: LayerNode): HTMLElement {
   alphaBox.append(alpha, alphaVal);
   form.appendChild(alphaBox);
 
-  label("f.color");
+  label("f.color","color");
   const colorBox = document.createElement("div");
   colorBox.className = "span3";
   const color = document.createElement("input");
@@ -10553,7 +10601,7 @@ function editGroup(node: LayerNode): HTMLElement {
   colorBox.append(color, colorVal);
   form.appendChild(colorBox);
 
-  label("f.visible");
+  label("f.visible","visible");
   const visBox = document.createElement("div");
   visBox.className = "span3";
   const vis = document.createElement("input");
@@ -12337,6 +12385,9 @@ function textGroup(node: LayerNode): HTMLElement {
     l.textContent = et(key);
     el.dataset.text = key.slice(3);
     if ("disabled" in el) (el as HTMLInputElement).disabled = !editable;
+    const field = key === "tx.content" ? "text" : key === "tx.size" ? "pointsize" : key === "tx.maxwidth" ? "maxwidth" : null;
+    if (field) decorateField(l,node,field);
+    if (el instanceof HTMLInputElement && el.type === "number") numberTools(el);
     form.append(l, el);
   };
   const setField = <K extends TextField>(field: K, key: string, v: TextFields[K], fonts: string[] = [f.font]) =>
@@ -12388,9 +12439,13 @@ function textGroup(node: LayerNode): HTMLElement {
   // 此前是字面量上限，与 text.ts 的校验各写一份 ⇒ 收成单一真源（编辑器侧输入护栏，不是引擎上限：
   // 读侧不夹（超上限照原样显示）、只拒写）
   size.max = String(MAX_TEXT_SIZE);
-  size.step = "1";
-  size.value = fmtNum(f.pointsize);
-  size.addEventListener("change", () => setField("pointsize", "tx.size", Number(size.value)));
+  size.step = "0.001";
+  size.value = fmtNum(isAnimated(o,"pointsize") ? liveValue(node,"pointsize")[0] : f.pointsize);
+  size.addEventListener("change", () => {
+    if (!size.value || !size.checkValidity()) { size.value = fmtNum(f.pointsize); return; }
+    if (isAnimated(o,"pointsize")) keyEdit(node,{pointsize:[Number(size.value)]});
+    else setField("pointsize", "tx.size", Number(size.value));
+  });
   row("tx.size", size);
 
   const alignSel = (values: readonly string[], cur: string, field: "horizontalalign" | "verticalalign", key: string) => {
@@ -12431,7 +12486,10 @@ function textGroup(node: LayerNode): HTMLElement {
     inp.max = field === "maxwidth" ? String(MAX_TEXT_WIDTH) : String(MAX_TEXT_ROWS);
     inp.step = "1";
     inp.value = fmtNum(value);
-    inp.addEventListener("change", () => setField(field, key, Number(inp.value)));
+    inp.addEventListener("change", () => {
+      if (field === "maxwidth" && isAnimated(o,field) && inp.value && inp.checkValidity()) keyEdit(node,{maxwidth:[Number(inp.value)]});
+      else setField(field, key, Number(inp.value));
+    });
     row(key, inp);
   };
   const boolRow = (field: "limitwidth" | "limitrows" | "limituseellipsis", key: string, checked: boolean) => {
@@ -12848,6 +12906,7 @@ const ANIM_LABEL: Record<AnimField, string> = {
   volume: "f.volume",
   maxwidth: "f.maxwidth",
   zoom: "f.zoom",
+  pointsize: "tx.size",
 };
 
 /** 画面上的当前值（动画字段 = 曲线在当前时刻的值）；没有引擎时退回静态值 */
@@ -12858,6 +12917,7 @@ function liveValue(node: LayerNode, f: AnimField): number[] {
   // visible 是布尔（曲线数据仍是 0/1，理由见 keyframes.ts 文件头）
   if (f === "alpha") return [p.alpha];
   if (f === "brightness") return [p.brightness];
+  if (f === "pointsize" && p.pointsize !== undefined) return [p.pointsize];
   if (f === "visible") return [p.visible ? 1 : 0];
   if (f === "origin" || f === "scale" || f === "angles" || f === "color") return [...p[f]];
   // volume / maxwidth / zoom 不在 EditorLayerProps 里（引擎侧分别住在 layer.soundprops.volume /

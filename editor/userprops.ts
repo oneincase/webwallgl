@@ -194,6 +194,7 @@ export const BINDABLE_FIELDS: readonly BindableField[] = [
   { field: "scale", types: ["slider"] },
   { field: "color", types: ["color"], kinds: ["image", "text"] },
   { field: "text", types: ["textinput"], kinds: ["text"] },
+  { field: "pointsize", types: ["slider"], kinds: ["text"] },
   { field: "volume", types: ["slider"], kinds: ["sound"] },
 ];
 
@@ -209,7 +210,7 @@ export function bindingOf(obj: SceneObject, field: string): Binding | null {
   return null;
 }
 
-const FIELD_DEFAULT: Record<string, unknown> = { visible: true, alpha: 1, brightness: 1, scale: "1.00000 1.00000 1.00000", color: "1.00000 1.00000 1.00000", text: "", volume: 1 };
+const FIELD_DEFAULT: Record<string, unknown> = { visible: true, alpha: 1, brightness: 1, scale: "1.00000 1.00000 1.00000", color: "1.00000 1.00000 1.00000", text: "", pointsize: 24, volume: 1 };
 
 /** 绑定字段到属性（combo 绑 visible 时给 condition）；类型不兼容拒绝 */
 export function bindProp(doc: EditorDoc, obj: SceneObject, field: string, name: string, condition?: string): boolean {
@@ -219,7 +220,7 @@ export function bindProp(doc: EditorDoc, obj: SceneObject, field: string, name: 
   if (p.type === "combo" && (field !== "visible" || condition === undefined || !(p.options ?? []).some((o) => o.value === condition))) return false;
   const user = p.type === "combo" ? { name, condition } : name;
   const cur = (obj as Obj)[field];
-  if (isObj(cur) && ("value" in cur || "script" in cur || "user" in cur)) {
+  if (isObj(cur) && ("value" in cur || "script" in cur || "user" in cur || "animation" in cur)) {
     if (JSON.stringify(cur.user) === JSON.stringify(user)) return false;
     cur.user = user;
     if (!("value" in cur)) cur.value = FIELD_DEFAULT[field];

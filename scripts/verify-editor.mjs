@@ -10815,8 +10815,8 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
     const m = /for \(const f of \[([^\]]+)\]\)/.exec(parseSrc.slice(at, at + 1500));
     const fields = m ? m[1].split(",").map((s) => s.trim().replace(/^'|'$/g, "")) : [];
     check(
-      json(fields) === json(["scale", "origin", "color", "alpha", "brightness", "angles", "visible", "volume", "maxwidth", "zoom"]),
-      "引擎关键帧白名单 scene/parse.js:663 十项且顺序逐字未变（新四字段追加在原六项之后）",
+      json(fields) === json(["scale", "origin", "color", "alpha", "brightness", "angles", "visible", "volume", "maxwidth", "zoom", "pointsize"]),
+      "引擎关键帧白名单 scene/parse.js:663 十一项（保留旧顺序，追加字号）",
     );
   }
   check(
@@ -10910,12 +10910,12 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
 
   // ④ 关键帧：新四字段进表 / 1 通道 / 基准与静态形状对齐引擎 / 剪贴板与拆分
   check(
-    json(kfMod.ANIM_FIELDS) === json(["origin", "scale", "angles", "alpha", "color", "brightness", "visible", "volume", "maxwidth", "zoom"]) &&
+    json(kfMod.ANIM_FIELDS) === json(["origin", "scale", "angles", "alpha", "color", "brightness", "visible", "volume", "maxwidth", "zoom", "pointsize"]) && kfMod.CHANNELS.pointsize === 1 &&
       kfMod.CHANNELS.visible === 1 &&
       kfMod.CHANNELS.volume === 1 &&
       kfMod.CHANNELS.maxwidth === 1 &&
       kfMod.CHANNELS.zoom === 1,
-    "ANIM_FIELDS 十项（既有六项顺序与语义不变、新四字段追加在后），visible / volume / maxwidth / zoom 都是 1 通道",
+    "ANIM_FIELDS 十一项（保留已有顺序，追加字号），visible / volume / maxwidth / zoom 都是 1 通道",
   );
   {
     const cases = [
@@ -10923,6 +10923,7 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
       ["volume", 1, 0.25],
       ["maxwidth", 0, 400],
       ["zoom", 1, 2],
+      ["pointsize", 24, 42],
     ];
     let allOk = true;
     const rows = [];
@@ -10946,7 +10947,7 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
       if (!ok) allOk = false;
       rows.push(`${f}:基准${b[0]}→${json(keys)}`);
     }
-    check(allOk, `四个新字段都能 enableAnim / setKey / getAnim 走通，基准缺省与引擎静态值一致（${rows.join(" · ")}）`);
+    check(allOk, `五个字段都能 enableAnim / setKey / getAnim 走通，基准缺省与引擎静态值一致（${rows.join(" · ")}）`);
   }
   check(
     kfMod.baseValue({ visible: false }, "visible")[0] === 0 && kfMod.baseValue({ visible: true }, "visible")[0] === 1 && kfMod.baseValue({ volume: 0.5 }, "volume")[0] === 0.5,
@@ -11032,14 +11033,14 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
     check(!kfMod.pasteKeysAt(e, { maxwidth: [1, 2] }, 0), "pasteKeysAt：新字段同样先验通道数（maxwidth 是 1 通道，给 2 个值就拒绝、一处不改）");
   }
   const kindExpect = {
-    text: ["origin", "scale", "angles", "alpha", "color", "brightness", "visible", "maxwidth"],
+    text: ["origin", "scale", "angles", "alpha", "color", "brightness", "visible", "maxwidth", "pointsize"],
     sound: ["origin", "scale", "angles", "alpha", "color", "brightness", "visible", "volume"],
     camera: ["origin", "scale", "angles", "alpha", "color", "brightness", "visible", "zoom"],
     image: ["origin", "scale", "angles", "alpha", "color", "brightness", "visible"],
   };
   check(
     Object.entries(kindExpect).every(([kind, want]) => json(kfMod.animFieldsForKind(kind)) === json(want)),
-    "animFieldsForKind 查「字段 → 适用种类」表：文字层 8 个（+visible / maxwidth）、声音层 +volume、相机层 +zoom、图片层 7 个",
+    "animFieldsForKind 查「字段 → 适用种类」表：文字层 9 个（+visible / maxwidth / pointsize）、声音层 +volume、相机层 +zoom、图片层 7 个",
   );
   {
     const headSrc = fs.readFileSync(path.join(ROOT, "scripts/verify-editor-headless.mjs"), "utf8");
@@ -11057,7 +11058,7 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
       /maxwidth: "f\.maxwidth"/.test(mainA13) &&
       /zoom: "f\.zoom"/.test(mainA13) &&
       /et\("anim\.visibleHint"\)/.test(mainA13),
-    "检视器动画分组按图层种类取字段（ANIM_LABEL 十个键齐全），visible 行带 0 / 1 口径提示",
+    "检视器动画分组按图层种类取字段（ANIM_LABEL 十一个键齐全），visible 行带 0 / 1 口径提示",
   );
   check(
     /numRow\("maxwidth", "tx\.maxwidth"/.test(mainA13) &&
