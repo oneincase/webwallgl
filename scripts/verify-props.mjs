@@ -492,6 +492,58 @@ const ids = fs.existsSync(LIB)
   }
 }
 
+// #33：只检查绑定名会漏掉「srcObject 已更新，但绘制仍读旧的 layer 副本」。
+// 与 verify-fog 同样直接执行装配源码。仅隔离无关的渲染资源，保留真实属性合并、解引用与图层回写。
+{
+  const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const before = errors.length;
+  const start = mount.indexOf("const applyLiveProps =");
+  const end = mount.indexOf("pauseImpl =", start);
+  if (start < 0 || end < 0) throw new Error("#33 找不到 applyLiveProps，请检查装配入口");
+  const { transform } = await import("esbuild");
+  const { code } = await transform(mount.slice(start, end), { loader: "ts" });
+  function checkText(scene, id, label) {
+    const layer = scene.layers.find((l) => l.id === id);
+    const text = boundUserName(layer?.srcObject?.text);
+    const size = boundUserName(layer?.srcObject?.pointsize);
+    if (!text || !size) return fail(label + " 缺少文字或字号绑定");
+    const env = {
+      scene: { ...scene, layers: [layer] }, liveUserProps: flattenUserProperties(scene.properties),
+      mergeUserPropertyValues, resolveUserProps, boundUserName,
+      disposed: false, propTexSlots: [], materialDocs: [], propSandboxes: [], textWidgets: [],
+      recomputeVisibility() {}, renderer: {}, reportDiag() {}, rt: {}, cfg: {},
+    };
+    const apply = new Function(...Object.keys(env), code + "\nreturn applyLiveProps;")(...Object.values(env));
+    function expect(wire, content, points) {
+      apply(wire);
+      if (layer.text !== content || layer.textPointsize !== points) {
+        const actual = JSON.stringify([layer.text, layer.textPointsize]);
+        fail(`${label} ${JSON.stringify(wire)} 热更后应为 ${JSON.stringify([content, points])}，实得 ${actual}`);
+      }
+    }
+    // 模拟脚本改过另一字段，避免全量回写也能通过。
+    layer.textPointsize = 17;
+    expect({ [text]: { value: "Heng" } }, "Heng", 17);
+    layer.text = "脚本";
+    expect({ [size]: { value: 31 } }, "脚本", 31);
+    expect({ [text]: { value: "" }, [size]: { value: 0 } }, "", 31);
+    expect({ [size]: { value: 0.5 } }, "", 1);
+  }
+
+  // Summer Rain 8031 的最小绑定结构。无素材库时也必须执行。
+  checkText(parseScene({ objects: [{
+    id: 8031, text: { user: "newproperty55", value: "快照" }, pointsize: { user: "_22", value: 24 },
+  }] }, { general: { properties: {
+    newproperty55: { type: "textinput", value: "默认" }, _22: { type: "slider", value: 24 },
+  } } }), 8031, "#33");
+  for (const [id, layerId] of [["3462279189", 2045], ["2902406982", 912]]) {
+    const d = load(id);
+    if (d) checkText(parseScene(d.scene, d.proj), layerId, id);
+    else ok(`跳过 ${id} 文字热更（本机无此壁纸）`);
+  }
+  if (errors.length === before) ok("#33 applyLiveProps：文字与字号独立热更、清空文字、非法字号和最小字号");
+}
+
 // ---------- 8. 语言/combo 热切：隐藏变体也要装配粒子；visible 绑定不能因拖拽脚本跳过 ----------
 // 3299228616：6 套 LonelyCAT * 根层绑 language；默认只亮 ENG。旧装配
 // `if (!layer.particle || !layer.visible) continue` 会跳过另外 5 套的星星/萤火虫，
@@ -521,18 +573,7 @@ const ids = fs.existsSync(LIB)
   if (!/ps\.setVisible\(!!layer\.visible\)/.test(mount) && !/setVisible\(!!layer\.visible\)/.test(mount)) {
     fail("applyLiveProps / 装配必须按 layer.visible 同步粒子 setVisible");
   }
-  // #33：文字层的内容/字号同样是装配期烘进 layer 的副本；热更分支缺回写就会出现
-  // 「诊断有 props hot、画面仍是默认串」。只认 applyLiveProps 块内的分支，避免
-  // 注释或装配期代码把这条静态判据假绿。
-  const liveStart = mount.indexOf("const applyLiveProps");
-  const liveEnd = liveStart >= 0 ? mount.indexOf("pauseImpl", liveStart) : -1;
-  const liveBlock = liveStart >= 0 && liveEnd > liveStart ? mount.slice(liveStart, liveEnd) : "";
-  if (!/boundUserName\(src\.text\)/.test(liveBlock)
-    || !/boundUserName\(src\.pointsize\)/.test(liveBlock)
-    || !/layer\.textPointsize\s*=/.test(liveBlock)) {
-    fail("applyLiveProps 必须回写 text/pointsize 的用户绑定（#33 文字层热更）");
-  }
-  ok("scene-mount：隐藏层也装粒子；热更 visible 绑定不被拖拽脚本短路；粒子 override/显隐与文字/字号可热更");
+  ok("scene-mount：隐藏层也装粒子；热更 visible 绑定不被拖拽脚本短路；粒子 override/显隐可热更");
 
   const d = load("3299228616");
   if (!d) {
