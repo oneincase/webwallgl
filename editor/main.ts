@@ -14575,6 +14575,17 @@ const designer={
  paste:(clip:LayerClip)=>structEdit(tr("插入组件","Insert component"),d=>pasteLayerClip(d,clip,[24,-24])[0]),
  add:addText
 };
+const diagnostics={
+ issues:()=>editor?.getScriptIssues()??[],watch:(n:LayerNode)=>editor?.getLayerProps(Number(n.id)),fps:()=>instance?.stats.fps??0,
+ drafts:scriptDrafts,locked:isLocked,update:(n:LayerNode,key:string,code:string)=>objEdit(tr("编辑脚本","Edit script"),n.id,o=>setScript(o,key,code)),
+ check:async()=>{
+ const target=doc!,missing=new Set<string>();
+ const result=await runExportPipeline("pkg",target,()=>collectCurrent(null,missing),{dryRun:true,meta:{plugins:usedPlugins()}});
+ for(const path of missing)result.diags.push({level:"error",source:"assets",code:"missing",path,message:tr("无法读取","Unreadable")});
+ return result
+ },
+ publish:()=>void runExport("pkg")
+};
 const closeStudio=studio({
  current:()=>doc?.scene&&overlay?{doc,node:selectedNode(),assets:overlay,location:projectDir?.name??libItem?.itemId??doc.title}:null,
  history:()=>edits.labels(),undo:undoRedo,select:n=>selectLayer(n.id),
@@ -14615,5 +14626,7 @@ const closeStudio=studio({
  })],
  ["配置","Design",p=>designPage(p,designer)],
  ["组件","Components",p=>componentPage(p,designer)],
+ ["调试","Debug",async p=>{const m=await import("./ui/studio-debug");if(!p.signal.aborted)m.debug(p,diagnostics)}],
+ ["发布检查","Publish",async p=>{const m=await import("./ui/studio-debug");if(!p.signal.aborted)await m.publish(p,diagnostics)}],
  ]
 });

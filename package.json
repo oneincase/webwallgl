@@ -91,6 +91,11 @@
     "vite": "^6.4.3"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/lang-javascript": "^6.2.5",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "codemirror": "^6.0.2",
     "mediabunny": "^1.56.0"
   }
 }
