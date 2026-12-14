@@ -66,6 +66,7 @@
     "verify:dist": "node scripts/verify-dist-layout.mjs",
     "verify:editor": "node scripts/verify-editor.mjs",
     "verify:editor:e2e": "node scripts/verify-editor.mjs --headless",
+    "verify:editor:motion": "node scripts/verify-editor-motion.mjs",
     "verify:editor:model": "node scripts/verify-editor-model.mjs",
     "verify:cover-fallback": "node scripts/verify-cover-fallback.mjs",
     "verify:mdl-write": "node scripts/verify-mdl-write.mjs",

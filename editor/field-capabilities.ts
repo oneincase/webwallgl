@@ -5,11 +5,13 @@ import type { LayerNode } from "./doc";
 
 // Derive the inspector's actions from the same registries used by the three editors.
 export function fieldCapabilities(node: LayerNode, field: string) {
-  const animation = animFieldsForKind(node.kind).find(f => f === field);
-  const binding = bindableFor(node.kind).find(f => f.field === field);
+  const animation = animFieldsForKind(node.kind).find((f) => f === field);
+  const binding = bindableFor(node.kind).find((f) => f.field === field);
   const script = addableTargets(node.kind).includes(field);
   return {
-    animation, binding, script,
+    animation,
+    binding,
+    script,
     animated: isAnimated(node.obj, field),
     bound: bindingOf(node.obj, field),
     scripted: script && !!getScript(node.obj, field),

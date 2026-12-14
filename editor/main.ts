@@ -67,6 +67,8 @@ import { bindThemeButton } from "../shared/workbench/theme";
 import { applyEditorStatic, et, hasText } from "./i18n";
 import { fieldTools, numberTools } from "./ui/field-tools";
 import type { EditableField } from "./field-capabilities";
+import { motionPath } from "./ui/motion-path";
+import { motionPanel } from "./ui/motion-panel";
 import { canvasTools } from "./ui/canvas-tools";
 import { editorPanels, resetEditorLayout } from "./layout";
 import { clampPoint, createPointerStudio } from "./pointer-studio";
@@ -765,6 +767,9 @@ const themeBtn = bindThemeButton($("#theme-toggle"), (mode) => t(`theme.${mode}`
 
 $<HTMLButtonElement>("#layout-reset").onclick = () => {
   resetEditorLayout();
+  viewTools.reset();
+  viewTools.mode.value = "base";
+  viewTools.mode.dispatchEvent(new Event("change"));
   log(t("log.layoutReset"));
 };
 
@@ -786,6 +791,7 @@ const viewTools = canvasTools(viewportEl, stageEl, mode => {
   editorPanels.right.setCollapsed(false);
   editorPanels.bottom.setCollapsed(mode !== "logic");
   document.querySelector<HTMLElement>('#ed-right [data-tab="inspector"]')?.click();
+  motion.toggle(mode === "anim");
   setTlDockH(mode === "anim" ? 255 : 145);
   renderInspector();
 });
@@ -1236,6 +1242,23 @@ let tlSel: { layerId: string; field: AnimField | null; t: number } | null = null
 /** 拖动关键帧时播放头跟着手指走（对齐画面用）；null = 用引擎当前时间 */
 let tlGhostT: number | null = null;
 
+const motion = motionPanel(tlDockEl, {
+  roots: () => doc?.roots ?? [],
+  locked: (n) => isLocked(n.id) || !current?.assets || !editor,
+  time: () => editor?.time ?? 0,
+  seek: (t) => void seekToKey(t),
+  edit: (fn) => structEdit(et("mt.edit"), () => (fn() ? selectedId : undefined)),
+  label: (field) => et(ANIM_LABEL[field]),
+  warn: () => {
+    editorPanels.bottom.setCollapsed(false);
+    log(et("mt.error"), "warn");
+  },
+  activate: () => {
+    clearTlSel();
+    setTlDockH(Math.max(224, tlDockH));
+  },
+});
+
 function fmtTime(s: number): string {
   return `${s.toFixed(2)}s`;
 }
@@ -1383,6 +1406,7 @@ function appendPropertyRows(node: LayerNode, left: number, width: number) {
 
 /** 时间轴下方按层动画条：每个有动画的图层一行（首周期实条 + 循环 / 往返的后续周期虚条 + 关键帧），点行选中该层 */
 function renderLanes() {
+  motion.render();
   tlLanesEl.textContent = "";
   tlDockEl.querySelector("#tl-empty")?.remove();
   const rows: Array<{ node: LayerNode; sum: NonNullable<ReturnType<typeof animSummary>> }> = [];
@@ -1468,9 +1492,17 @@ const TL_DOCK_H = 168;
 const TL_DOCK_MIN = 96;
 const TL_DOCK_MAX = 420;
 let tlDockH = TL_DOCK_H;
+try {
+  const stored = Number(localStorage.getItem("wwgl.timeline.height"));
+  if (stored >= TL_DOCK_MIN && stored <= TL_DOCK_MAX) {
+    tlDockH = stored;
+    tlDockEl.style.setProperty("--tl-dock-h", stored + "px");
+  }
+} catch { /* use defaults */ }
 
 function setTlDockH(h: number) {
   tlDockH = Math.round(Math.max(TL_DOCK_MIN, Math.min(TL_DOCK_MAX, h)));
+  try { localStorage.setItem("wwgl.timeline.height",String(tlDockH)); } catch { /* private browsing */ }
   tlDockEl.style.setProperty("--tl-dock-h", `${tlDockH}px`);
   renderLanes();
 }
@@ -1478,7 +1510,7 @@ function setTlDockH(h: number) {
 tlGripEl.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
   // 没有动画层时这条轨道是收起的（is-empty），拖高度没有意义
-  if (tlDockEl.classList.contains("is-empty")) return;
+  if (tlDockEl.classList.contains("is-empty") && !tlDockEl.classList.contains("mt-active")) return;
   e.preventDefault();
   tlGripEl.setPointerCapture(e.pointerId);
   const from = tlDockEl.getBoundingClientRect().bottom;
@@ -1747,6 +1779,7 @@ function resetTimelineRange() {
 
 function syncTimeline() {
   const on = !!editor;
+  document.getElementById("mt-open")!.hidden = !editor || !!videoEl;
   for (const el of [tlStartEl, tlPrevEl, tlNextEl, tlRangeEl, tlSpeedEl, exportEl]) el.disabled = !on;
   if (!on) {
     tlRangeEl.value = "0";
@@ -1761,6 +1794,8 @@ function tickTimeline() {
   if (pointerStudio.tick()) syncPointerState();
   if (!editor || scrubbing) return;
   const t = editor.time;
+  const loopTo = motion.tick(t,userPlaying && !instance?.paused);
+  if (loopTo !== null) void seekLogged(editor.seek(loopTo));
   // 场景壁纸没有时长概念（循环播放），滑条窗口按 30s 一档向后扩
   if (t > tlMax) setTimelineMax(Math.ceil(t / TL_WINDOW) * TL_WINDOW);
   tlRangeEl.value = String(t);
@@ -1857,7 +1892,7 @@ tlRulerEl.addEventListener("pointerdown", (e) => {
 window.addEventListener(
   "keydown",
   (e) => {
-    if (!tlSel || !editor) return;
+    if (!tlSel || !editor || (e.target as HTMLElement)?.closest("#mt-panel")) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
     if (e.key === "Delete" || e.key === "Backspace") deleteSelKey();
@@ -2593,9 +2628,9 @@ async function runExport(id: string) {
 
 let lastPick: { key: string; idx: number } | null = null;
 
-stageEl.addEventListener("dblclick", e => {
+stageEl.addEventListener("dblclick", (e) => {
   const n = selectedNode();
-  if (!n || n.kind !== "text" || !overlay || isLocked(n.id) || isScriptedText(n.obj)) return;
+  if (!n || n.kind !== "text" || !overlay || isLocked(n.id) || isScriptedText(n.obj) || !editor) return;
   if (isBoundText(n.obj)) {
     document.querySelector<HTMLElement>('[data-tab="config"]')?.click();
     return;
@@ -2606,30 +2641,36 @@ stageEl.addEventListener("dblclick", e => {
   input.className = "ed-inline-text";
   input.value = textValue(n.obj);
   input.title = et("ws.edit");
-  input.style.left = Math.max(0,Math.min(r.width-330,e.clientX-r.left))+"px";
-  input.style.top = Math.max(0,Math.min(r.height-90,e.clientY-r.top))+"px";
+  input.style.left = Math.max(0, Math.min(r.width - 330, e.clientX - r.left)) + "px";
+  input.style.top = Math.max(0, Math.min(r.height - 90, e.clientY - r.top)) + "px";
   viewportEl.append(input);
   input.focus();
   input.select();
-  input.onkeydown = ev => {
+  input.onkeydown = (ev) => {
     if (ev.isComposing) return;
-    if (ev.key === "Escape") { input.value = textValue(n.obj); input.blur(); }
-    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); input.blur(); }
+    if (ev.key === "Escape") {
+      input.value = textValue(n.obj);
+      input.blur();
+    }
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      input.blur();
+    }
   };
   input.onblur = () => {
     input.remove();
     if (target === doc && input.value !== textValue(n.obj))
-      void textEdit(n, "tx.content", [getTextFields(n.obj).font], o => setTextValue(o,input.value));
+      void textEdit(n, "tx.content", [getTextFields(n.obj).font], (o) => setTextValue(o, input.value));
   };
 });
 
 // Alt-click still cycles overlapping layers. Only a completed drag creates a copy.
-stageEl.addEventListener("pointerdown", e => {
+stageEl.addEventListener("pointerdown", (e) => {
   if (!e.altKey || e.button || !editor || !doc || selectedId === null || isLocked(selectedId) || geomModal()) return;
   const start = canvasPoint(e);
   const source = selectedId;
   const p = editor.getLayerProps(Number(source));
-  if (!start || !p || !overSelected(start.x,start.y)) return;
+  if (!start || !p || !overSelected(start.x, start.y)) return;
   const target = doc;
   stageEl.setPointerCapture(e.pointerId);
   const finish = (ev: PointerEvent) => {
@@ -2638,20 +2679,20 @@ stageEl.addEventListener("pointerdown", e => {
     stageEl.removeEventListener("pointercancel", finish);
     if (ev.type === "pointercancel" || doc !== target) return;
     const end = canvasPoint(ev);
-    if (!end || Math.hypot(end.x-start.x,end.y-start.y) < DRAG_THRESHOLD) return;
-    const d = editor?.screenDeltaToLocal(Number(source),end.x-start.x,end.y-start.y);
+    if (!end || Math.hypot(end.x - start.x, end.y - start.y) < DRAG_THRESHOLD) return;
+    const d = editor?.screenDeltaToLocal(Number(source), end.x - start.x, end.y - start.y);
     if (!d) return;
     suppressClick = true;
-    structEdit(et("log.duplicated",{name:nodeName(source)}), project => {
-      const id = duplicateLayer(project,source,et("layer.copySuffix"));
+    structEdit(et("log.duplicated", { name: nodeName(source) }), (project) => {
+      const id = duplicateLayer(project, source, et("layer.copySuffix"));
       if (id === null) return;
-      const copy = findNode(project.roots,id)!;
-      writeObjProps(copy.obj,{origin:[p.origin[0]+d[0],p.origin[1]+d[1],p.origin[2]]});
+      const copy = findNode(project.roots, id)!;
+      writeObjProps(copy.obj, { origin: [p.origin[0] + d[0], p.origin[1] + d[1], p.origin[2]] });
       return id;
     });
   };
-  stageEl.addEventListener("pointerup",finish);
-  stageEl.addEventListener("pointercancel",finish);
+  stageEl.addEventListener("pointerup", finish);
+  stageEl.addEventListener("pointercancel", finish);
 });
 
 stageEl.addEventListener("click", (e) => {
@@ -2754,6 +2795,8 @@ let dirty = false;
 
 function resetHistory() {
   viewTools.reset();
+  motion.reset();
+  motion.toggle(!doc?.video && viewTools.mode.value === "anim");
   edits.clear();
   liveEdits.clear();
   pendingKeys.clear();
@@ -2777,19 +2820,31 @@ function nodeName(id: number | string): string {
 }
 
 /** 写引擎 + 写文档 + 记账，不进撤销栈（拖拽/滑条的中间态也走这里） */
-function applyPatch(id: number | string, patch: Patch): Promise<void> {
+function applyPatch(id: number | string, patch: Patch, record = true): Promise<void> {
   const node = doc ? findNode(doc.roots, id) : null;
   let plain = patch;
   if (node) {
     const split = splitAnimated(node.obj, patch);
     plain = split.plain;
+    if (record && motion.auto && canAnimate(node) && !isLocked(id) && current?.assets && nowTime() < 600) {
+      for (const field of animFieldsForKind(node.kind)) {
+        const v = (plain as Record<string, unknown>)[field];
+        if (v === undefined || bindingOf(node.obj, field) || (node.obj[field] as { script?: string })?.script) continue;
+        if (typeof v === "number" || typeof v === "boolean") split.keyed[field] = [Number(v)];
+        else if (Array.isArray(v)) split.keyed[field] = [...v];
+        else continue;
+        delete (plain as Record<string, unknown>)[field];
+      }
+    }
     if (Object.keys(split.keyed).length) pendingKeys.set(String(id), { ...pendingKeys.get(String(id)), ...split.keyed });
     writeObjProps(node.obj, plain);
     if (patch.visible !== undefined) node.visible = patch.visible;
   }
   mergeLiveEdit(liveEdits, id, plain);
   markDirty();
-  return editor ? editor.setLayerProps(Number(id), patch).catch((e) => log(String(e?.message ?? e), "warn")) : Promise.resolve();
+  return editor
+    ? editor.setLayerProps(Number(id), patch).catch((e) => log(String(e?.message ?? e), "warn"))
+    : Promise.resolve();
 }
 
 function markDirty() {
@@ -2806,9 +2861,29 @@ function commitMany(label: string, cmds: PropsCmd[]) {
     if (cmds[0]) commit(cmds[0]);
     return;
   }
-  const plain = cmds.filter((c) => !pendingKeys.has(String(c.id)));
-  for (const c of cmds) if (!plain.includes(c)) commit(c);
-  const cmd = batchCommand(label, plain);
+  if (doc && cmds.some((c) => pendingKeys.has(String(c.id)))) {
+    // Restore the plain portion before the history snapshot. Write all keys
+    // against one playhead time and remount only after the last track.
+    const t = nowTime();
+    const entries = cmds.flatMap((c) => {
+      const n = findNode(doc!.roots, c.id);
+      const keyed = pendingKeys.get(String(c.id)) ?? {};
+      pendingKeys.delete(String(c.id));
+      if (!n) return [];
+      const keys = Object.keys(c.after).filter((k) => !(k in keyed)) as (keyof EditorLayerProps)[];
+      writeObjProps(n.obj, pickProps(c.before as EditorLayerProps, keys));
+      return [{ n, keyed, after: pickProps(c.after as EditorLayerProps, keys) }];
+    });
+    structEdit(label, () => {
+      for (const { n, keyed, after } of entries) {
+        writeObjProps(n.obj, after);
+        writePlayheadKeys(n.obj, keyed, t);
+      }
+      return selectedId;
+    });
+    return;
+  }
+  const cmd = batchCommand(label, cmds);
   if (!cmd) return;
   edits.push(cmd);
   syncHistoryButtons();
@@ -2821,8 +2896,12 @@ function commit(cmd: PropsCmd) {
   const node = doc ? findNode(doc.roots, cmd.id) : null;
   if (keyed && node) {
     keyEdit(node, keyed);
-    const plainKeys = Object.keys(splitAnimated(node.obj, cmd.after).plain) as Array<keyof EditorLayerProps>;
-    cmd = { ...cmd, before: pickProps(cmd.before as EditorLayerProps, plainKeys), after: pickProps(cmd.after as EditorLayerProps, plainKeys) };
+    const plainKeys = Object.keys(cmd.after).filter((k) => !(k in keyed)) as Array<keyof EditorLayerProps>;
+    cmd = {
+      ...cmd,
+      before: pickProps(cmd.before as EditorLayerProps, plainKeys),
+      after: pickProps(cmd.after as EditorLayerProps, plainKeys),
+    };
     if (!plainKeys.length) return;
   }
   if (isNoopEdit(cmd)) return;
@@ -3119,7 +3198,7 @@ function undoRedo(dir: "undo" | "redo") {
     return;
   }
   if (isBatch(cmd)) {
-    for (const c of cmd.cmds) void applyPatch(c.id, dir === "undo" ? c.before : c.after);
+    for (const c of cmd.cmds) void applyPatch(c.id, dir === "undo" ? c.before : c.after, false);
     renderTree();
     renderInspector();
     log(et(dir === "undo" ? "log.undo" : "log.redo", { name: cmd.label }));
@@ -3149,7 +3228,7 @@ function undoRedo(dir: "undo" | "redo") {
     applySceneSnap(dir === "undo" ? cmd.before : cmd.after);
     return;
   }
-  void applyPatch(cmd.id, dir === "undo" ? cmd.before : cmd.after);
+  void applyPatch(cmd.id, dir === "undo" ? cmd.before : cmd.after, false);
   pendingKeys.delete(String(cmd.id));
   renderTree();
   renderInspector();
@@ -3261,6 +3340,7 @@ function drawOverlay() {
   if (!outline) return;
   overlayCtx.setTransform(dpr, 0, 0, dpr, (cr.left - sr.left) * dpr / viewTools.scale, (cr.top - sr.top) * dpr / viewTools.scale);
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0078d4";
+  if (motion.path) { const n = selectedNode(); if (n) motionPath(overlayCtx,editor,n,outline.anchor); }
   const lockedSel = isLocked(selectedId);
   gizmo = lockedSel ? null : gizmoOf(outline.anchor, outline.corners);
   overlayCtx.lineWidth = 1.5;
@@ -6138,32 +6218,39 @@ const ALIGN_ICON: Record<AlignMode, string> = {
 
 function batchTransform(dx: number, dy: number, factor = 1, degrees = 0, pivot = "middle", alpha?: number) {
   if (!editor || !doc || ![dx, dy, factor, degrees].every(Number.isFinite) || factor <= 0) return;
-  const ids = topLevelIds(doc, selectionNodes().map(n => n.id)).filter(id => !isLocked(id));
-  const items = ids.flatMap(id => {
+  const ids = topLevelIds(
+    doc,
+    selectionNodes().map((n) => n.id),
+  ).filter((id) => !isLocked(id));
+  const items = ids.flatMap((id) => {
     const outline = editor!.getLayerOutline(Number(id));
     const p = editor!.getLayerProps(Number(id));
-    return outline && p ? [{id, p: structuredClone(p), anchor: outline.anchor}] : [];
+    return outline && p ? [{ id, p: structuredClone(p), anchor: outline.anchor }] : [];
   });
   if (!items.length) return;
-  const box = boxOf(items.map(it => it.anchor))!;
-  const center = pivot === "first" ? items[0].anchor : [(box.x0+box.x1)/2,(box.y0+box.y1)/2];
+  const box = boxOf(items.flatMap((it) => editor!.getLayerOutline(Number(it.id))?.corners ?? [it.anchor]));
+  if (!box) return;
+  const center = pivot === "first" ? items[0].anchor : [(box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2];
   const a = degrees * RAD;
   const cmds: PropsCmd[] = [];
-  for (const {id, p, anchor} of items) {
-    const x = pivot === "personal" ? 0 : anchor[0]-center[0];
-    const y = pivot === "personal" ? 0 : anchor[1]-center[1];
-    const delta = editor.screenDeltaToLocal(Number(id),
-      dx + factor*(x*Math.cos(a)+y*Math.sin(a))-x, dy + factor*(y*Math.cos(a)-x*Math.sin(a))-y);
+  for (const { id, p, anchor } of items) {
+    const x = pivot === "personal" ? 0 : anchor[0] - center[0];
+    const y = pivot === "personal" ? 0 : anchor[1] - center[1];
+    const delta = editor.screenDeltaToLocal(
+      Number(id),
+      dx + factor * (x * Math.cos(a) + y * Math.sin(a)) - x,
+      dy + factor * (y * Math.cos(a) - x * Math.sin(a)) - y,
+    );
     const after: Patch = {};
-    if (delta && Math.hypot(...delta) > 1e-6) after.origin = [p.origin[0]+delta[0],p.origin[1]+delta[1],p.origin[2]];
-    if (factor !== 1) after.scale = [p.scale[0]*factor,p.scale[1]*factor,p.scale[2]];
-    if (degrees) after.angles = [p.angles[0],p.angles[1],p.angles[2]+a];
-    if (alpha !== undefined && Number.isFinite(alpha)) after.alpha = Math.min(1,Math.max(0,alpha));
+    if (delta && Math.hypot(...delta) > 1e-6) after.origin = [p.origin[0] + delta[0], p.origin[1] + delta[1], p.origin[2]];
+    if (factor !== 1) after.scale = [p.scale[0] * factor, p.scale[1] * factor, p.scale[2]];
+    if (degrees) after.angles = [p.angles[0], p.angles[1], p.angles[2] + a];
+    if (alpha !== undefined && Number.isFinite(alpha)) after.alpha = Math.min(1, Math.max(0, alpha));
     if (!Object.keys(after).length) continue;
-    cmds.push({ id, name:nodeName(id), before:pickProps(p,Object.keys(after) as (keyof EditorLayerProps)[]), after });
+    cmds.push({ id, name: nodeName(id), before: pickProps(p, Object.keys(after) as (keyof EditorLayerProps)[]), after });
   }
   for (const c of cmds) void applyPatch(c.id, c.after);
-  commitMany(et("ws.batch"),cmds);
+  commitMany(et("ws.batch"), cmds);
   renderInspector();
 }
 
@@ -6177,11 +6264,17 @@ function transformForm() {
     <input type="number" min=".01" step="any" placeholder="${et("f.scale")} %" />
     <input type="number" step="any" placeholder="${et("f.angles")} °" />
     <button class="ed-btn" type="submit">${et("ws.apply")}</button>`;
-  form.onsubmit = e => {
+  form.onsubmit = (e) => {
     e.preventDefault();
     const [alpha, percent, angle] = form.querySelectorAll("input");
-    batchTransform(0,0, Number(percent.value||100)/100, Number(angle.value), form.querySelector("select")!.value,
-      alpha.value ? Number(alpha.value)/100 : undefined);
+    batchTransform(
+      0,
+      0,
+      Number(percent.value || 100) / 100,
+      Number(angle.value),
+      form.querySelector("select")!.value,
+      alpha.value ? Number(alpha.value) / 100 : undefined,
+    );
   };
   return form;
 }
@@ -10441,44 +10534,84 @@ const fromHex = (hex: string): [number, number, number] => [1, 3, 5].map((i) => 
  * 获得焦点那一刻的值为 before 入撤销栈 —— 拖滑条、连按方向键都只记一条。
  */
 function decorateField(label: HTMLElement, node: LayerNode, field: EditableField) {
-  const read = () => field === "text" ? textValue(node.obj) : liveValue(node,field);
-  fieldTools(label,node,field,{
+  const read = () => (field === "text" ? textValue(node.obj) : liveValue(node, field));
+  fieldTools(label, node, field, {
     editable: !!editor && !!doc?.scene && !!current?.assets && !isLocked(node.id),
     read,
+    canKey: canAnimate(node),
+    create() {
+      const spec = bindableFor(node.kind).find((b) => b.field === field);
+      if (!spec || !doc) return;
+      const name = window.prompt(et("field.name"), field + "_" + node.id)?.trim();
+      if (!name) return;
+      if (!isValidPropName(doc, name)) {
+        window.alert(et("field.invalid"));
+        return;
+      }
+      const value = read();
+      const type = spec.types[0];
+      structEdit(et("field.create"), (d) => {
+        const prop = declareProp(d, name, type);
+        if (!prop) return;
+        if (typeof value === "string") prop.value = value;
+        else if (type === "color") prop.value = value.join(" ");
+        else if (type === "bool") prop.value = !!value[0];
+        else {
+          prop.value = value[0];
+          prop.min = field === "pointsize" ? 1 : Math.min(0, value[0]);
+          prop.max = field === "pointsize" ? Math.max(120, value[0]) : Math.max(field === "scale" ? 2 : 1, value[0]);
+          prop.step = field === "pointsize" ? 0.1 : 0.01;
+        }
+        if (!bindProp(d, node.obj, field, name)) {
+          removeProp(d, name);
+          return;
+        }
+        return node.id;
+      });
+    },
+    applyClip(animation) {
+      if (field === "text") return;
+      objEdit(et("field.useClip"), node.id, (o) => {
+        if (!isAnimated(o, field) && !enableAnim(o, field, baseValue(o, field))) return false;
+        (o[field] as { animation: unknown }).animation = animation;
+        return true;
+      });
+    },
     key() {
       if (field === "text" || !canAnimate(node)) return;
-      const value = liveValue(node,field);
-      if (isAnimated(node.obj, field)) return keyEdit(node,{[field]:value});
-      const frame = Math.round(nowTime()*30);
-      objEdit(et("log.animOn",{layer:nodeName(node.id),field:et(ANIM_LABEL[field])}),node.id,o => {
-        if (!enableAnim(o,field,value,{length:Math.max(90,frame+1)})) return false;
-        if (frame > 0) setKey(o,field,frame,value);
+      const value = liveValue(node, field);
+      if (isAnimated(node.obj, field)) return keyEdit(node, { [field]: value });
+      const frame = Math.round(nowTime() * 30);
+      objEdit(et("log.animOn", { layer: nodeName(node.id), field: et(ANIM_LABEL[field]) }), node.id, (o) => {
+        if (!enableAnim(o, field, value, { length: Math.max(90, frame + 1) })) return false;
+        if (frame > 0) setKey(o, field, frame, value);
         return true;
       });
     },
     write(value) {
       if (field === "text") {
-        void textEdit(node,"tx.content",[getTextFields(node.obj).font],o => setTextValue(o,String(value ?? "")));
+        void textEdit(node, "tx.content", [getTextFields(node.obj).font], (o) => setTextValue(o, String(value ?? "")));
         return;
       }
-      const v = Array.isArray(value) ? value : baseValue({},field);
-      if (isAnimated(node.obj,field)) return keyEdit(node,{[field]:v});
+      const v = Array.isArray(value) ? value : baseValue({}, field);
+      if (isAnimated(node.obj, field)) return keyEdit(node, { [field]: v });
       if (field === "pointsize" || field === "maxwidth") {
-        void textEdit(node,ANIM_LABEL[field],[getTextFields(node.obj).font],o => setTextField(o,field,v[0]));
+        void textEdit(node, ANIM_LABEL[field], [getTextFields(node.obj).font], (o) => setTextField(o, field, v[0]));
         return;
       }
-      edit(node.id,{[field]:field === "visible" ? !!v[0] : v.length === 1 ? v[0] : v});
+      edit(node.id, { [field]: field === "visible" ? !!v[0] : v.length === 1 ? v[0] : v });
       renderInspector();
       renderTree();
     },
     logic(script) {
       inspTab = "logic";
       renderInspector();
-      const target = inspectorEl.querySelector<HTMLElement>(script ?
-        `.ed-script[data-target="${field}"] textarea, #script-add` : `[data-bind="${field}"]`) ??
-        inspectorEl.querySelector<HTMLElement>(".ed-bindings");
+      const target =
+        inspectorEl.querySelector<HTMLElement>(
+          script ? `.ed-script[data-target="${field}"] textarea, #script-add` : `[data-bind="${field}"]`,
+        ) ?? inspectorEl.querySelector<HTMLElement>(".ed-bindings");
       if (script && target instanceof HTMLSelectElement) target.value = field;
-      target?.scrollIntoView({block:"center"});
+      target?.scrollIntoView({ block: "center" });
       target?.focus();
     },
   });
@@ -10582,6 +10715,22 @@ function editGroup(node: LayerNode): HTMLElement {
   alpha.addEventListener("change", () => done(["alpha"]));
   alphaBox.append(alpha, alphaVal);
   form.appendChild(alphaBox);
+
+  if (node.kind === "image") {
+    label("f.brightness","brightness");
+    const brightness = document.createElement("input");
+    brightness.className = "span3";
+    brightness.type = "number";
+    brightness.min = "0";
+    brightness.step = ".01";
+    brightness.value = fmtNum(props.brightness);
+    numberTools(brightness);
+    brightness.oninput = () => {
+      if (Number.isFinite(brightness.valueAsNumber) && brightness.valueAsNumber >= 0) live({brightness:brightness.valueAsNumber});
+    };
+    brightness.onchange = () => done(["brightness"]);
+    form.append(brightness);
+  }
 
   label("f.color","color");
   const colorBox = document.createElement("div");
@@ -12443,7 +12592,7 @@ function textGroup(node: LayerNode): HTMLElement {
   size.value = fmtNum(isAnimated(o,"pointsize") ? liveValue(node,"pointsize")[0] : f.pointsize);
   size.addEventListener("change", () => {
     if (!size.value || !size.checkValidity()) { size.value = fmtNum(f.pointsize); return; }
-    if (isAnimated(o,"pointsize")) keyEdit(node,{pointsize:[Number(size.value)]});
+    if (isAnimated(o,"pointsize") || (motion.auto && !bindingOf(o,"pointsize") && !(o.pointsize as {script?:string})?.script && nowTime()<600)) keyEdit(node,{pointsize:[Number(size.value)]});
     else setField("pointsize", "tx.size", Number(size.value));
   });
   row("tx.size", size);
@@ -12487,7 +12636,7 @@ function textGroup(node: LayerNode): HTMLElement {
     inp.step = "1";
     inp.value = fmtNum(value);
     inp.addEventListener("change", () => {
-      if (field === "maxwidth" && isAnimated(o,field) && inp.value && inp.checkValidity()) keyEdit(node,{maxwidth:[Number(inp.value)]});
+      if (field === "maxwidth" && (isAnimated(o,field) || (motion.auto && !bindingOf(o,field) && !(o[field] as {script?:string})?.script)) && inp.value && inp.checkValidity()) keyEdit(node,{maxwidth:[Number(inp.value)]});
       else setField(field, key, Number(inp.value));
     });
     row(key, inp);
@@ -12900,7 +13049,7 @@ const ANIM_LABEL: Record<AnimField, string> = {
   alpha: "f.alpha",
   color: "f.color",
   brightness: "f.brightness",
-  // A13 追加的四项：顺序与 keyframes.ts 的 ANIM_FIELDS / CHANNELS 一致；Record<AnimField, string>
+  // 顺序与 keyframes.ts 的 ANIM_FIELDS / CHANNELS 一致；Record<AnimField, string>
   // 少一个键就编译不过，所以这张表也是「新字段一定进了 UI」的编译期判据。
   visible: "f.visible",
   volume: "f.volume",
@@ -12930,6 +13079,18 @@ const nowTime = () => editor?.time ?? 0;
 let keyClip: KeyClip | null = null;
 
 /** 把改动写成各字段当前帧的关键帧（一次可撤销的结构编辑） */
+function writePlayheadKeys(o: LayerNode["obj"], keyed: Partial<Record<AnimField,number[]>>, t: number) {
+  let changed = false;
+  for (const f of Object.keys(keyed) as AnimField[]) {
+    if (!isAnimated(o, f) && motion.auto) {
+      if (enableAnim(o, f, baseValue(o, f), { length: Math.max(90, Math.round(t * 30) + 1) })) changed = true;
+    }
+    const v = getAnim(o, f);
+    if (v && setKey(o, f, frameAt(v, t), keyed[f]!)) changed = true;
+  }
+  return changed;
+}
+
 function keyEdit(node: LayerNode, keyed: Partial<Record<AnimField, number[]>>) {
   const t = nowTime();
   const fields = Object.keys(keyed) as AnimField[];
@@ -12938,14 +13099,7 @@ function keyEdit(node: LayerNode, keyed: Partial<Record<AnimField, number[]>>) {
   objEdit(
     et("log.keySet", { layer: nodeName(node.id), fields: fields.map((f) => et(ANIM_LABEL[f])).join(" / "), frame }),
     node.id,
-    (o) => {
-      let changed = false;
-      for (const f of fields) {
-        const v = getAnim(o, f);
-        if (v && setKey(o, f, frameAt(v, t), keyed[f]!)) changed = true;
-      }
-      return changed;
-    },
+    (o) => writePlayheadKeys(o, keyed, t),
   );
 }
 

@@ -6,9 +6,9 @@
 //   front {enabled:true,x:1,y:0} + back {enabled:true,x:-1,y:0} = 平滑（缓入缓出），enabled:false = 线性。
 // 编辑器新建的动画一律绝对值（relative:false）；外来 relative 动画打关键帧时按「值 − 基准」写回。
 //
-// A13：引擎的对象关键帧白名单是十项 —— renderer/vendor/we-scene/scene/parse.js:663
-//   `for (const f of ['scale', 'origin', 'color', 'alpha', 'brightness', 'angles', 'visible', 'volume', 'maxwidth', 'zoom'])`
-// 前六项本模块早就有，缺的是后四项，通道数与求值口径按引擎/宿主的实际写回分支定（都不是猜的）：
+// A13：引擎的对象关键帧白名单现有十一项 —— renderer/vendor/we-scene/scene/parse.js:663
+//   `for (const f of ['scale', 'origin', 'color', 'alpha', 'brightness', 'angles', 'visible', 'volume', 'maxwidth', 'zoom', 'pointsize'])`
+// 字号在 M2 补齐。前六项本模块早就有，A13 补齐四项，通道数与求值口径按引擎/宿主的实际写回分支定（都不是猜的）：
 // - 四项全是 **1 通道**：引擎 render/animation.js 的 `value()` 一通道返回标量；宿主逐帧写回分支
 //   renderer/src/scene-mount.ts:6938-6990 对 visible / volume / maxwidth / zoom 都是标量语义：
 //   `visible` → `run.layer.visibleSelf = !!out`、`volume` → `run.layer.soundprops.volume = out`、
@@ -182,12 +182,14 @@ export function getAnim(obj: SceneObject, field: AnimField): AnimView | null {
   const o = a.options;
   const chans = channelsOf(a);
   const frames = [...new Set(chans.flatMap((c) => c.map((k) => Number(k.frame))))].filter(Number.isFinite).sort((x, y) => x - y);
+  const lookups = chans.map(c => {
+    const values = new Map<number,number>();
+    for (const k of c) if (!values.has(Number(k.frame))) values.set(Number(k.frame),Number(k.value));
+    return values;
+  });
   const keys = frames.map((frame) => ({
     frame,
-    value: chans.map((c) => {
-      const k = c.find((kk) => Number(kk.frame) === frame);
-      return k ? Number(k.value) : NaN;
-    }),
+    value: lookups.map(values => values.get(frame) ?? NaN),
   }));
   const all = chans.flat();
   return {

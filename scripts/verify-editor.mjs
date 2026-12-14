@@ -2805,6 +2805,116 @@ const kfMod = await loadEditorModule("keyframes");
 const snapMod = await loadEditorModule("snap");
 const near3 = (a, b, eps = 1e-3) => a.every((v, i) => Math.abs(v - b[i]) < eps);
 const animMod = await imp("renderer/vendor/we-scene/render/animation.js");
+section("AB0. 编辑器属性能力、跨轨编辑、贝塞尔手柄与引擎回读");
+{
+  const { linkProgramParallel } = await imp("renderer/vendor/we-scene/render/gl-util.js");
+  // First compilation of both stages fails. The recovery path must replace both
+  // shaders, relink the original program and release every created shader once.
+  let next = 0;
+  const attached = new Set();
+  const deleted = [];
+  const links = [];
+  const gl = {
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    createShader: () => ++next,
+    shaderSource() {},
+    compileShader() {},
+    createProgram: () => ({}),
+    bindAttribLocation() {},
+    attachShader: (_, shader) => attached.add(shader),
+    detachShader: (_, shader) => attached.delete(shader),
+    deleteShader: (shader) => deleted.push(shader),
+    deleteProgram() {},
+    linkProgram: () => links.push([...attached]),
+    getProgramParameter: () => true,
+    getShaderParameter: (shader, param) => param !== 3 || shader > 2,
+  };
+  const pending = linkProgramParallel(gl, "vs", "fs", {}, { COMPLETION_STATUS_KHR: 5 });
+  check(
+    (await pending.waitReady()) === pending.prog && json(links) === "[[1,2],[3,4]]" && json(deleted.sort()) === "[1,2,3,4]",
+    "并行着色器恢复时顶点和片元都能替换，原程序重链且释放四个着色器",
+  );
+}
+{
+  const fields = await loadEditorModule("field-capabilities");
+  const mt = await loadEditorModule("motion");
+  const d = docMod.makeDoc(
+    "motion",
+    { type: "scene", general: { properties: { size: { type: "slider", value: 24 } } } },
+    {
+      objects: [
+        { id: 1, text: "A", pointsize: 24 },
+        { id: 2, text: "B", alpha: 1 },
+      ],
+    },
+    "loose",
+  );
+  const [a, b] = d.roots.map((n) => n.obj);
+  const caps = fields.fieldCapabilities(d.roots[0], "pointsize");
+  check(
+    caps.animation === "pointsize" &&
+      caps.binding?.types.includes("slider") &&
+      caps.script &&
+      !upMod.bindableFor("image").some((f) => f.field === "pointsize"),
+    "字号在文字层同时支持关键帧、滑条和脚本",
+  );
+  check(
+    fields.expression("(1920-80)/2") === 920 &&
+      fields.expression("-.5*2+3") === 2 &&
+      ["", "1/0", "1,2", "1+bad", "2(3)", "(3"].every((s) => fields.expression(s) === null),
+    "属性算式优先级、负数和非法输入",
+  );
+  kfMod.enableAnim(a, "pointsize", [24]);
+  kfMod.setKey(a, "pointsize", 30, [52]);
+  a.pointsize.animation.c0[0].front.extra = "keep";
+  upMod.bindProp(d, a, "pointsize", "size");
+  check(a.pointsize.user === "size" && a.pointsize.animation.c0.length === 2, "绑定保留既有字号动画");
+  kfMod.enableAnim(b, "alpha", [1]);
+  b.alpha.animation.options.fps = 24;
+  kfMod.setKey(b, "alpha", 24, [0]);
+  const tracks = mt.tracksOf(d.roots, () => false);
+  const refs = tracks.map((t) => ({ track: t.id, frame: t.fps }));
+  const before = json(d.scene);
+  tracks[1].locked = true;
+  check(
+    !mt.editFrames(tracks, refs, { type: "move", scale: 1, seconds: 0.5 }) && before === json(d.scene),
+    "后轨锁定不改前轨",
+  );
+  tracks[1].locked = false;
+  check(!mt.editFrames(tracks, refs, { type: "move", scale: 1, seconds: -1 }) && before === json(d.scene), "拒绝覆盖未选帧");
+  const moved = mt.editFrames(tracks, refs, { type: "move", scale: 1, seconds: 0.5 });
+  check(json(moved?.map((k) => k.frame)) === "[45,36]", "30 / 24 fps 两轨同步移动半秒");
+  const clip = mt.copyFrames(tracks, moved);
+  const pasted = mt.editFrames(tracks, [], { type: "paste", seconds: 2, clip });
+  check(json(pasted?.map((k) => k.frame)) === "[60,48]", "粘贴保留轨道与独立帧率");
+  const scaled = mt.editFrames(tracks, [...moved, ...pasted], { type: "move", scale: 2, seconds: 0 });
+  check(json(tracks.map(mt.frames)) === "[[0,45,75],[0,36,60]]", "跨轨缩放时间以最早选中帧为中心");
+  const scaledDoc = json(d.scene);
+  check(
+    !mt.editFrames(tracks, scaled, { type: "move", scale: 10, seconds: 0 }) && json(d.scene) === scaledDoc,
+    "越界不部分落盘",
+  );
+  mt.editFrames(tracks, scaled, { type: "delete" });
+  const only = tracks.map((t) => ({ track: t.id, frame: 0 }));
+  check(!mt.editFrames(tracks, only, { type: "delete" }) && json(tracks.map(mt.frames)) === "[[0],[0]]", "禁止删空轨道");
+  mt.editFrames(tracks, [], { type: "paste", seconds: 1, clip });
+  const sample = () => animMod.createAnimation(a.pointsize.animation).seekTime(0.5).value();
+  check(Math.abs(sample() - 38) < 1e-4, "字号动画中点由真实引擎求值");
+  mt.editFrames(tracks, [only[0]], { type: "handle", channel: 0, side: "front", handle: { x: 1, y: 8, enabled: true } });
+  const reopened = parseMod.parseScene(JSON.parse(json(d.scene)), d.project).layers.find((l) => l.id === 1);
+  const saved = reopened.objectAnimations.pointsize.animation;
+  check(
+    saved.c0[0].front.extra === "keep" && Math.abs(animMod.createAnimation(saved).seekTime(0.5).value() - 41) < 1e-4,
+    "字号曲线改手柄后保存重开仍为 41，未知字段保留",
+  );
+  mt.editFrames(tracks, [...only, ...refs], { type: "preset", preset: "linear" });
+  check(Math.abs(sample() - 38) < 1e-4 && !a.pointsize.animation.c0[0].front.enabled, "线性预设回到中点 38");
+}
+
+
 {
   const near = (a, b, eps = 1e-3) => (Array.isArray(a) ? a.every((v, i) => Math.abs(v - b[i]) < eps) : Math.abs(a - b) < eps);
   check(json(kfMod.baseValue({ origin: "10 20" }, "origin")) === json([10, 20, 0]) && json(kfMod.baseValue({}, "scale")) === json([1, 1, 1]) && json(kfMod.baseValue({ alpha: { user: "a", value: 0.4 } }, "alpha")) === json([0.4]), "baseValue：\"x y z\" 串 / 缺省 / 包装都读成定长数组");

@@ -415,3 +415,10 @@ export declare function texPreviewPixels(
  * 解析失败返回 null，不抛。
  */
 export declare function texImageSize(bytes: Uint8Array): { width: number; height: number } | null;
+
+/** Sample a WE animation channel at a fractional frame within one cycle. */
+export declare function sampleAnimationChannel(
+  keys: readonly { frame: number; value: number; front?: { enabled: boolean; x: number; y: number }; back?: { enabled: boolean; x: number; y: number } }[],
+  frame: number,
+  wrap?: { length: number } | null,
+): number;

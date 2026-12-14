@@ -106,3 +106,6 @@ export type {
   MdlPart,
   MdlSpec,
 } from "./types";
+
+// Motion paths must sample the same time/value handles as playback.
+export { sampleChannel as sampleAnimationChannel } from "../../vendor/we-scene/render/animation.js";
