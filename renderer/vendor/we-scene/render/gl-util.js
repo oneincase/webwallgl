@@ -63,10 +63,10 @@ function linkProgramParallel(gl, vsSrc, fsSrc, opts, khr) {
     [0, 'a_Position'],
     [1, 'a_TexCoord'],
   ]
-  const vs = gl.createShader(gl.VERTEX_SHADER)
+  let vs = gl.createShader(gl.VERTEX_SHADER)
   gl.shaderSource(vs, vsSrc)
   gl.compileShader(vs)
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)
+  let fs = gl.createShader(gl.FRAGMENT_SHADER)
   gl.shaderSource(fs, fsSrc)
   gl.compileShader(fs)
   const p = gl.createProgram()
