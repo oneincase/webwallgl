@@ -260,7 +260,47 @@ const num = (v, d) => {
   }
 }
 
-// ---------- 2c-3. 真 3D 网格的顶点 z 必须保留（否则球体被压平在相机平面上）----------
+// ---------- 2c-3. 相机实体的弧度与滚转（issue #36）----------
+{
+  const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
+  const { mat4TransformPoint } = await imp("renderer/vendor/we-scene/render/math.js");
+  const scene = parseScene({
+    general: { fov: 50 },
+    camera: { up: "0 1 0" },
+    objects: [{ id: 1, camera: "default", origin: "1 2 3", angles: "-2.72591 1.15095 -3.04867" }],
+  }, {});
+  const rc = scene.runtimeCamera;
+  const camera = () => buildCamera(scene, 1920, 1080, "cover");
+  const near = (actual, expected) => expected.every((v, i) => Math.abs(actual[i] - v) < 1e-5);
+
+  const { center, view } = camera();
+  // 报障机位的参考值，分别为 R·(0,0,-1) 与 R·(0,1,0)。
+  check(near(center.map((v, i) => v - rc.eye[i]), [-0.869254, 0.324558, 0.372908]),
+    `相机实体必须按弧度依次绕 X/Y/Z 旋转，实测 center=[${center}]`);
+  check(near([view[1], view[5], view[9]], [0.282266, 0.945109, -0.164603]),
+    "相机上方向必须与朝向使用同一旋转");
+
+  rc.angles = [0, 0, Math.PI / 2];
+  check(near(mat4TransformPoint(camera().view, 0, 2, 2), [0, 1, -1]),
+    "仅绕 Z 轴旋转 90° 时，相机左侧的世界坐标应变为画面上方");
+  rc.up = [0, 1, 0];
+  check(near(mat4TransformPoint(camera().view, 0, 2, 2), [-1, 0, -1]),
+    "显式 runtimeCamera.up 优先于实体滚转");
+  rc.center = [1, 2, 4];
+  check(near(mat4TransformPoint(camera().view, ...rc.center), [0, 0, -1]),
+    "显式 runtimeCamera.center 优先于实体朝向");
+  delete rc.up;
+  check(near(mat4TransformPoint(camera().view, 1, 3, 4), [0, 1, -1]),
+    "显式 center 未设置 up 时继续使用顶层相机 up");
+
+  delete rc.center;
+  rc.angles = [0, 0, 0];
+  scene.camera.up = "1 0 0";
+  check(near(mat4TransformPoint(camera().view, 2, 2, 2), [0, 1, -1]),
+    "零旋转继续看向 -Z 并保留顶层相机 up");
+}
+
+// ---------- 2c-4. 真 3D 网格的顶点 z 必须保留（否则球体被压平在相机平面上）----------
 // 顶点着色器曾是 `u_mvp * vec4(local.xy, 0.0, 1.0)`：z 恒 0 是 2D puppet 的正确行为
 // （网格坐标是图层局部像素，z 只是建模残留），但透视场景里的真 3D 网格会被压成
 // 过相机的一张薄片 —— 天空盒（球心就在相机上）只剩一条边、星空铺不满、星芒球变成

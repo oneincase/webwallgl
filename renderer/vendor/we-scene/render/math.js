@@ -393,13 +393,6 @@ export function buildCamera(scene, width, height, fit, alignX, alignY) {
   const cam = scene.camera
   const eyeV = cam && cam.eye ? parseVec(cam.eye) : [0, 0, 0]
   const centerV = cam && cam.center ? parseVec(cam.center) : [0, 0, -1]
-  // [we-scene patch 2026-10-03] **运行时相机的 up 优先**：场景级相机路径的每个关键帧
-  // 都带 up（滚转），宿主把它写进 runtimeCamera.up —— 只认顶层 scene.camera.up 会
-  // 把作者录的侧倾整个丢掉（画面水平了，但取景与官方出图不符）。
-  const rcUp = scene.runtimeCamera && Array.isArray(scene.runtimeCamera.up) && scene.runtimeCamera.up.length >= 3
-    ? scene.runtimeCamera.up
-    : null
-  const upV = rcUp ? [Number(rcUp[0]), Number(rcUp[1]), Number(rcUp[2])] : cam && cam.up ? parseVec(cam.up) : [0, 1, 0]
   // [we-scene patch] 3509243656（三体）是全库唯一「fov 有、orthogonalprojection 无」
   // 的场景。改动前这里算了 lookAt，投影却永远是像素正交：世界单位 ≈ 1 的星星
   // 被当成 1 个像素画在画布角落，画面只剩黑底。正交场景（带 orthogonalprojection）
@@ -409,6 +402,9 @@ export function buildCamera(scene, width, height, fit, alignX, alignY) {
     // 运行时相机位姿优先取相机实体（引擎把相机 attach 到它的节点）；
     // 没有相机实体时回落到顶层 scene.camera 的编辑器视口快照。
     const rc = scene.runtimeCamera
+    // 场景级相机路径通过 runtimeCamera.up 提供显式滚转。
+    const rcUp = rc && Array.isArray(rc.up) && rc.up.length >= 3 ? rc.up : null
+    let upV = rcUp ? [Number(rcUp[0]), Number(rcUp[1]), Number(rcUp[2])] : cam && cam.up ? parseVec(cam.up) : [0, 1, 0]
     const fov = rc && rc.fov > 0 ? rc.fov : numField(general.fov, 50)
     const near = Math.max(numField(general.nearz, 0.01), 1e-4)
     const far = Math.max(numField(general.farz, 10000), near + 1)
@@ -422,10 +418,17 @@ export function buildCamera(scene, width, height, fit, alignX, alignY) {
       if (ctr && ctr.every((v) => Number.isFinite(Number(v)))) {
         rCenter = [Number(ctr[0]), Number(ctr[1]), Number(ctr[2])]
       } else {
-        // 零旋转看向 -z；按相机实体 angles（角度）旋转朝向。
+        // 相机实体 angles 是弧度。按 Rz·Ry·Rx 同时旋转默认朝向和上方向。
         let fwd = [0, 0, -1]
-        const ang = rc.angles || [0, 0, 0]
-        if (Number(ang[0]) || Number(ang[1])) fwd = rotateFwd(fwd, Number(ang[0]) || 0, Number(ang[1]) || 0)
+        const angles = rc.angles || []
+        const rx = Number(angles[0]) || 0
+        const ry = Number(angles[1]) || 0
+        const rz = Number(angles[2]) || 0
+        if (rx || ry || rz) {
+          const rotation = mat4RotateX(mat4RotateY(mat4RotateZ(mat4Identity(), rz), ry), rx)
+          fwd = [-rotation[8], -rotation[9], -rotation[10]]
+          if (!rcUp) upV = [rotation[4], rotation[5], rotation[6]]
+        }
         rCenter = [rEye[0] + fwd[0], rEye[1] + fwd[1], rEye[2] + fwd[2]]
       }
     } else {
@@ -532,18 +535,6 @@ function clamp01(v) {
 
 function parseVec(s) {
   return String(s).trim().split(/\s+/).map(Number)
-}
-
-// 相机实体 angles（角度，y-up 世界）旋转默认朝向 (0,0,-1)：先绕 Y 偏航、再绕 X 俯仰。
-function rotateFwd(fwd, pitchDeg, yawDeg) {
-  const toRad = Math.PI / 180
-  const yaw = yawDeg * toRad
-  let x = fwd[0] * Math.cos(yaw) + fwd[2] * Math.sin(yaw)
-  let z = -fwd[0] * Math.sin(yaw) + fwd[2] * Math.cos(yaw)
-  const pitch = pitchDeg * toRad
-  let y = fwd[1] * Math.cos(pitch) - z * Math.sin(pitch)
-  z = fwd[1] * Math.sin(pitch) + z * Math.cos(pitch)
-  return [x, y, z]
 }
 
 function normalize(v) {
