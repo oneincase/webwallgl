@@ -117,6 +117,21 @@ export async function fxPage(p: Page, h: Host) {
     );
   }
   menu();
+  const store = "wwgl.studio.masks.v1";
+  const saved = JSON.parse(localStorage.getItem(store) ?? "[]") as { name: string; id: string; points: Point[]; radius: string }[];
+  const presets = el("select");
+  presets.append(new Option(tr("画笔预设", "Brush presets"), ""));
+  for (const [i, v] of saved.entries()) presets.append(new Option(v.name, String(i)));
+  presets.onchange = () => {
+    if (!presets.value) return;
+    const item = saved[+presets.value];
+    if (!options.includes(item.id)) return;
+    id = item.id;
+    radius.value = item.radius;
+    pts.splice(0, pts.length, ...item.points.slice(0, 48));
+    menu();
+  };
+
   const fill = source.createLinearGradient(0, 0, 640, 360);
   fill.addColorStop(0, "#09455e");
   fill.addColorStop(1, "#e8a079");
@@ -128,6 +143,25 @@ export async function fxPage(p: Page, h: Host) {
   body.append(
     el("h4", n.name),
     bar,
+    row(
+      presets,
+      button(tr("保存预设", "Save preset"), () => {
+        const name = prompt(tr("预设名", "Preset name"), h.title(id));
+        if (!name) return;
+        const i = saved.length;
+        saved.push({ name, id, points: structuredClone(pts), radius: radius.value });
+        localStorage.setItem(store, JSON.stringify(saved));
+        presets.append(new Option(name, String(i)));
+        presets.value = String(i);
+      }),
+      button(tr("删除预设", "Delete preset"), () => {
+        if (presets.value && confirm(tr("删除预设？", "Delete preset?"))) {
+          saved.splice(+presets.value, 1);
+          localStorage.setItem(store, JSON.stringify(saved));
+          p.refresh();
+        }
+      }),
+    ),
     el(
       "p",
       tr(
@@ -242,6 +276,111 @@ async function emitter(p: Page, h: Host, path: string) {
     speed = slider(0, Math.max(500, Number(rate.raw)), Number(rate.raw)),
     width = slider(0, Math.max(w, dist[0]), dist[0]);
   const life = Number(views.find((v) => v.component === "lifetimerandom" && v.field.key === "max")?.raw) || 0;
+  // Keep changes local until Apply. Only edit fields already present in the source.
+  const tuning = el("section"),
+    pending = new Map<string, number | number[]>();
+  const by = (component: string, key: string) => views.find((v) => v.component.toLowerCase() === component && v.field.key === key);
+  const vector = (component: string, key: string) => {
+    const f = by(component, key);
+    return f ? parseVec(pending.get(f.key) ?? f.raw) : [];
+  };
+  const scalar = (component: string, key: string, dflt: number) => {
+    const f = by(component, key);
+    return f ? Number(pending.get(f.key) ?? f.raw) : dflt;
+  };
+  for (const [component, label, keys] of [
+    ["colorrandom", tr("初始颜色范围", "Initial colors"), ["min", "max"]],
+    ["colorchange", tr("生命周期渐变", "Lifetime gradient"), ["startvalue", "endvalue"]],
+    ["alphafade", tr("淡入 / 淡出", "Fade in / out"), ["fadeintime", "fadeouttime"]],
+    ["sizechange", tr("起始 / 结束尺寸", "Start / end size"), ["startvalue", "endvalue"]],
+    ["velocityrandom", tr("初始速度范围 X / Y", "Velocity range X / Y"), ["min", "max"]],
+    ["movement", tr("重力 X / Y", "Gravity X / Y"), ["gravity"]],
+  ] as const) {
+    const line = row(el("span", label));
+    for (const key of keys) {
+      const field = by(component, key);
+      if (!field) continue;
+      const v = vector(component, key);
+      if (component.startsWith("color")) {
+        const c = el("input");
+        c.type = "color";
+        c.value =
+          "#" +
+          v
+            .slice(0, 3)
+            .map((x) => Math.round(x).toString(16).padStart(2, "0"))
+            .join("");
+        c.oninput = () =>
+          pending.set(
+            field.key,
+            [1, 3, 5].map((i) => parseInt(c.value.slice(i, i + 2), 16)),
+          );
+        line.append(c);
+      } else {
+        const pair = field.field.type === "vec3";
+        for (let i = 0; i < (pair ? 2 : 1); i++) {
+          const c = el("input");
+          c.type = "number";
+          c.step = "any";
+          c.style.width = "76px";
+          c.title = field.key;
+          c.value = String(pair ? v[i] : field.raw);
+          if (component === "alphafade") {
+            c.min = "0";
+            c.max = "1";
+            c.step = "0.01";
+          }
+          c.oninput = () => {
+            if (!c.checkValidity() || !Number.isFinite(c.valueAsNumber)) return;
+            v[i] = c.valueAsNumber;
+            pending.set(field.key, pair ? v : c.valueAsNumber);
+          };
+          line.append(c);
+        }
+      }
+    }
+    if (line.children.length > 1) tuning.append(line);
+  }
+  function preview(x: number, y: number, a: number, b: number) {
+    const now = performance.now() / 1000,
+      low = vector("velocityrandom", "min"),
+      high = vector("velocityrandom", "max"),
+      gravity = vector("movement", "gravity");
+    const start = vector("colorchange", "startvalue"),
+      end = vector("colorchange", "endvalue"),
+      min = vector("colorrandom", "min"),
+      maxColor = vector("colorrandom", "max");
+    const fadeIn = scalar("alphafade", "fadeintime", 0),
+      fadeOut = scalar("alphafade", "fadeouttime", 1);
+    const total = Math.min(220, max || 220, Math.ceil(+speed.value * life));
+    ctx.save();
+    for (let i = 0; i < total; i++) {
+      const phase = (now / life + i * 0.618034) % 1,
+        t = life * phase,
+        r = (i * 0.754878) % 1;
+      const travel = (k: number) => ((low[k] || 0) * (1 - r) + (high[k] || 0) * r) * t + ((gravity[k] || 0) * t * t) / 2;
+      const rgb = [0, 1, 2].map((k) =>
+        Math.round(
+          start.length && end.length
+            ? start[k] * (1 - phase) + end[k] * phase
+            : (min[k] ?? 255) * (1 - r) + (maxColor[k] ?? 255) * r,
+        ),
+      );
+      ctx.fillStyle = "rgb(" + rgb.join(",") + ")";
+      ctx.globalAlpha = Math.min(1, phase / Math.max(0.001, fadeIn), (1 - phase) / Math.max(0.001, 1 - fadeOut));
+      const size = Math.max(
+        1,
+        Math.min(
+          36,
+          ((scalar("sizechange", "startvalue", 8) * (1 - phase) + scalar("sizechange", "endvalue", 8) * phase) * 270) / ht,
+        ),
+      );
+      ctx.beginPath();
+      ctx.arc(x + a * (2 * r - 1) + (travel(0) * 480) / w, y + b * Math.sin(i * 7) - (travel(1) * 270) / ht, size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
   function draw() {
     const x = 320 + (pos[0] * 480) / w,
       y = 180 - (pos[1] * 270) / ht,
@@ -257,6 +396,7 @@ async function emitter(p: Page, h: Host, path: string) {
     ctx.beginPath();
     ctx.arc(x, y, 5, 0, Math.PI * 2);
     ctx.fill();
+    preview(x, y, a, b);
     const peak = Math.ceil(+speed.value * life);
     output.textContent =
       speed.value +
@@ -266,7 +406,8 @@ async function emitter(p: Page, h: Host, path: string) {
       (max || "∞") +
       (max && peak > max ? tr(" ⚠ 超出上限", " ⚠ Over budget") : "");
   }
-  width.oninput = speed.oninput = draw;
+  const timer = setInterval(draw, 50);
+  p.signal.addEventListener("abort", () => clearInterval(timer));
   draw();
   function move(e: PointerEvent) {
     const [x, y] = point(e, c);
@@ -287,6 +428,7 @@ async function emitter(p: Page, h: Host, path: string) {
       tr("拖动发射区 · 图层局部坐标，修改共享粒子文件", "Drag emitter · layer-local coordinates, edits shared particle file"),
     ),
     c,
+    tuning,
     row(
       el("label", tr("半宽", "Half width")),
       width,
@@ -298,7 +440,9 @@ async function emitter(p: Page, h: Host, path: string) {
         () => {
           if (!h.locked(p.node!.id)) {
             dist[0] = +width.value;
+            for (const input of tuning.querySelectorAll("input")) if (!input.reportValidity()) return;
             let changed = false;
+            for (const [key, value] of pending) if (setParticleField(file, key, value)) changed = true;
             for (const [v, value] of [
               [origin, pos],
               [spread, dist],

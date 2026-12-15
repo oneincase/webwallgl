@@ -2839,6 +2839,45 @@ section("AB0. 编辑器属性能力、跨轨编辑、贝塞尔手柄与引擎回
   );
 }
 {
+  const plan = await loadEditorModule("animate");
+  const demo = docMod.makeDoc(
+    "studio",
+    { type: "scene" },
+    { objects: [{ id: 1, text: "A", scale: "1 2 1", origin: { script: "original", value: "0 0 0" }, unknown: 19 }] },
+    "loose",
+  );
+  const n = demo.roots[0];
+  check(
+    json(plan.recipe(["snow", "rain", "snow", "invalid", "float"])) === '["snow","float"]',
+    "建议只接受白名单动作，最多选一个粒子模板",
+  );
+  check(json(plan.keywords("呼吸，飘雪")) === '["breathe","snow"]', "无模型时关键词建议");
+  check(!plan.available(n, "float") && plan.available(n, "breathe"), "动态化保留脚本控制的字段");
+  check(plan.animateObject(n.obj, "breathe", 1, 6) && !plan.available(n, "breathe"), "动态化生成动画后禁止重复覆盖");
+  const anim = n.obj.scale.animation;
+  check(
+    json(anim.c0.map((k) => k.frame)) === "[0,90,180]" &&
+      anim.c1[1].value === 2.07 &&
+      anim.c2[1].value === 1 &&
+      n.obj.unknown === 19,
+    "缩放动画闭环、保持比例与未知字段",
+  );
+  upMod.declareProp(demo, "toggle", "bool");
+  upMod.declareProp(demo, "amount", "slider");
+  upMod.addPropGroup(demo, "Effects");
+  upMod.propCondition(demo, "amount", "toggle.value");
+  check(
+    upMod.arrangeProps(demo, "section1", "toggle") &&
+      json(upMod.listProps(demo).map((v) => v.name)) === '["section1","toggle","amount"]' &&
+      upMod.propOf(demo, "amount").condition === "toggle.value",
+    "配置分组排序保留显示条件",
+  );
+  check(
+    !upMod.arrangeProps(demo, "missing", "toggle") && !upMod.propCondition(demo, "missing", "toggle.value"),
+    "拒绝操作不存在的配置键",
+  );
+}
+{
   const fields = await loadEditorModule("field-capabilities");
   const mt = await loadEditorModule("motion");
   const d = docMod.makeDoc(

@@ -49,8 +49,13 @@ export function designPage(p: Page, h: Host) {
     }
     changed.clear();
   }
-  p.signal.addEventListener("abort", reset);
+  const dialog = p.body.closest("dialog");
+  p.signal.addEventListener("abort", () => {
+    reset();
+    dialog?.classList.remove("studio-testing");
+  });
   function render() {
+    p.body.closest("dialog")?.classList.toggle("studio-testing", user);
     author.hidden = user;
     test.hidden = !user;
     test.replaceChildren();
@@ -69,6 +74,7 @@ export function designPage(p: Page, h: Host) {
         h.preview(v, val);
         render();
       });
+      ctrl.addEventListener("input", () => changed.add(v));
       test.append(row(el("span", v.text || v.name), ctrl));
     }
   }

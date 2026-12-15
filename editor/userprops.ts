@@ -241,18 +241,27 @@ export function unbindProp(obj: SceneObject, field: string): boolean {
   return true;
 }
 /** Move by property key so dragging doesn't rebuild unknown declaration fields. */
-export function arrangeProps(doc: EditorDoc, key:string, target:string):boolean{
- const t=table(doc,false),keys=listProps(doc).map(p=>p.name);
- if(!t||key===target||!keys.includes(key)||!keys.includes(target))return false;
- const index=keys.indexOf(target);keys.splice(keys.indexOf(key),1);keys.splice(index,0,key);
- keys.forEach((name,i)=>t[name].order=i+1);return true
+export function arrangeProps(doc: EditorDoc, key: string, target: string): boolean {
+  const t = table(doc, false),
+    keys = listProps(doc).map((p) => p.name);
+  if (!t || key === target || !keys.includes(key) || !keys.includes(target)) return false;
+  const index = keys.indexOf(target);
+  keys.splice(keys.indexOf(key), 1);
+  keys.splice(index, 0, key);
+  keys.forEach((name, i) => (t[name].order = i + 1));
+  return true;
 }
-export function propCondition(doc:EditorDoc,name:string,condition:string){
- const t=table(doc,false);if(!t||!Object.hasOwn(t,name))return false;
- if(condition.trim())t[name].condition=condition.trim();else delete t[name].condition;
- return true
+export function propCondition(doc: EditorDoc, name: string, condition: string) {
+  const t = table(doc, false);
+  if (!t || !Object.hasOwn(t, name)) return false;
+  if (condition.trim()) t[name].condition = condition.trim();
+  else delete t[name].condition;
+  return true;
 }
-export function addPropGroup(doc:EditorDoc,label:string){
- const t=table(doc,true)!;let i=1;while(Object.hasOwn(t,"section"+i))i++;
- t["section"+i]={type:"group",text:label,order:Math.max(0,...listProps(doc).map(p=>Number(p.order)||0))+1};return true
+export function addPropGroup(doc: EditorDoc, label: string) {
+  const t = table(doc, true)!;
+  let i = 1;
+  while (Object.hasOwn(t, "section" + i)) i++;
+  t["section" + i] = { type: "group", text: label, order: Math.max(0, ...listProps(doc).map((p) => Number(p.order) || 0)) + 1 };
+  return true;
 }
