@@ -425,10 +425,11 @@ uniform vec2 u_FrameOrigin;
 uniform vec2 u_FrameU;
 uniform vec2 u_FrameV;
 uniform int u_BlendPrep;
+uniform float u_MipBias;
 out vec4 fragColor;
 void main() {
   vec2 uv = u_FrameOrigin + v_UV.x * u_FrameU + v_UV.y * u_FrameV;
-  vec4 c = texture(u_Tex, uv) * u_Color4;
+  vec4 c = texture(u_Tex, uv, u_MipBias) * u_Color4;
   if (u_BlendPrep == 1) c.rgb *= c.a;
   else if (u_BlendPrep == 2) c.rgb = mix(vec3(1.0), c.rgb, c.a);
   fragColor = c;
@@ -474,6 +475,7 @@ uniform vec2 u_FrameOrigin;
 uniform vec2 u_FrameU;
 uniform vec2 u_FrameV;
 uniform int u_BlendPrep;
+uniform float u_MipBias;
 uniform mat4 u_Model;          // 本趟局部空间 → 世界（与 u_LightPos 同空间）
 uniform int u_LightCount;
 uniform vec3 u_LightPos[4];
@@ -552,7 +554,7 @@ vec3 combineLighting(vec3 light, vec3 ambient) {
 void main() {
   vec2 uv = u_FrameOrigin + v_UV.x * u_FrameU + v_UV.y * u_FrameV;
   // 官方顺序：albedo 先乘 g_Color4（版本 2 材质 = 层色×亮度），光照作用在它上面
-  vec4 c = texture(u_Tex, uv) * u_Color4;
+  vec4 c = texture(u_Tex, uv, u_MipBias) * u_Color4;
   vec3 albedo = c.rgb;
   // NORMALMAP=0 分支：法线 = 局部 +Z 经模型矩阵变换（全库 4 个 LIGHTING pass 的
   // NORMALMAP 都是 0，法线贴图分支不在本仓覆盖面内）

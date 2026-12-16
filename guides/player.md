@@ -79,3 +79,21 @@ Property keys and value formats come from the project's `project.json`. The foll
 ```js
 player.setProperties({ schemecolor: "0.5 0.2 0.8" });
 ```
+
+## FSR 3.1 时域超分（Beta） · Temporal upscaling
+
+**Beta：目前收益有限，生产环境不建议开启。** 这是实验性功能，默认关闭；仅建议在愿意承担额外 GPU 成本和画质差异时试用。编辑器「渲染设置 → FSR 3.1 超分（Beta）」提供画质（1.5×）、均衡（1.7×）和性能（2×）三档。倍率是输出尺寸与内部渲染尺寸之比。独立播放页可用 `?fsr=quality`、`?fsr=balanced` 或 `?fsr=performance`。
+
+```js
+player.setQuality({ upscaling: "fsr31-quality" });
+// 下一帧提交后，读取实际生效档位。
+console.log(player.getQuality().upscaling);
+```
+
+普通图片和纯色图层会逐层重投影，以保留图层自己移动产生的精确运动矢量。场景含粒子、模型、图层效果、文字、透视或 HDR 时，改走完整场景离屏合成：低分辨率目标中保留原来的效果链、粒子和色调映射，再按相机重投影并用跨帧颜色与深度差降低动态区域的历史权重。这条路径不会只因这些图层类型整帧回退。当前输出尺寸太小或超分资源不可用时仍回退原生渲染，`getUpscalingState()` 的 `reason`（原因）说明具体情况。编辑器截图与视频导出按请求尺寸原生出图。
+
+文字与它之后的 2D 图层按输出尺寸绘制，避免低分辨率抖动导致字形闪烁。进入复杂场景时先以原生和 FSR 各采几帧 GPU 异步计时：只有 FSR 中位耗时至少便宜 10% 且 0.5ms 才保持开启，否则自动锁回原生并在诊断里给出原因；低于 4ms 的低负载场景不试跑。所选 `getQuality().upscaling` 因此表示实际生效档位。
+
+时域重建会额外占用 GPU 时间。在简单图层场景中，直接按输出尺寸渲染可能更快，自动收益门会优先保留这一路径。
+
+**Beta: gains are limited and production use is not recommended.** It is experimental and off by default. FSR 3.1 uses `fsr31-quality`, `fsr31-balanced`, and `fsr31-performance`. Regular image and solid-color layers use per-layer reprojection. Scenes with particles, models, render effects, text, perspective or HDR use the full-scene offscreen composite path, keeping their effects, particles and tone mapping at render resolution before FSR. Unavailable resources or an output that is too small for a render target fall back to native rendering; diagnostics reports the reason. Editor captures and exports use native rendering at the requested size.

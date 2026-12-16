@@ -61,6 +61,8 @@ const STABLE = [
   "verify-web-cors",
   "verify-resolution",
   "verify-quality",
+  "verify-fsr31",
+  "verify-fsr31-budget",
   // 解码/定位类判据：LZ4（逐位对账 + 惰性 mip 契约）、MDL 段定位（单趟扫描 vs 独立扫描）
   "verify-lz4",
   "verify-mdl-sections",

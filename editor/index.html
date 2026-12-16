@@ -138,6 +138,15 @@
               <option value="off" data-i18n="quality.off">关</option>
             </select>
           </label>
+          <label class="wb-field" data-et-title="render.fsrTip" title="FSR 3.1 超分（Beta，默认关闭）。目前收益有限，生产环境不建议开启">
+            <span class="wb-field-label" data-et="render.fsr">FSR 3.1 超分（Beta）</span>
+            <select id="fsr">
+              <option value="off" selected data-i18n="quality.off">关</option>
+              <option value="fsr31-quality" data-et="render.fsrQuality">质量</option>
+              <option value="fsr31-balanced" data-et="render.fsrBalanced">均衡</option>
+              <option value="fsr31-performance" data-et="render.fsrPerformance">性能</option>
+            </select>
+          </label>
           <label class="wb-field" data-i18n-title="toolbar.fadeTip" title="渲染过程渐显（3.1，默认关）：打开/切换壁纸时边加载边画已就绪图层，画布透明度随加载进度渐入到首帧。仅场景壁纸有这段空档；网页/视频不受影响。开关会重挂预览，好让效果立刻可见">
             <span class="wb-field-label" data-i18n="toolbar.fade">渐显</span>
             <span class="wb-field-ctl">

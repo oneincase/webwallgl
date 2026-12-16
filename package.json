@@ -62,6 +62,8 @@
     "verify:web-cors": "node scripts/verify-web-cors.mjs",
     "verify:resolution": "node scripts/verify-resolution.mjs",
     "verify:quality": "node scripts/verify-quality.mjs",
+    "verify:fsr31": "node scripts/verify-fsr31.mjs",
+    "verify:fsr31-budget": "node scripts/verify-fsr31-budget.mjs",
     "verify:occlusion": "node scripts/verify-occlusion.mjs",
     "verify:dist": "node scripts/verify-dist-layout.mjs",
     "verify:editor": "node scripts/verify-editor.mjs",

@@ -2629,8 +2629,8 @@ export class ParticleSystem {
       const sampleScene = true
       if (prog.uniSampleScene) gl.uniform1i(prog.uniSampleScene, sampleScene ? 1 : 0)
       if (sampleScene) {
-        const dw = gl.drawingBufferWidth || width
-        const dh = gl.drawingBufferHeight || height
+        const dw = width || gl.drawingBufferWidth
+        const dh = height || gl.drawingBufferHeight
         // 必须在 TEXTURE2 上绑 scene 拷贝：copyTexImage2D 写的是当前 unit，
         // 若仍停在 TEXTURE1 会把法线贴图覆盖掉。
         gl.activeTexture(gl.TEXTURE2)

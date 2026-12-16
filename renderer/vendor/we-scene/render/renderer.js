@@ -1,10 +1,13 @@
-import { mat4Identity, mat4Multiply, mat4Ortho, mat4RotateX, mat4RotateY, mat4RotateZ, mat4Translate, mat4Scale, mat4Invert, mat4Transpose, mat4TransformPoint, buildCamera, buildLayerPerspectiveVP, layerParallaxOffset, resolveParallaxFormula, parallaxDepthFactor, layerWorldOrigin, letterboxBands } from './math.js'
+import { mat4Identity, mat4Multiply, mat4Ortho, mat4RotateX, mat4RotateY, mat4RotateZ, mat4Translate, mat4Scale, mat4Invert, mat4Transpose, mat4TransformPoint, buildCamera, buildLayerPerspectiveVP, isPerspectiveScene, layerParallaxOffset, resolveParallaxFormula, parallaxDepthFactor, layerWorldOrigin, letterboxBands } from './math.js'
 import { hlsl2glsl } from './hlsl2glsl.js'
 // WebGL2 pass 管线：copy → 效果链（FBO 乒乓）→ 合成。层 FBO 正立（v-down）。
 // ALIGN/makeTexture* re-export 供 hittest / verify 与本文件共用同一份。
 import { COLOR_BLEND_GL, BLEND_PREP, COMPOSITE_BLEND_FRAG, COPY_VERT, COPY_FRAG, COPY_LIT_VERT, COPY_LIT_FRAG, COMPOSITE_FRAG, BACKDROP_FRAG, FXAA_FRAG, BLOOM_LIGHTMAP_VERT, BLOOM_LIGHTMAP_FRAG, BLOOM_BLUR_VERT, BLOOM_BLUR_FRAG, BLOOM_APPLY_FRAG, TONEMAP_FRAG, layerQuadVerts, passQuadVerts, passQuadVertsYUp, localQuadVerts, localQuadVertsYup, GL_TYPES, ALIGN } from './renderer-glsl.js'
 import { linkProgram, linkProgramParallel, compile, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
 import { createGlRegistry } from './gl-registry.js'
+import { createFsr31Upscaler } from './fsr31.js'
+import { createFsr31CompositeInputs } from './fsr31-composite.js'
+import { createFsr31SceneInputs, fsr31DepthToView, fsr31Jitter, fsr31LayerDepth, fsr31RenderSize, FSR31_SCENE_FOV } from './fsr31-scene.js'
 import { createAnimation, linkAnimations } from './animation.js'
 // applyBlending：WE 32 个混合模式的 CPU 逐字实现，供 applyColorBlendCPU 在
 // shader 侧混合的模式下做参考（effects.js 零 import，不构成环）。
@@ -1015,6 +1018,273 @@ export function createRenderer(canvas, opts = {}) {
   let hdrSceneFbo = null
   let hdrActive = false
   let hdrDiagDone = false
+  let fsrInputs = null
+  let fsrCompositeInputs = null
+  let fsrTarget = null
+  let fsrUpscaler = null
+  let fsrSizeKey = ''
+  let fsrFailureKey = ''
+  let fsrHistory = null
+  let fsrState = { mode: 'off' }
+  let fsrMipBias = 0
+
+  function disposeFsrResources() {
+    for (const resource of [fsrInputs, fsrCompositeInputs, fsrUpscaler]) {
+      try { resource?.dispose() } catch { /* 上下文丢失后清理是尽力而为 */ }
+    }
+    fsrInputs = null
+    fsrCompositeInputs = null
+    fsrTarget = null
+    fsrUpscaler = null
+    fsrSizeKey = ''
+    fsrHistory = null
+  }
+
+  function declineFsr(reason) {
+    fsrHistory = null
+    fsrState = { mode: 'off', reason }
+    return null
+  }
+
+  // 普通图层可用真实的逐层运动矢量。遇到复杂图层后改用完整合成路径，仍然提交 FSR。
+  function fsrMotionLayers(scene, textures) {
+    const layers = []
+    for (const layer of scene.layers) {
+      if (!layer.visible || layer.destroyed) continue
+      const hasEffects = (layer.effects || []).some((effect) => effect.visible)
+      if (layer.isPostProcess && (!effectsEnabled || !hasEffects)) continue
+      if (layer.isContainer && !hasEffects) continue
+      if (layer.isLight && !layer.image && !layer.isText && !layer.particle && !layer.isComponent) continue
+      if (layer.particle || layer.puppet || layer.model || layer.modelSrc || layer.perspective) return null
+      if ((effectsEnabled && hasEffects) || layer.groupTex || layer.isContainer || layer.passthrough || layer.copybackground) return null
+      if (!layer.solid && !layer.textureName) continue
+      if (layer.isText || layer.isComponent || layer.lightingEnabled || layer.spriteSheet) return null
+      const blend = layerCompositeBlendMode(layer.colorBlendMode, layer.materialBlending)
+      if (blend !== 0 && blend !== 1) return null
+      const entry = textures.get(layer.textureName)
+      if ((!entry?.glTex && !layer.solid) || entry?.video || entry?.animatedImage || String(layer.textureName).startsWith('$')) {
+        return null
+      }
+      layers.push({ layer, texture: entry?.glTex || whiteTex })
+    }
+    return layers.length ? layers : null
+  }
+
+  // Text drawn on the jittered grid loses glyph coverage. Draw it and the
+  // following 2D layers at output resolution, preserving their z order.
+  // If a text's group is already drawn by the prefix, or later objects need
+  // its low-resolution depth, a single native pass preserves the composition.
+  function fsrTextBoundary(scene) {
+    const { layers } = scene
+    const index = layers.findIndex((layer) => layer.visible && !layer.destroyed && layer.isText)
+    if (index < 0) return undefined
+    if (isPerspectiveScene(scene)) return null
+    const byId = new Map(layers.map((layer, order) => [layer.id, { layer, order }]))
+    const hasEffects = (layer) => (layer.effects || []).some((effect) => effect.visible)
+    for (let i = index; i < layers.length; i++) {
+      const layer = layers[i]
+      if (!layer.visible || layer.destroyed) continue
+      if (layer.depthMesh || layer.perspective || layer.reflected) return null
+      for (let parent = byId.get(layer.parentId), remaining = layers.length;
+        parent && remaining > 0; parent = byId.get(parent.layer.parentId), remaining--) {
+        if (parent.order < index && parent.layer.isContainer && hasEffects(parent.layer)) return null
+      }
+    }
+    // With no drawable prefix, output-sized rendering is sufficient.
+    return layers.slice(0, index).some((layer) => layer.visible && !layer.destroyed &&
+      (layer.textureName || layer.solid || layer.particle || layer.puppet || hasEffects(layer)))
+      ? layers[index] : null
+  }
+
+  function prepareFsrFrame(scene, textures, width, height, roiRects, frameOptions) {
+    if (frameOptions?.bypassUpscaling) {
+      // 导出只绕过当前帧，保留预览资源，恢复时重新积累历史。
+      fsrHistory = null
+      return null
+    }
+    const mode = frameOptions?.upscaling
+    const size = fsr31RenderSize(mode, width, height)
+    if (!size) {
+      if (fsrUpscaler) disposeFsrResources()
+      fsrFailureKey = ''
+      if (fsrState.mode !== 'off' || fsrState.reason) fsrState = { mode: 'off' }
+      return null
+    }
+    if (size.width < 2 || size.height < 2) return declineFsr('输入分辨率过小')
+    const textBoundary = fsrTextBoundary(scene)
+    if (textBoundary === null || (!hdrActive && msaaSampleCount())) {
+      if (fsrUpscaler) disposeFsrResources()
+      return declineFsr(textBoundary === null ? '保留文字的原生合成' : '保留已选择的 MSAA 抗锯齿')
+    }
+
+    const layers = fsrCompositeInputs || hdrActive || roiRects || textBoundary || isPerspectiveScene(scene)
+      ? null
+      : fsrMotionLayers(scene, textures)
+    const pipeline = layers ? 'layers' : hdrActive ? 'hdr' : 'scene'
+    const key = `${mode}:${size.width}x${size.height}:${width}x${height}:${pipeline}`
+    if (key === fsrFailureKey) return null
+    try {
+      if (key !== fsrSizeKey) {
+        if (layers) {
+          fsrInputs ??= createFsr31SceneInputs(gl, glReg)
+          fsrInputs.prepare(size.width, size.height)
+        } else {
+          fsrInputs?.dispose()
+          fsrInputs = null
+          fsrCompositeInputs ??= createFsr31CompositeInputs(gl, glReg)
+        }
+        fsrUpscaler ??= createFsr31Upscaler(gl, glReg)
+        fsrUpscaler.prepare(size.width, size.height, width, height)
+        fsrSizeKey = key
+        fsrFailureKey = ''
+        fsrHistory = null
+      }
+      if (!layers) fsrTarget = fsrCompositeInputs.prepare(size.width, size.height, hdrActive)
+    } catch (error) {
+      fsrFailureKey = key
+      disposeFsrResources()
+      return declineFsr(String(error?.message || error))
+    }
+    return { key, mode, size, layers, textBoundary, resetHistory: frameOptions.resetHistory === true }
+  }
+
+  function presentFsrTexture(texture, width, height, tonemap = false, framebuffer = null) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
+    gl.viewport(0, 0, width, height)
+    gl.disable(gl.BLEND)
+    gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.SCISSOR_TEST)
+    gl.disable(gl.CULL_FACE)
+    gl.colorMask(true, true, true, true)
+    gl.useProgram(tonemap ? tonemapProg : copyProg)
+    gl.bindVertexArray(vao)
+    uploadQuad('pass', PASS_QUAD)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, texture)
+    if (tonemap) {
+      gl.uniform1i(tonemapUni.tex, 0)
+      if (tonemapUni.mvp) gl.uniformMatrix4fv(tonemapUni.mvp, false, IDENT_M4)
+    } else {
+      gl.uniform1i(copyUni.tex, 0)
+      gl.uniform4f(copyUni.color, 1, 1, 1, 1)
+      setFrameBasis(copyUni, null)
+      gl.uniform1i(copyUni.blendPrep, 0)
+      gl.uniformMatrix4fv(copyUni.mvp, false, IDENT_M4)
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 6)
+  }
+
+  function markFsrPresented(frame, width, height) {
+    fsrState = { mode: frame.mode, inputWidth: frame.size.width, inputHeight: frame.size.height, outputWidth: width, outputHeight: height }
+  }
+
+  function fsrCompositeHistory(frame, viewProj, time, fit, hasRoi) {
+    const previous = fsrHistory
+    const elapsed = previous ? time - previous.time : 0
+    const reset = frame.resetHistory || !previous || elapsed < 0 || elapsed > 0.25 ||
+      previous.fit !== fit || previous.hasRoi !== hasRoi || previous.textBoundary !== frame.textBoundary
+    const sample = reset ? 0 : previous.sample + 1
+    return {
+      reset, sample, viewProj, time, fit, hasRoi, elapsed, textBoundary: frame.textBoundary,
+      previousViewProj: reset ? viewProj : previous.viewProj,
+    }
+  }
+
+  function presentCompositeFsr(frame, history, jitteredViewProj, jitter, phaseCount, cam, width, height, overlayFramebuffer = null) {
+    const target = fsrTarget
+    try {
+      const { reset, viewProj, previousViewProj, elapsed } = history
+      const inputs = fsrCompositeInputs.resolve({
+        inverseViewProjection: mat4Invert(jitteredViewProj),
+        previousViewProjection: previousViewProj,
+        jitter, perspective: cam.perspective, reset,
+      })
+      const projection = cam.perspective ? cam.projection : null
+      const output = fsrUpscaler.dispatch({
+        ...inputs,
+        jitter, jitterPhaseCount: phaseCount,
+        deltaTimeMs: elapsed > 0 ? Math.min(elapsed * 1000, 250) : 1000 / 60,
+        reset, hdr: hdrActive, inputSrgb: !hdrActive,
+        depthToView: fsr31DepthToView(target.width, target.height, projection),
+        verticalFov: projection ? 2 * Math.atan(1 / projection[5]) : FSR31_SCENE_FOV,
+        stationary: viewProj.every((value, index) => value === previousViewProj[index]),
+      })
+      presentFsrTexture(output, width, height, hdrActive && !overlayFramebuffer, overlayFramebuffer)
+      fsrHistory = history
+      markFsrPresented(frame, width, height)
+      return true
+    } catch (error) {
+      // 复杂场景已经推进过脚本/粒子。先呈现本帧颜色，下一帧恢复原生，避免重复推进。
+      presentFsrTexture(target.color, width, height, hdrActive && !overlayFramebuffer, overlayFramebuffer)
+      fsrFailureKey = frame.key
+      disposeFsrResources()
+      declineFsr(String(error?.message || error))
+      return false
+    }
+  }
+
+  function renderFsrFrame(frame, cam, viewProj, width, height, time, fit) {
+    const { layers, size } = frame
+    const previous = fsrHistory
+    const clearColor = frameClearColor
+    const elapsed = previous ? time - previous.time : 0
+    const reset = frame.resetHistory || !previous || elapsed < 0 || elapsed > 0.25 || previous.fit !== fit ||
+      clearColor.some((value, index) => value !== previous.clearColor[index]) ||
+      layers.length !== previous.layers.length || layers.some(({ layer, texture }, index) => {
+        const priorLayer = previous.layers[index]
+        return priorLayer.layer !== layer || priorLayer.texture !== texture
+      })
+    const sample = reset ? 0 : previous.sample + 1
+    const { phaseCount, offset } = fsr31Jitter(sample, size.width, width)
+    const draws = []
+    let stationary = true
+    for (let index = 0; index < layers.length; index++) {
+      const entry = layers[index]
+      const { layer, texture } = entry
+      const mvp = mat4Multiply(viewProj, layerWorldModelMatrix(layer, cam))
+      entry.mvp = mvp
+      // 将裁掉的图层也保存在本帧历史中，图层由屏外进入时仍有真实的上一帧变换。
+      if (isLayerOffscreen(layer, cam)) continue
+      const prevMvp = reset ? mvp : previous.layers[index].mvp
+      if (stationary && prevMvp !== mvp && mvp.some((value, i) => value !== prevMvp[i])) stationary = false
+      draws.push({
+        texture,
+        mvp,
+        prevMvp,
+        color: [layer.color[0] * layer.brightness, layer.color[1] * layer.brightness, layer.color[2] * layer.brightness, layer.alpha],
+        depth: fsr31LayerDepth(index, layers.length),
+      })
+    }
+    try {
+      gl.bindVertexArray(vao)
+      const [quadKey, vertices] = localQuadForCam(cam)
+      uploadQuad(quadKey, vertices)
+      const { color, depth, motion, reactive } = fsrInputs.draw(clearColor, offset, draws, Math.log2(size.width / width))
+      const output = fsrUpscaler.dispatch({
+        color, depth, motion, reactive,
+        jitter: offset,
+        jitterPhaseCount: phaseCount,
+        deltaTimeMs: elapsed > 0 ? Math.min(elapsed * 1000, 250) : 1000 / 60,
+        reset,
+        depthToView: fsr31DepthToView(size.width, size.height),
+        verticalFov: FSR31_SCENE_FOV,
+        hdr: false,
+        inputSrgb: true,
+        stationary,
+      })
+      if (!output) throw new Error('FSR 3.1 放大阶段没有输出纹理')
+      presentFsrTexture(output, width, height)
+      fsrHistory = { layers, sample, fit, time, clearColor }
+      markFsrPresented(frame, width, height)
+      return true
+    } catch (error) {
+      fsrFailureKey = frame.key
+      disposeFsrResources()
+      declineFsr(String(error?.message || error))
+      return false
+    }
+  }
+
   function msaaSampleCount() {
     if (aaMode === 'msaa2') return 2
     if (aaMode === 'msaa4') return 4
@@ -1024,8 +1294,10 @@ export function createRenderer(canvas, opts = {}) {
   // 帧内所有「画到画布」的位置一律走 bindFinal()，不能写死 null —— 否则 MSAA
   // 开启时那部分绘制会绕过多重采样直接上屏（resolve 后又盖掉，表现为闪烁/丢失）。
   function bindFinal() {
-    // HDR：场景画进 fp16 目标；MSAA 开 = 多重采样 FBO；否则默认画布。
-    gl.bindFramebuffer(gl.FRAMEBUFFER, hdrActive ? hdrSceneFbo.fbo : (msaaTarget ? msaaTarget.fbo : null))
+    gl.bindFramebuffer(gl.FRAMEBUFFER, frameTarget())
+  }
+  function frameTarget() {
+    return fsrTarget?.fbo ?? (hdrActive ? hdrSceneFbo?.fbo : msaaTarget?.fbo) ?? null
   }
   // 取得/复用 HDR 场景 FBO（RGBA16F，CLAMP 边缘、LINEAR）。
   function ensureHdrTarget(width, height) {
@@ -2431,6 +2703,7 @@ export function createRenderer(canvas, opts = {}) {
     frameU: gl.getUniformLocation(copyProg, 'u_FrameU'),
     frameV: gl.getUniformLocation(copyProg, 'u_FrameV'),
     blendPrep: gl.getUniformLocation(copyProg, 'u_BlendPrep'),
+    mipBias: gl.getUniformLocation(copyProg, 'u_MipBias'),
   }
   const compUni = {
     mvp: gl.getUniformLocation(compProg, 'u_MVP'),
@@ -2446,6 +2719,7 @@ export function createRenderer(canvas, opts = {}) {
     frameU: gl.getUniformLocation(copyLitProg, 'u_FrameU'),
     frameV: gl.getUniformLocation(copyLitProg, 'u_FrameV'),
     blendPrep: gl.getUniformLocation(copyLitProg, 'u_BlendPrep'),
+    mipBias: gl.getUniformLocation(copyLitProg, 'u_MipBias'),
     model: gl.getUniformLocation(copyLitProg, 'u_Model'),
     lightCount: gl.getUniformLocation(copyLitProg, 'u_LightCount'),
     lightPos: gl.getUniformLocation(copyLitProg, 'u_LightPos'),
@@ -2834,7 +3108,7 @@ export function createRenderer(canvas, opts = {}) {
     return m
   }
 
-  function compositeLayer(prog, inputTex, color4, layer, cam, viewProj, width, height, premultiplied = false, frameBasis = null, contentRect = null, chainScale = null) {
+  function compositeLayer(prog, inputTex, color4, layer, cam, viewProj, width, height, premultiplied = false, frameBasis = null, contentRect = null, chainScale = null, mipBias = 0) {
     const base = layerModelMatrix(layer, cam)
     // [we-scene patch] contentRect（puppet 网格超出层矩形时）：层 FBO 覆盖的是
     // 「层矩形 ∪ 网格包围盒」，比 layer.size 大且中心可能偏移，合成 quad 必须按
@@ -2956,14 +3230,15 @@ export function createRenderer(canvas, opts = {}) {
     if (uni.color !== null && uni.color !== undefined) gl.uniform4f(uni.color, color4[0], color4[1], color4[2], color4[3])
     // 序列帧：无效果链的图层直接在这一趟采样当前帧（猫层就是这条路径）。
     // copyProg 是共享的，非序列帧层必须显式复位成整图直通，否则会残留上一层的格子。
-    setFrameBasis(uni, frameBasis)
+    setFrameBasis(uni, frameBasis, mipBias)
     gl.drawArrays(gl.TRIANGLES, 0, 6)
   }
 
   // 把帧的仿射 UV 基写进 copyProg；basis 为 null 时复位成整图直通 (0,0)+(1,0)+(0,1)。
   // compProg 没有这三个 uniform（getUniformLocation 返回 null），故先判空。
-  function setFrameBasis(uni, basis) {
+  function setFrameBasis(uni, basis, mipBias = 0) {
     if (!uni || uni.frameOrigin === null || uni.frameOrigin === undefined) return
+    if (uni.mipBias != null) gl.uniform1f(uni.mipBias, mipBias)
     if (basis) {
       gl.uniform2f(uni.frameOrigin, basis[0], basis[1])
       gl.uniform2f(uni.frameU, basis[2], basis[3])
@@ -3593,6 +3868,16 @@ export function createRenderer(canvas, opts = {}) {
     if (groupTarget) {
       return groupTarget.fbo.tex
     }
+    if (fsrTarget && hdrActive) {
+      // 粒子折射和混合着色器会同时写回主场景，用副本避免采样同一附件。
+      const { width: w, height: h, fbo } = fsrTarget
+      const snapshot = getFBO(w, h, 'fsrBackdrop', 'rgba161616f')
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo)
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, snapshot.fbo)
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      return snapshot.tex
+    }
     // [we-scene patch] HDR：直接返回 fp16 场景纹理（copyTexImage2D 只吃
     // 画布、且会把 >1 的高光截断到 8bit）。passthrough/REFRACT/效果链回读
     // 在 HDR 下都取这张未色调映射的场。
@@ -3620,10 +3905,11 @@ export function createRenderer(canvas, opts = {}) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fsrTarget?.fbo ?? null)
     gl.bindTexture(gl.TEXTURE_2D, backdropTex)
     // copyTexImage2D 一次完成「分配 + 拷贝」，画布尺寸变化自动跟随
     gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 0, 0, width, height, 0)
+    if (fsrTarget) gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     return backdropTex
   }
 
@@ -3707,7 +3993,7 @@ export function createRenderer(canvas, opts = {}) {
     // 3) apply：Add（ApplyBlending 31）加回场景。ONE/ONE 只加 rgb，alpha +0。
     // HDR：加进 fp16 场景目标（>1 不截断），帧末再 tonemap；SDR 加回画布。
     gl.useProgram(bloomApplyProg)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, hdrActive && hdrSceneFbo ? hdrSceneFbo.fbo : null)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fsrTarget?.fbo ?? (hdrActive && hdrSceneFbo ? hdrSceneFbo.fbo : null))
     gl.viewport(0, 0, width, height)
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE)
@@ -3833,7 +4119,7 @@ export function createRenderer(canvas, opts = {}) {
   }
 
 
-  async function renderScene(scene, textures, width, height, time, fit, alignX, alignY, roiRects) {
+  async function renderScene(scene, textures, width, height, time, fit, alignX, alignY, roiRects, frameOptions) {
     // 上下文丢失/已判死时立刻短路：继续跑只会把每帧的 GL 调用全变成 no-op（部分实现还会
     // 刷警告），既白耗 CPU 又让「rAF 照跑、fps 照计」这个迷惑现象继续骗人。诊断已上报过。
     if (contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
@@ -3843,8 +4129,10 @@ export function createRenderer(canvas, opts = {}) {
       }
       return
     }
-    renderWidth = width
-    renderHeight = height
+    const outputWidth = width
+    const outputHeight = height
+    renderWidth = outputWidth
+    renderHeight = outputHeight
     // ROI 图层裁剪（V5 方案 E）：宿主把遮挡可见区逆映射成世界矩形传入；本帧
     // 生效（局部变量，帧重叠安全）。统计**每帧无条件复位**（ROI 没生效的帧也
     // 清零）—— 否则"全幅跳过"的帧不复位，分母跨帧累加只增不减。
@@ -3857,7 +4145,14 @@ export function createRenderer(canvas, opts = {}) {
     // hdrActive 恒 false，下面所有 bindFinal/captureBackdrop/粒子目标零行为差）。
     // HDR 与 MSAA 不叠加（fp16 多重采样兼容性差，HDR 壁纸一般不开 MSAA）。
     hdrActive = !!(scene.general && (scene.general.hdr === true || (scene.general.hdr && scene.general.hdr.value === true)))
-    if (hdrActive) {
+    const fsrFrame = prepareFsrFrame(scene, textures, width, height, roiRectsLocal, frameOptions)
+    if (fsrTarget) {
+      width = fsrTarget.width
+      height = fsrTarget.height
+      // Only compensate for the sampling derivatives lost by reducing the
+      // scene raster size. Extra sharpening would amplify fine-edge aliasing.
+      fsrMipBias = Math.log2(width / outputWidth)
+    } else if (hdrActive) {
       ensureHdrTarget(width, height)
       // [we-scene patch] 这里原来是 `msaaTarget = null` —— 只丢引用、不删 FBO/RBO，
       // 在**活着的上下文里**是真泄漏（docs/ENGINE-REVIEW-2026-10.md §3.1）。
@@ -3868,7 +4163,8 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] MSAA：尺寸/档位变化时重建多重采样目标，并把「最终绘制
     // 目标」切到它（aaMode=off 时 bindFinal 就是默认帧缓冲，零行为差）。
     // 必须在 clear 之前绑定 —— 否则清的是画布而画的是 MSAA 缓冲。
-    if (!hdrActive) ensureMsaaTarget(width, height)
+    if (fsrFrame) destroyMsaaTarget()
+    else if (!hdrActive) ensureMsaaTarget(width, height)
     bindFinal()
     gl.viewport(0, 0, width, height)
     const general = scene.general || {}
@@ -3914,7 +4210,7 @@ export function createRenderer(canvas, opts = {}) {
       lastFrametime = dt > 0 && dt < 1 ? dt : Math.min(0.1, Math.max(0.001, dt || 1 / 60))
     }
     lastFrameTimeStamp = time
-    const cam = buildCamera(scene, width, height, fit, alignX, alignY)
+    const cam = buildCamera(scene, outputWidth, outputHeight, fit, alignX, alignY)
     // [we-scene patch] 本帧灯光（场景灯光对象的可见性/颜色/强度可能被脚本或用户
     // 属性逐帧改：2890473419 的「光源3」强度挂音频响应脚本、三盏灯的颜色与开关
     // 都是用户属性）。相机建好后按通道各算一次，供所有 LIGHTING 层的绘制使用：
@@ -4036,6 +4332,16 @@ export function createRenderer(canvas, opts = {}) {
       }
     }
     lastFrameMats = { cam, viewProj, viewProjPersp }
+    let compositeHistory = null
+    let compositeJitter = null
+    if (fsrTarget) {
+      compositeHistory = fsrCompositeHistory(fsrFrame, viewProj, time, fit, !!roiRectsLocal)
+      compositeJitter = fsr31Jitter(compositeHistory.sample, width, outputWidth)
+      const [dx, dy] = compositeJitter.offset
+      const clipOffset = mat4Translate(mat4Identity(), 2 * dx / width, 2 * dy / height, 0)
+      viewProj = mat4Multiply(clipOffset, viewProj)
+      if (viewProjPersp) viewProjPersp = mat4Multiply(clipOffset, viewProjPersp)
+    }
 
     // [we-scene patch] 把归一化指针换算成世界像素并写回指针源。
     // 必须在这里做（而非宿主侧）：cam 每帧由 buildCamera 构造，只在帧内可得。
@@ -4092,7 +4398,33 @@ export function createRenderer(canvas, opts = {}) {
       : scene.layers
     // 供 `_rt_Reflection` 找回 `reflected: true` 的模型层（见 renderReflectionPass）
     frameLayers = drawLayers
-    for (const layer of drawLayers) {
+    let fsrUsedThisFrame = false
+    const fsrPresented = fsrFrame?.layers && renderFsrFrame(fsrFrame, cam, viewProj, width, height, time, fit)
+    if (fsrPresented) fsrUsedThisFrame = true
+    if (fsrFrame?.layers && !fsrPresented) {
+      // 运行时分配或执行失败时，当帧直接按原管线补画，避免空白画布或低分辨率残帧。
+      ensureMsaaTarget(width, height)
+      bindFinal()
+      gl.viewport(0, 0, width, height)
+      gl.clearColor(...frameClearColor)
+      gl.depthMask(true)
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+      gl.depthMask(false)
+    }
+    if (!fsrPresented) for (const layer of drawLayers) {
+      if (compositeHistory && layer === fsrFrame.textBoundary) {
+        const overlay = hdrActive ? ensureHdrTarget(outputWidth, outputHeight) : null
+        fsrUsedThisFrame = presentCompositeFsr(fsrFrame, compositeHistory, viewProj, compositeJitter.offset,
+          compositeJitter.phaseCount, cam, outputWidth, outputHeight, overlay?.fbo)
+        compositeHistory = null
+        fsrTarget = null
+        fsrMipBias = 0
+        width = sceneCanvasW = outputWidth
+        height = sceneCanvasH = outputHeight
+        viewProj = lastFrameMats.viewProj
+        viewProjPersp = lastFrameMats.viewProjPersp
+        ffbStamp++
+      }
       // destroyed：thisScene.destroyLayer 的墓碑。visible 字段脚本的
       // `return value` 可能在拆层的同一帧把 visible 写回 true
       // （3786330502 开场淡出），墓碑必须比写回更硬。
@@ -4271,7 +4603,13 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] HDR combine/tonemap：把 fp16 场景（含 bloom 的 >1 高光）
     // 映射回 SDR 默认画布。禁混合、全屏覆盖写；[0,1] 恒等，仅高光 rolloff。
     // 必须在 bloom 之后、FXAA 之前（FXAA 吃已色调映射的 SDR 画面）。
-    if (hdrActive && hdrSceneFbo) {
+    if (compositeHistory) {
+      fsrUsedThisFrame = presentCompositeFsr(fsrFrame, compositeHistory, viewProj,
+        compositeJitter.offset, compositeJitter.phaseCount, cam, outputWidth, outputHeight)
+      fsrTarget = null
+      width = outputWidth
+      height = outputHeight
+    } else if (hdrActive && hdrSceneFbo) {
       gl.useProgram(tonemapProg)
       gl.disable(gl.BLEND)
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -4287,7 +4625,7 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] FXAA 抗锯齿：帧末最后一趟，吃「最终画面」（含 bloom）。
     // HDR 时画面已 tonemap 到默认画布，这里从画布直接回读（不能用 captureBackdrop，
     // 那在 HDR 下返回未映射的 fp16 场）。
-    if (aaMode === 'fxaa') {
+    if (aaMode === 'fxaa' && !fsrUsedThisFrame) {
       let sceneTex
       if (hdrActive) {
         if (backdropTex === null) {
@@ -5029,7 +5367,7 @@ export function createRenderer(canvas, opts = {}) {
           // 由着色器按官方公式把 ambient 与直射项一起算，见 COPY_LIT_FRAG）。
           layer.lightingEnabled ? copyLitProg : copyProg,
           srcTex, color4, layer, cam, viewProj, width, height, false,
-          spriteFrameBasis(layer, texObj, time),
+          spriteFrameBasis(layer, texObj, time), null, null, texObj && !groupTarget ? fsrMipBias : 0,
         )
       }
       return
@@ -5632,7 +5970,16 @@ export function createRenderer(canvas, opts = {}) {
 
   return {
     gl,
-    render: renderScene,
+    async render(...args) {
+      try { await renderScene(...args) } finally { fsrTarget = null; fsrMipBias = 0 }
+    },
+    /**
+     * 按实际完成的绘制报告状态，包含关闭时的回退原因。
+     * @returns {{mode: 'off'|'fsr31-quality'|'fsr31-balanced'|'fsr31-performance', reason?: string, inputWidth?: number, inputHeight?: number, outputWidth?: number, outputHeight?: number}}
+     */
+    getUpscalingState: function () {
+      return { ...fsrState }
+    },
     /** 上下文是否已丢失（或浏览器已判死）。宿主据此决定重挂载；见 onContextLost 的说明。 */
     contextLost: function () {
       return contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())
@@ -5702,8 +6049,7 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] 当前帧的「最终绘制目标」FBO（MSAA 开 = 多重采样 FBO，
     // 关 = null 即默认帧缓冲）。粒子系统自己绑帧缓冲，经这个出口拿同一目标。
     getFrameTarget: function () {
-      if (hdrActive && hdrSceneFbo) return hdrSceneFbo.fbo
-      return msaaTarget ? msaaTarget.fbo : null
+      return frameTarget()
     },
     // [we-scene patch] 「当前已绘制内容」纹理捕获（REFRACT 粒子注入用）。
     // 内部带 MSAA blit 分支；MSAA 关时 = 原 copyTexImage2D 画布回读。
@@ -5897,6 +6243,7 @@ export function createRenderer(canvas, opts = {}) {
           canvas.removeEventListener('webglcontextlost', onContextLost)
           canvas.removeEventListener('webglcontextrestored', onContextRestored)
         }
+        disposeFsrResources()
         // 再全量释放：**必须在 loseContext() 之前** —— 上下文一旦丢失，后续 delete
         // 全是 no-op，等于没释放。这一步把「靠扩展回收」变成「自己回收 + 扩展兜底」，
         // 扩展不可用时也能确定性归还（docs/ENGINE-REVIEW-2026-10.md §3.1）。

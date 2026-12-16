@@ -28,6 +28,7 @@ import {
   type MdlBoneDelta,
   type MdlClipInit,
   type MdlPart,
+  type MountOptions,
   type PropertyValue,
   type SceneInstance,
   CLIP_MODES,
@@ -1025,7 +1026,7 @@ async function mountCurrent(keepTime = false) {
       docDriven && current.assets && doc?.scene
         ? sourceFromDoc(current.source, current.assets, JSON.stringify(doc.scene), doc.project)
         : current.source;
-    const inst = await mount(stageEl, {
+    const mountOptions: MountOptions = {
       source,
       fit: fitEl.value as Fit,
       renderDpr: Number(dprEl.value),
@@ -1036,12 +1037,16 @@ async function mountCurrent(keepTime = false) {
       onError: (err) => {
         if (isContextLost(err)) onContextLost(gen);
       },
-    });
+    };
+    const inst = await mount(stageEl, mountOptions);
     if (gen !== openGen) {
       inst.destroy({ releasePkgCache: true });
       return;
     }
     instance = inst;
+    // 加载期间的超分选择先进入本机偏好，挂载完成后补应用最新请求。
+    const upscaling = renderSettings.mountOptions().quality?.upscaling;
+    if (upscaling && upscaling !== mountOptions.quality?.upscaling) inst.setQuality({ upscaling });
     editor = editorOf(inst);
     if (!userPlaying) inst.pause();
     if (editor) {
@@ -4188,6 +4193,7 @@ const renderSettings = mountRenderSettings({
   aa: $("#aa"),
   pq: $("#pq"),
   pp: $("#pp"),
+  fsr: $("#fsr"),
   fadeIn: $("#fadein"),
   // 渐显是挂载期效果，热更无通道：勾选变化重挂预览（保留时间轴位置），让开关立刻可见
   onFadeChange: () => {
@@ -4239,6 +4245,7 @@ function playerUrl(it: LibraryItem): string {
   p.set("aa", r.quality?.antiAliasing ?? "off");
   p.set("pq", r.quality?.particles ?? "high");
   p.set("pp", r.quality?.postProcessing ?? "high");
+  p.set("fsr", r.quality?.upscaling?.replace(/^fsr31-/, "") ?? "off");
   p.set("muted", String(!(r.volume! > 0)));
   p.set("loop", "true");
   p.set("mediaBase", MEDIA_BASE);

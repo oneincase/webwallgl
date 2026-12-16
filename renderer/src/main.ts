@@ -443,7 +443,7 @@ window.__wp = {
   },
   getQuality() {
     // 生效值优先（自动降档会改写它，见 scene-mount 的 applyQuality）
-    return rt.qualityEffective ?? normalizeQuality(rt.cfg.quality);
+    return rt.qualityEffective ?? { ...normalizeQuality(rt.cfg.quality), upscaling: "off" };
   },
   // 切换滤镜（beta）：查白名单后应用到 wrap，CSS 合成层处理，无需重挂载
   setFilter(filter: string) {

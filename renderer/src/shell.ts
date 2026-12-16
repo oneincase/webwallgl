@@ -511,6 +511,7 @@ export function clear(rt: Runtime) {
   }
   rt.sceneCleanup = undefined;
   rt.sceneCtl = undefined;
+  rt.qualityEffective = undefined;
   rt.pointerCtl = undefined;
   // 媒体控制面属于刚拆掉的那个场景：不清会让 instance.media 继续指向已销毁
   // 的沙箱闭包（调用它等于往废墟里派发事件）

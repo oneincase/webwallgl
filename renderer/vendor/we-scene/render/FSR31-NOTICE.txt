@@ -1,0 +1,36 @@
+AMD FidelityFX SDK v1.1.4 (FSR 3.1.4 upscaler)
+https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4
+Source revision: c6efa6bf7f2027b3ec94f28578bb5965eabb9e55
+
+The WebGL2 shader sources in fsr31-shaders.js are a generated adaptation of
+the FidelityFX FSR 3.1.4 upscaler's GPU shader sources from that SDK.
+The GPU raster reduction stages in fsr31-pyramid.js and depth reconstruction
+scatter in fsr31-scatter.js are adapted from the same revision. The shader
+generator is scripts/gen-fsr31-shaders.mjs. These adaptations replace compute
+shader dispatch and writable storage textures with WebGL2 fragment passes
+and multiple render targets.
+
+This file is part of the FidelityFX SDK.
+
+Copyright (C) 2024 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files(the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions :
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+The generator's ffx_fsr1.h copy for the RCAS stage is from the same SDK
+revision and under the same MIT terms.

@@ -21,6 +21,7 @@ import * as camPathMod from "../vendor/we-scene/render/camera-path.js";
 import * as pointerMod from "../vendor/we-scene/render/pointer.js";
 import * as hitTestMod from "../vendor/we-scene/render/hittest.js";
 import * as cursorDispatchMod from "../vendor/we-scene/render/cursor-dispatch.js";
+import * as fsrBudgetMod from "../vendor/we-scene/render/fsr31-budget.js";
 
 const asAny = (m: unknown) => m as unknown as Record<string, any>;
 
@@ -45,7 +46,8 @@ const camPath = asAny(camPathMod);
 const pointerLib = asAny(pointerMod);
 const hitTest = asAny(hitTestMod);
 const cursorDispatch = asAny(cursorDispatchMod);
+const fsrBudget = asAny(fsrBudgetMod);
 
 export {
-  pkg, tex, scn, eff, rnd, particles, ptex, sysTex, gtex, patTex, mdl, wtext, wtimers, media, mediaButtons, system, pointerLib, hitTest, cursorDispatch, anim, camPath, audioMod,
+  pkg, tex, scn, eff, rnd, particles, ptex, sysTex, gtex, patTex, mdl, wtext, wtimers, media, mediaButtons, system, pointerLib, hitTest, cursorDispatch, anim, camPath, audioMod, fsrBudget,
 };

@@ -70,7 +70,7 @@ writeFileSync(join(editorDir, "types.d.ts"), typesDts);
     minify: true,
     sourcefile: "webwallgl.global.js",
     loader: "js",
-    legalComments: "none",
+    legalComments: "inline",
     // 非 ASCII 直接以 UTF-8 落地。默认 charset:"ascii" 会把中文字符串转义成 `\uXXXX`
     // （每个汉字 6 字节 vs 3 字节），而且**看起来像漏剥的注释**。
     charset: "utf8",

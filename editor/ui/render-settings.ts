@@ -1,4 +1,4 @@
-// 「渲染」面板（右栏标签）：帧率上限、音量、系统音频、画质三档 —— 对标 WE 客户端的壁纸性能选项。
+// 视口的「渲染选项」：帧率上限、音量、系统音频与画质选项。
 // 全局一套、localStorage 记住、所有文档共用；挂载时随 MountOptions 带入，已挂载时热更。
 //
 // 音频一条：音量滑杆 > 0，编辑器预览就真的出声（引擎里的声音层 / 视频音轨开始播）；
@@ -6,7 +6,7 @@
 // 「音频频谱条」效果、粒子音频门控、文字脚本 registerAudioBuffers）才会跟着系统声音动。
 // 试听元素接进来的频谱源（setPreviewAudio）优先于系统音频：点「试听」时看的是那首歌。
 
-import type { AntiAliasingMode, AudioSource, MediaSource, MountOptions, ParticleQuality, PostQuality, SceneInstance } from "../../renderer/src/api/editor";
+import type { AntiAliasingMode, AudioSource, MediaSource, MountOptions, ParticleQuality, PostQuality, QualityOptions, SceneInstance } from "../../renderer/src/api/editor";
 import { createSystemAudioSource, mountAudioMeter, type AudioSourceStatus, type BandsSource } from "../audio-live";
 import { et } from "../i18n";
 
@@ -20,6 +20,7 @@ export type RenderSettingsOptions = {
   aa: HTMLSelectElement;
   pq: HTMLSelectElement;
   pp: HTMLSelectElement;
+  fsr: HTMLSelectElement;
   /** 渲染过程渐显（3.1，默认关；见 renderer/src/fade-in.ts 的时序契约） */
   fadeIn: HTMLInputElement;
   /**
@@ -72,6 +73,7 @@ export function mountRenderSettings(o: RenderSettingsOptions): RenderSettings {
   if (hasOption(o.aa, q.aa)) o.aa.value = q.aa as string;
   if (hasOption(o.pq, q.pq)) o.pq.value = q.pq as string;
   if (hasOption(o.pp, q.pp)) o.pp.value = q.pp as string;
+  if (hasOption(o.fsr, q.fsr)) o.fsr.value = q.fsr as string;
   const r = read(RENDER_KEY);
   if (hasOption(o.fps, String(r.fps ?? ""))) o.fps.value = String(r.fps);
   if (typeof r.volume === "number" && r.volume >= 0 && r.volume <= 1) o.volume.value = String(r.volume);
@@ -83,8 +85,9 @@ export function mountRenderSettings(o: RenderSettingsOptions): RenderSettings {
     antiAliasing: o.aa.value as AntiAliasingMode,
     particles: o.pq.value as ParticleQuality,
     postProcessing: o.pp.value as PostQuality,
+    upscaling: o.fsr.value as NonNullable<QualityOptions["upscaling"]>,
   });
-  const saveQuality = () => write(QUALITY_KEY, { aa: o.aa.value, pq: o.pq.value, pp: o.pp.value });
+  const saveQuality = () => write(QUALITY_KEY, { aa: o.aa.value, pq: o.pq.value, pp: o.pp.value, fsr: o.fsr.value });
   const saveRender = () =>
     write(RENDER_KEY, { fps: Number(o.fps.value), volume: Number(o.volume.value), sysAudio: o.sysAudio.checked, fadeIn: o.fadeIn.checked });
   const syncVolumeLabel = () => (o.volumeVal.textContent = `${Math.round(Number(o.volume.value) * 100)}%`);
@@ -136,6 +139,10 @@ export function mountRenderSettings(o: RenderSettingsOptions): RenderSettings {
   o.pp.onchange = () => {
     saveQuality();
     o.instance()?.setQuality({ postProcessing: quality().postProcessing });
+  };
+  o.fsr.onchange = () => {
+    saveQuality();
+    o.instance()?.setQuality({ upscaling: quality().upscaling });
   };
   // 渐显没有热更通道（效果活在加载窗口里）：存档 + 重挂预览。重挂走调用方注入的
   // onFadeChange（mountCurrent(keepTime)），面板模块不碰实例生命周期。

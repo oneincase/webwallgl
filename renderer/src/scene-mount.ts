@@ -82,7 +82,7 @@ import { installLocalAssets, ensureLocalAsset, fetchLocalAssetFile, localAssetsS
 import { WE_SHADER_HEADERS } from "../vendor/we-scene/headers";
 import { WE_BUILTIN_SHADERS } from "../vendor/we-scene/shaders-builtin";
 import { fitWindow, coverContentBounds, layerParallaxOffset, applyCameraZoom, cameraZoomOf, isPerspectiveScene } from "../vendor/we-scene/render/math.js";
-import { pkg, tex, scn, eff, rnd, particles, ptex, sysTex, gtex, patTex, mdl, wtext, wtimers, media, mediaButtons, system, anim, camPath as camPathLib, pointerLib, hitTest, cursorDispatch, audioMod } from "./vendor";
+import { pkg, tex, scn, eff, rnd, particles, ptex, sysTex, gtex, patTex, mdl, wtext, wtimers, media, mediaButtons, system, anim, camPath as camPathLib, pointerLib, hitTest, cursorDispatch, audioMod, fsrBudget } from "./vendor";
 import {
   flattenUserProperties,
   mergeUserPropertyValues,
@@ -559,7 +559,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
   let resumeImpl: (() => void) | undefined;
   /** 遮挡暂停（V5）：与用户 pause 共用媒体停启，但不碰 rt.paused。装配期未就绪时静默。 */
   let setOccludedImpl: ((on: boolean) => void) | undefined;
-  // 性能设置（抗锯齿/粒子/后处理）热更入口。cfg.quality 是真源：impl 未就绪
+  // 性能设置（抗锯齿/粒子/后处理/超分）热更入口。cfg.quality 是真源：impl 未就绪
   // （渲染器还没建出来）时只写 cfg，装配到建渲染器那步会按 cfg.quality 应用。
   let setQualityImpl: ((q: ResolvedQuality) => void) | undefined;
   /** 视频纹理上传倍率热更入口（画质页「视频纹理清晰度」）。同 setQuality 纪律：
@@ -570,6 +570,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
   /** 宿主**请求**的档位（cfg.quality，显式优先判据用）与**实际生效**档位分开存：
    *  自动降档只动后者，getQuality() 读后者 —— 宿主才能看出「我给的 high 为什么没生效」。 */
   const requestedQuality = () => normalizeQuality(rt.cfg.quality);
+  let lastRequestedUpscaling = requestedQuality().upscaling;
+  let fsrBudgetScene: unknown = null;
   rt.sceneCtl = {
     pause() {
       pauseImpl?.();
@@ -583,7 +585,12 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
     },
     setQuality(q) {
       rt.cfg.quality = { ...normalizeQuality(rt.cfg.quality), ...(q ?? {}) };
-      setQualityImpl?.(normalizeQuality(rt.cfg.quality));
+      const next = requestedQuality();
+      setQualityImpl?.(next);
+      if (next.upscaling !== lastRequestedUpscaling) {
+        lastRequestedUpscaling = next.upscaling;
+        requestUpscalingFrame?.();
+      }
     },
     /** 视频纹理上传倍率（0=自动交给守门，>0 固定）。显式值优先于自动下坡。 */
     setVideoTexScale(scale) {
@@ -599,6 +606,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
     },
   };
 
+  let requestUpscalingFrame: (() => void) | undefined;
   void (async () => {
     try {
       // 资源来源：库形态走 cfg.source；旧形态由 mediaBase/src 合成 HTTP 源
@@ -1134,6 +1142,13 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
       });
       // 立即登记渲染器：即使后续异步加载中途被 clear(rt)，也能正确释放该 WebGL 上下文
       rt.renderer = renderer;
+      const fsrBudgetGate = fsrBudget.createFsr31Budget(renderer.gl);
+      {
+        const prevCleanup = rt.sceneCleanup;
+        rt.sceneCleanup = () => {
+          try { fsrBudgetGate.dispose(); } finally { prevCleanup?.(); }
+        };
+      }
       if (disposed) return;
       // [we-scene patch] 粒子的 MSAA 接线：绘制目标与 REFRACT 场景捕获都走
       // renderer 的当前状态（aaMode=off 时分别退回默认帧缓冲 / copyTexImage2D，
@@ -4265,7 +4280,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
       // 全部就地生效不重挂载：AA/后处理是渲染器门控，粒子倍率是池重建（粒子重生，
       // 与 WE 改档位时的表现一致）。
       const applyQuality = (q: ResolvedQuality) => {
-        rt.qualityEffective = q;
+        // 超分还取决于具体帧的渲染条件。只有成功提交超分结果才算生效。
+        rt.qualityEffective = { ...q, upscaling: q.upscaling === "off" ? "off" : rt.qualityEffective?.upscaling ?? "off" };
         renderer.setAntiAliasing?.(q.antiAliasing);
         renderer.setEffectsEnabled?.(q.postProcessing !== "off");
         renderer.setFboCapFactor?.(postFboCapFactor(q.postProcessing));
@@ -6937,6 +6953,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         : null;
       let adaptiveAccum = 0;
       let lastAdaptiveT = 0;
+      let resetUpscalingHistory = true;
+      let lastUpscalingDiagnostic = "";
       // 关键帧动画的上一帧时刻（真实时钟，秒）。**不能用固定的目标帧间隔累加**：
       // 实际出帧周期总略大于 interval，每帧只加 interval 就是系统性欠计 ——
       // 骨骼动画走真实时钟 t，两条时间轴会持续发散（3233141951：理想满帧下
@@ -7663,9 +7681,37 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             applyCameraZoom(win, cameraZoomOf(scene));
             roiWorld = roiWorldRects(occSnap.rects, win, cssW, cssH);
           }
+          // 导出帧按请求尺寸原生渲染，即使预览开启了超分。
+          const captureThisFrame = captureReq !== null;
+          const upscaling = requestedQuality().upscaling ?? "off";
+          const softwareUpscaling = upscaling !== "off" && rt.softwareRenderer === true;
+          const canUpscale = !captureThisFrame && !softwareUpscaling && upscaling !== "off";
+          if (canUpscale && fsrBudgetScene !== scene) {
+            fsrBudgetGate.reset();
+            fsrBudgetScene = scene;
+          }
+          const key = canUpscale ? [upscaling, c.width, c.height, rt.cfg.fit, fps, occlActive,
+            rt.qualityEffective?.antiAliasing, rt.qualityEffective?.postProcessing, rt.qualityEffective?.particles].join(":") : "";
+          if (!captureThisFrame && upscaling === "off") fsrBudgetGate.reset();
+          const fsrGate = canUpscale && !forced && !occlActive && document.visibilityState === "visible"
+            ? fsrBudgetGate.beginFrame(key) : null;
+          let fsrGateEnded = false;
+          const endFsrGate = (valid: boolean) => {
+            if (fsrGateEnded || !fsrGate) return;
+            fsrGateEnded = true;
+            fsrGate.end(valid);
+          };
+          const frameOptions = {
+            upscaling: canUpscale && (fsrGate?.useFsr ?? fsrBudgetGate.allows(key)) ? upscaling : "off",
+            bypassUpscaling: captureThisFrame,
+            resetHistory: resetUpscalingHistory || forced,
+          };
+          resetUpscalingHistory = captureThisFrame;
           renderInFlight = renderer
-            .render(scene, textures, c.width, c.height, t, normalizeFit(rt.cfg.fit), peek.x, peek.y, roiWorld)
+            .render(scene, textures, c.width, c.height, t, normalizeFit(rt.cfg.fit), peek.x, peek.y, roiWorld, frameOptions)
             .then(() => {
+              const state = renderer.getUpscalingState();
+              endFsrGate(!disposed && !renderer.contextLost() && (state.mode !== "off") === fsrGate?.useFsr);
               // [we-scene patch] 本代已拆（clear/destroy）就立刻退出：**不得**再触发
               // rt.onFirstFrame —— 那个槽位是新代装的，旧代在飞的这一帧会把新代的
               // mount() 提前 resolve（docs/ENGINE-REVIEW-2026-10.md §3.3）。
@@ -7674,6 +7720,24 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
               if (disposed) {
                 failEditorWaiters(new Error("scene disposed"));
                 return;
+              }
+              if (!captureThisFrame && (upscaling !== "off" || lastUpscalingDiagnostic)) {
+                const mode = state.mode;
+                const reason = softwareUpscaling ? "软件渲染" : state.reason ?? fsrGate?.reason;
+                if (rt.qualityEffective && rt.qualityEffective.upscaling !== mode) {
+                  rt.qualityEffective = { ...rt.qualityEffective, upscaling: mode };
+                }
+                if (upscaling !== "off") {
+                  const message = mode === "off"
+                    ? reason ? `FSR 3.1 未启用：${reason}` : ""
+                    : !fsrGate?.trial && `FSR 3.1 ${mode} ${state.inputWidth}x${state.inputHeight} → ${state.outputWidth}x${state.outputHeight}${reason ? `（${reason}）` : ""}`;
+                  if (message && message !== lastUpscalingDiagnostic) {
+                    reportDiag(rt, cfg, message, mode === "off" ? "warn" : "info");
+                    lastUpscalingDiagnostic = message;
+                  }
+                } else {
+                  lastUpscalingDiagnostic = "";
+                }
               }
               // 出图（W3）：画布是 preserveDrawingBuffer，帧画完即可整幅拷走。
               // 只认「本帧已按目标尺寸渲染」的请求（armed），在飞的旧尺寸帧不算。
@@ -7758,6 +7822,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
               if (!forced) rt.raf = requestAnimationFrame(renderLoop);
             })
             .catch((e: Error) => {
+              endFsrGate(false);
               // [we-scene patch] 这条 catch 原先只 console.warn + diag + disposed：循环
               // **无声死亡**（没有下一帧、宿主拿不到任何 error，只看到画面停在最后一帧）。
               // 与装配期/守卫壳同一条出口：有 onError 交回调用方，否则挂降级页。
@@ -8026,6 +8091,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
         for (const au of playingAudios) void au.play().catch(() => {});
         playingAudios.length = 0;
         // 恢复后首帧立即出，不被暂停期间冻结的节拍相位挡住
+        resetUpscalingHistory = true;
         frameGate.reset();
         kickLoop();
       };
@@ -8073,6 +8139,11 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             });
         }
         return p;
+      };
+      requestUpscalingFrame = () => {
+        resetUpscalingHistory = true;
+        if (rt.paused || occlPaused(rt)) void renderOnce().catch(() => {});
+        else kickLoop();
       };
       // 丢上下文只在出帧时被发现；暂停中没有帧在跑，补画一帧把它交给上面的 ContextLostError 出口
       c.addEventListener(
@@ -8351,6 +8422,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
       const seekImpl = (t: number, render = true): Promise<void> => {
         if (!Number.isFinite(t)) return Promise.reject(new Error(`seek: invalid time ${t}`));
         rebaseClock(t, performance.now());
+        resetUpscalingHistory = true;
         animSeekPending = true;
         for (const run of animRuns) run.held = false;
         const pairs = rt.videoPairs ?? [];
@@ -8387,8 +8459,9 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
           captureReq = { w, h, armed: false, resolve, reject };
           renderOnce().catch(reject);
         });
-        // 暂停中改过 backing store：补画一帧把可见画面复原到容器尺寸
-        if (resized && rt.paused && !disposed && !opts.keepSize) await renderOnce();
+        // 暂停预览也要恢复原画布尺寸和出图期间绕过的超分。
+        const restoreUpscaling = (rt.qualityEffective?.upscaling ?? "off") !== "off";
+        if ((resized || restoreUpscaling) && rt.paused && !disposed && !opts.keepSize) await renderOnce();
         return shot;
       };
       // ---- M12 / B1：增量装配（W2b 热增删重排）----

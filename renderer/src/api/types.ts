@@ -307,18 +307,23 @@ export type ParticleQuality = "off" | "low" | "medium" | "high";
  *  low/medium/high=效果链开启，仅效果链 FBO 分辨率预算不同。 */
 export type PostQuality = "off" | "low" | "medium" | "high";
 
-/** 质量设置（缺省键按默认值补全：AA off / 粒子 high / 后处理 high） */
+type UpscalingMode = "off" | "fsr31-quality" | "fsr31-balanced" | "fsr31-performance";
+
+/** 质量设置（默认：抗锯齿关、粒子高、后处理高、超分关） */
 export type QualityOptions = {
   antiAliasing?: AntiAliasingMode;
   particles?: ParticleQuality;
   postProcessing?: PostQuality;
+  /** 场景壁纸的 FSR 3.1 超分档位（Beta，默认 off；目前收益有限，生产环境不建议开启）。 */
+  upscaling?: UpscalingMode;
 };
 
-/** 三项齐全的规范化结果（getQuality / normalizeQuality 的输出） */
+/** 规范化的质量设置。兼容旧结果中省略超分档位的形态。 */
 export type ResolvedQuality = {
   antiAliasing: AntiAliasingMode;
   particles: ParticleQuality;
   postProcessing: PostQuality;
+  upscaling?: UpscalingMode;
 };
 
 /** 场景装配完成后的基本信息 */
@@ -448,8 +453,7 @@ export type MountOptions = {
   features?: Partial<FeatureFlags>;
 
   /**
-   * 渲染质量设置（抗锯齿/粒子/后处理档位，见 quality.ts）。
-   * 缺省 = 全默认（AA off、粒子 high、后处理 high），与引入前的行为一致。
+   * 渲染质量设置。默认抗锯齿关、粒子高、后处理高、超分关。
    * 挂载后可用 `SceneInstance.setQuality()` 热调。
    */
   quality?: QualityOptions;
@@ -611,7 +615,7 @@ export type SceneInstance = {
   setRenderDpr(dpr: number): void;
 
   /**
-   * 渲染质量设置热更（对标 WE 客户端的性能选项：抗锯齿/粒子/后处理档位）。
+   * 渲染质量设置热更（抗锯齿、粒子、后处理与超分档位）。
    * 部分更新：只传要改的键。**就地生效，不重挂载**（与 setRenderDpr 不同）。
    * 换场景/load() 之后保持（与 setAudio 同纪律，合并进挂载选项）。
    */
@@ -636,7 +640,7 @@ export type SceneInstance = {
    *   `stats.occluded` / `stats.throttled` 如实反映遮挡侧状态
    */
   setOcclusion(payload: OcclusionPayload | null): void;
-  /** 当前生效的质量设置（三项齐全，缺省键已按默认值补全） */
+  /** 当前生效的质量设置。 */
   getQuality(): ResolvedQuality;
 
   /**

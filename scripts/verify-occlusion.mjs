@@ -327,7 +327,7 @@ const mathSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/math
   // ROI 世界矩形：fitWindow 同源 + 相机不动 + 全幅单矩形直通
   check(/fitWindow\(roiFit, projW, projH, cssW, cssH, peek\.x, peek\.y\)/.test(mountSrc),
     "ROI 逆映射用 fitWindow 同源数学（含 peek 对齐）");
-  check(/renderer\s*\n?\s*\.render\(scene, textures, c\.width, c\.height, t, normalizeFit\(rt\.cfg\.fit\), peek\.x, peek\.y, roiWorld\)/.test(mountSrc),
+  check(/renderer\s*\n?\s*\.render\(scene, textures, c\.width, c\.height, t, normalizeFit\(rt\.cfg\.fit\), peek\.x, peek\.y, roiWorld, frameOptions\)/.test(mountSrc),
     "render 调用透传 roiWorld");
 }
 
