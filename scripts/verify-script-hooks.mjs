@@ -196,6 +196,10 @@ section("D. 效果常量挂点（A8 新补：renderer.js:2007 scriptedConstants 
   ok(o.effects[0].passes[0].constantshadervalues.Strength.value === 0.3 && o.effects[0].passes[0].constantshadervalues.Strength.scriptproperties.speed === 1.5, "改脚本只动 .script：快照值与 scriptproperties 原样");
   ok(Object.keys(o.effects[0].passes[0].constantshadervalues).length === 2, "不新开大小写重复的键（开了就是两条 uniform 分叉）");
 
+  const variants = { Stage: { script: CODE }, stage: { script: CODE2 } };
+  const mixed = { effects: [{ passes: [{ constantshadervalues: variants }] }] };
+  ok(sc.getScript(mixed, `${P}.stage`) === CODE2 && sc.getScript(mixed, `${P}.Stage`) === CODE, "大小写并存时精确读回");
+  ok(sc.removeScript(mixed, `${P}.stage`) && variants.Stage.script === CODE && !("stage" in variants), "移除小写键不碰同名大写键");
   const plain = { effects: [{ passes: [{ constantshadervalues: { Power: 0.78, Other: 1 } }] }] };
   ok(sc.setScript(plain, `${P}.Power`, CODE) && plain.effects[0].passes[0].constantshadervalues.Power.value === 0.78, "裸值常量就地包装：原值成为快照");
   ok(plain.effects[0].passes[0].constantshadervalues.Other === 1, "包装只碰目标键");

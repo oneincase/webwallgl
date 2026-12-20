@@ -1,0 +1,312 @@
+{
+  "proposal": {
+    "schema": "wwl.proposal/0.1",
+    "intent": "深海蓝侍·潮汐双偶",
+    "base": {
+      "sha256": {
+        "project.json": "82d6a84fc10a3b50baf5d526b1bce8c4f89b05314a0b8fefbd1c56442b4ce2db",
+        "scene.pkg": "1de39b441b6ef0187bfb3a6126e01da4323ca89c44ff804c9a8b2745328e3c99"
+      }
+    },
+    "operations": [
+      {
+        "op": "addAtmosphere",
+        "layerId": 1,
+        "expectedEffects": 0,
+        "profile": "cinematic",
+        "audio": true,
+        "nodes": [
+          {
+            "kind": "rays",
+            "area": [
+              0.26,
+              0,
+              0.62,
+              0.72
+            ],
+            "strength": 0.25
+          },
+          {
+            "kind": "energy",
+            "area": [
+              0.35,
+              0.52,
+              0.65,
+              0.48
+            ],
+            "strength": 0.4
+          },
+          {
+            "kind": "rain",
+            "strength": 0.22
+          },
+          {
+            "kind": "pointer",
+            "strength": 0.65
+          },
+          {
+            "kind": "particles",
+            "strength": 0.85
+          },
+          {
+            "kind": "bloom",
+            "mask": "shadows",
+            "strength": 0.22
+          }
+        ],
+        "exclude": [
+          [
+            0.604066985645933,
+            0.03400637619553666,
+            0.30861244019138756,
+            0.9181721572794899
+          ],
+          [
+            0.604066985645933,
+            0.03400637619553666,
+            0.30861244019138756,
+            0.9181721572794899
+          ],
+          [
+            0.3576555023923445,
+            0.1647183846971307,
+            0.5801435406698564,
+            0.5802337938363443
+          ],
+          [
+            0.3576555023923445,
+            0.1647183846971307,
+            0.5801435406698564,
+            0.5802337938363443
+          ],
+          [
+            0.604066985645933,
+            0.03400637619553666,
+            0.30861244019138756,
+            0.9181721572794899
+          ]
+        ]
+      },
+      {
+        "op": "addTextLayer",
+        "preset": "clock",
+        "center": [
+          362.267,
+          177.147
+        ],
+        "ink": "light"
+      },
+      {
+        "op": "addTextLayer",
+        "preset": "date",
+        "center": [
+          362.267,
+          263.08
+        ],
+        "ink": "light"
+      }
+    ]
+  },
+  "rigs": [
+    {
+      "name": "迎宾",
+      "puppet": "models/welcome.mdl",
+      "vertices": 2017,
+      "triangles": 3658,
+      "fixed": 11,
+      "minRatio": 0.55352,
+      "maxTravel": 25.41833,
+      "fixedError": 0,
+      "loopError": 0,
+      "samples": 121,
+      "bones": [
+        "waist",
+        "chest",
+        "head",
+        "hair",
+        "hair_tip",
+        "arm_left",
+        "arm_right",
+        "skirt",
+        "tail",
+        "tail_end",
+        "fin"
+      ],
+      "joints": [
+        [
+          268,
+          310
+        ],
+        [
+          259,
+          289
+        ],
+        [
+          245,
+          177
+        ],
+        [
+          177,
+          152
+        ],
+        [
+          140,
+          236
+        ],
+        [
+          211,
+          214
+        ],
+        [
+          323,
+          245
+        ],
+        [
+          252,
+          330
+        ],
+        [
+          245,
+          485
+        ],
+        [
+          206,
+          640
+        ],
+        [
+          165,
+          810
+        ]
+      ],
+      "rect": [
+        1010,
+        32,
+        516,
+        864
+      ]
+    },
+    {
+      "name": "游弋",
+      "puppet": "models/swim.mdl",
+      "vertices": 3010,
+      "triangles": 4856,
+      "fixed": 45,
+      "minRatio": 0.35085,
+      "maxTravel": 20.94391,
+      "fixedError": 0,
+      "loopError": 0,
+      "samples": 121,
+      "bones": [
+        "waist",
+        "chest",
+        "head",
+        "hair",
+        "hair_tip",
+        "arm_left",
+        "arm_right",
+        "skirt",
+        "tail",
+        "tail_end",
+        "fin"
+      ],
+      "joints": [
+        [
+          571,
+          549
+        ],
+        [
+          536,
+          514
+        ],
+        [
+          478,
+          363
+        ],
+        [
+          541,
+          285
+        ],
+        [
+          833,
+          352
+        ],
+        [
+          407,
+          422
+        ],
+        [
+          598,
+          426
+        ],
+        [
+          597,
+          560
+        ],
+        [
+          825,
+          742
+        ],
+        [
+          1179,
+          746
+        ],
+        [
+          1460,
+          428
+        ]
+      ],
+      "rect": [
+        598,
+        155,
+        970,
+        546
+      ]
+    }
+  ],
+  "poses": [
+    "迎宾",
+    "游弋"
+  ],
+  "properties": [
+    "wwlchain1n0",
+    "wwlchain1n1",
+    "wwlchain1n2",
+    "wwlchain1n3",
+    "wwlchain1n4",
+    "wwlchain1n5",
+    "showclock",
+    "seconds",
+    "use24h",
+    "showdate",
+    "wwlmodel",
+    "wwlauto",
+    "wwlcycle",
+    "wwlblink",
+    "wwlbreath",
+    "wwlactors",
+    "wwlclockglow",
+    "wwlreef",
+    "wwlpalace",
+    "wwlsun",
+    "wwlfish",
+    "wwlorbit",
+    "wwlspin"
+  ],
+  "qa": {
+    "blinkPeriod": 3.85,
+    "viewports": [
+      [
+        1280,
+        720
+      ],
+      [
+        1280,
+        800
+      ],
+      [
+        1920,
+        810
+      ]
+    ]
+  }
+}

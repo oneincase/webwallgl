@@ -1,0 +1,4 @@
+interface:
+  display_name: "WebWallGL 动态壁纸"
+  short_description: "拆分原画、绑定角色、编排特效，并通过 MCP 预览和交付 WE 场景壁纸"
+  default_prompt: "使用 $webwallgl 在本项目制作或修复动态壁纸，验证草稿、交互和多画幅渲染后导出。"

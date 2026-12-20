@@ -381,6 +381,9 @@ const kf = (frame, value, front, back) => ({
   const rev = createAnimation({ c0: [kf(0, 0), kf(60, 60)], options: { fps: 60, length: 60 } });
   rev.setFrame(60).setRate(-1);
   rev.advance(0.5);
+  check(near(rev.getFrame(), 30), "连续倒放应到 30");
+  rev.stop().setFrame(60).setRate(-1).play();
+  rev.advance(0.5);
   check(near(rev.getFrame(), 30), `负 rate 应倒放到 30，实得 ${rev.getFrame()}`);
 
   // 小数 fps（1.2 / 0.725 / 2.9 在库里真实存在）
@@ -1599,7 +1602,9 @@ const kf = (frame, value, front, back) => ({
           }
         }
       }
-      check(loadHits.length === 1 && /^2477602742\/models\/FrontPole_puppet\.mdl@52 -> \["flashStart"\]$/.test(loadHits[0]),
+      const hasPole = fs.existsSync(join(LIB, "2477602742", "scene.pkg"));
+      if (!hasPole) console.log("缺少 2477602742，仅检查其他模型无装载帧事件");
+      check(!hasPole ? loadHits.length === 0 : loadHits.length === 1 && /^2477602742\/models\/FrontPole_puppet\.mdl@52 -> \["flashStart"\]$/.test(loadHits[0]),
         `装载帧只允许 2477602742 flashStart 命中，实得 ${JSON.stringify(loadHits)}`);
       console.log(`   骨骼事件装载帧：${loadHits.length ? loadHits[0] : "（无语料）"}`);
     }

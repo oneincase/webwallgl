@@ -387,6 +387,11 @@ function candidates(src, err) {
     }
     for (const nd of nodes) {
       if (nd.k !== 'call' || nd.name !== name) continue
+      // pow(vecN, scalar) 应先广播指数。截断基数会丢失颜色通道。
+      if (name === 'pow' && nd.args.length === 2) {
+        const exponent = nd.args[1]
+        for (const n of [2, 3, 4]) push(exponent.s, exponent.e, 'vec' + n + '(', ')')
+      }
       // 多个实参同时出错时逐个修不会让错误数下降，先试「全部转 float / 全部转 int」
       const allWrap = (fn) => {
         let t = text

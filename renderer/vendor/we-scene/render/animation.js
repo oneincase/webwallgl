@@ -374,7 +374,8 @@ export function createAnimation(def) {
       // 缺了它：3801397319 右上角那个「play() 后 1500ms pause()」的切换按钮，
       // 90 帧 single 动画播完后 frame 恒 ≥ length，之后每次 play() 下一帧就走到
       // 头 —— 表现为「点两次能切、再点永远切不动」。
-      if (mode === 'single' && length > 0 && anim.frame >= length) {
+      // The last frame is a valid starting point for reverse playback.
+      if (mode === 'single' && length > 0 && anim.frame >= length && anim._rate >= 0) {
         anim.frame = 0
         anim._prevFrame = INITIAL_PREV_FRAME
       }

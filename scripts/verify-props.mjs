@@ -30,6 +30,7 @@
  *
  * 退出码非 0 表示发现问题。
  */
+import { LIGHT_FIXTURES } from "./lib/corpus.mjs";
 import fs from "node:fs";
 import { join, relative, sep } from "node:path";
 
@@ -692,10 +693,7 @@ const ids = fs.existsSync(LIB)
   // LIGHTING 语料 57 pass / 14 张（2026-09-24 为 55/13，2026-09-18 为 8/4）。这条锁的是
   // **素材面貌**，与代码路径无关 —— 数量再变仍要人看一眼（确认不是 combo 解析把别的材质算进来）。
   if (litPasses !== 57) fail(`LIGHTING=1 的 genericimage pass 应是 57（2026-10-06 台账），实得 ${litPasses}`);
-  const expectWalls = [
-    "2645592994", "2890473419", "2894296965", "2952574984", "3047405322", "3281559867", "3285446145",
-    "3351179520", "3416122407", "3471294034", "3509243656", "3589454154", "3662790108", "3737267090",
-  ];
+  const expectWalls = LIGHT_FIXTURES;
   for (const w of expectWalls) {
     if (!litWalls.has(w)) fail(`LIGHTING 壁纸 ${w} 未扫到（材质路径/combo 解析回退？）`);
   }
@@ -1231,6 +1229,8 @@ const ids = fs.existsSync(LIB)
     "directionalshadow", "spotcookie"];
   // `castshadow` 的既有（文字层）消费者：只允许出现在这些文件里
   const KNOWN_TEXT = new Set([
+    "shared/agent-layers.mjs", // text-layer authoring
+    "scripts/lib/finale-clock.mjs", // clock and calendar text only
     "renderer/vendor/we-scene/scene/parse.js",
     "renderer/vendor/we-scene/render/text-layout.js",
     "renderer/vendor/we-scene/render/text.js",

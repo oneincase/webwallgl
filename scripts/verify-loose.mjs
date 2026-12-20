@@ -42,6 +42,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { locateDefaultProjects } from "./lib/default-projects.mjs";
 import { ROOT, LIB, itemDir, imp } from "./lib/verify-kit.mjs";
 
 const effMod = await imp("renderer/vendor/we-scene/scene/effects-parse.js");
@@ -254,10 +255,12 @@ const RT_TEX = /^_rt_/;
  * 与「引用真的断了」分开（与 verify-defprojects 同一口径）。找不到时整条退化为
  * 「按 WE_BUILTIN_SHADERS 放行」，不会把内置 shader 误判成缺文件。
  */
+const defaults = locateDefaultProjects();
 let weAssets = null;
 for (const cand of [
   process.env.WE_ASSETS,
   process.env.WE_INSTALL && path.join(process.env.WE_INSTALL, "assets"),
+  defaults && path.resolve(defaults, "../../assets"),
   "/Applications/wallpaper_engine/assets",
   path.join(os.homedir(), "Library/Application Support/Steam/steamapps/common/wallpaper_engine/assets"),
 ]) {
@@ -286,16 +289,16 @@ function walk(dir, rel = "", out = new Map()) {
 }
 
 /** 本地库里所有「松散形态候选」条目（file 以 .json 结尾，排除预览封面） */
-function looseCandidates() {
+function looseCandidates(root) {
   const out = [];
   let names = [];
   try {
-    names = fs.readdirSync(LIB);
+    names = fs.readdirSync(root);
   } catch {
     return out;
   }
   for (const id of names) {
-    const pj = path.join(LIB, id, "project.json");
+    const pj = path.join(root, id, "project.json");
     if (!fs.existsSync(pj)) continue;
     let project = null;
     try {
@@ -305,15 +308,19 @@ function looseCandidates() {
     }
     const file = typeof project?.file === "string" ? project.file.trim().replace(/^\/+/, "") : "";
     if (!/\.json$/i.test(file) || /^preview\./i.test(file)) continue;
-    const entryPath = path.join(LIB, id, file);
+    const entryPath = path.join(root, id, file);
     if (!fs.existsSync(entryPath)) continue; // 只有包的条目：渲染器会回退 pkg（A2 已覆盖）
-    out.push({ id, project, file, dir: path.join(LIB, id) });
+    out.push({ id, project, file, dir: path.join(root, id) });
   }
   return out;
 }
 
 {
-  const items = looseCandidates();
+  const items = looseCandidates(LIB);
+  if (!items.length && defaults) {
+    console.log("使用 WE 安装目录中的松散工程", defaults);
+    items.push(...looseCandidates(defaults));
+  }
   console.log(`\n松散形态条目：${items.length} 个（${items.map((i) => i.id).join("、") || "无"}）`);
   check(items.length > 0, "本地库必须有松散形态条目可审（语料空 = 判据空转）");
 
@@ -513,7 +520,7 @@ async function runHeadlessAb() {
   const { createServer } = await import("vite");
   const net = await import("node:net");
   const item = process.env.WE_LOOSE_ITEM || "arsenal";
-  const srcDir = itemDir(item);
+  const srcDir = defaults && !fs.existsSync(itemDir(item)) ? path.join(defaults, item) : itemDir(item);
   const hasPkg = fs.existsSync(path.join(srcDir, "scene.pkg"));
   console.log(`\n[A/B] 条目 ${item}（松散 + ${hasPkg ? "包" : "无包"}）`);
 

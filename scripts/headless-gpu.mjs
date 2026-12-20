@@ -43,6 +43,19 @@ const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),
 /** 进程内所有活跃 session：进程退出时也要把浏览器带走，别留孤儿。 */
 const liveSessions = new Set();
 
+// 同时执行的 CLI 和 MCP 验证各自拥有浏览器。目录名末尾是启动者 PID，
+// 进程尚在时也保护正在创建、浏览器还没开始使用的目录。
+function activeProfile(name) {
+  const pid = Number(/-(\d+)$/.exec(name)?.[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
 /** 已被 launchd 收养、无人可管的常驻 GPU 进程：先清场再干活。 */
 export function sweepOrphans({ quiet = false } = {}) {
   const killed = [];
@@ -54,7 +67,7 @@ export function sweepOrphans({ quiet = false } = {}) {
     if (!Number.isFinite(pid) || pid === process.pid) continue;
     // 只认真正把我们的目录当 user-data-dir 的浏览器进程，别误伤刚好提到这个路径的 shell
     const m = line.match(new RegExp(`--user-data-dir=${PROFILE_DIR_ROOT}/([^\\s/]+)`));
-    if (!m) continue;
+    if (!m || activeProfile(m[1])) continue;
     try {
       process.kill(pid, "SIGKILL");
       killed.push(pid);
@@ -74,7 +87,7 @@ export function sweepOrphans({ quiet = false } = {}) {
   const removed = [];
   if (fs.existsSync(PROFILE_DIR_ROOT)) {
     for (const name of fs.readdirSync(PROFILE_DIR_ROOT)) {
-      if (owner.has(name)) continue;
+      if (owner.has(name) || activeProfile(name)) continue;
       try {
         fs.rmSync(path.join(PROFILE_DIR_ROOT, name), { recursive: true, force: true });
         removed.push(name);

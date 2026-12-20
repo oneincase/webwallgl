@@ -38,7 +38,10 @@ article-promo.md
 # agent
 .v2c/
 .video_agent/
-.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/webwallgl/
 .v2c/
 .zcode/
 docs/

@@ -417,7 +417,14 @@ export function update(value) {
   const ids = fs.existsSync(LIB) ? fs.readdirSync(LIB).filter((d) => fs.existsSync(join(LIB, d, "scene.pkg"))) : [];
   let colorTotal = 0;
   let colorOk = 0;
-  let colorDynamic = 0;
+  const cycle = evalObjectScript("export function update(){return WEColor.hsv2rgb({x:engine.runtime/3,y:1,z:1});}", null, { userProperties: {} });
+  const colors = [0, 1, 2].map(t => {
+    cycle.engine.runtime = t;
+    const {x,y,z} = cycle.callUpdate({});
+    return [x,y,z].map(v => Math.round(v)).join("");
+  });
+  check(colors.join() === "100,010,001", "色相循环应随时间依次输出红绿蓝");
+  let colorDynamic = 0, timedScripts = 0;
   for (const id of ids) {
     let pkg;
     let raw;
@@ -434,6 +441,7 @@ export function update(value) {
           if (!v || typeof v !== "object" || typeof v.script !== "string") continue;
           if (!/color|颜色/i.test(k)) continue;
           colorTotal++;
+          if (/engine\s*\.\s*runtime|WEColor\s*\.\s*hsv2rgb/.test(v.script)) timedScripts++;
           const sb = evalObjectScript(v.script, v.scriptproperties || null, { userProperties: {} });
           // 「可求值」= 沙箱建起来。属性驱动型脚本（纯 applyUserProperties，无 update，
           // 2847470774 的两个颜色常量正是这种形态）同样合法，只是不进下面的动态判据。
@@ -462,9 +470,9 @@ export function update(value) {
   }
   if (colorTotal > 0) {
     check(colorOk === colorTotal, `效果常量颜色脚本 ${colorTotal} 个，仅 ${colorOk} 个可求值`);
-    // 全部颜色脚本都应随 engine.runtime 变化（WEColor.hsv2rgb 循环色相）。
+    // 只有属性绑定的库不含时间驱动脚本，上面的固定样例始终检查色相循环。
     // 若为 0 说明沙箱缺 WEColor 或 runtime 没推进 —— 正是「整块固定色」的成因。
-    check(colorDynamic > 0, `效果常量颜色脚本无一随时间变化（应有色相循环）`);
+    if (timedScripts) check(colorDynamic > 0, `效果常量颜色脚本无一随时间变化（应有色相循环）`);
   }
 }
 

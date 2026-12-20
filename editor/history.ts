@@ -17,6 +17,7 @@ export type StructCmd = {
   selAfter: LayerId | null;
   /** project.json `general.properties` 前后快照（只在属性声明 / 值变了时才有） */
   propsBefore?: string;
+  audio?: { before: unknown; after: unknown };
   propsAfter?: string;
 };
 /** 多选拖动 / 对齐：几层的属性改动作为一步撤销 */
@@ -159,13 +160,16 @@ export function structCommand(
 ): StructCmd | null {
   if (!doc.scene) return null;
   const before = JSON.stringify(doc.scene.objects ?? []);
+  const audio = () => (doc.project?.general as Record<string, unknown> | undefined)?.supportsaudioprocessing;
+  const audioBefore = audio();
   const propsBefore = propsSnapshot(doc);
   const sel = mutate(doc);
   if (sel === undefined) return null;
   const after = JSON.stringify(doc.scene.objects ?? []);
   const propsAfter = propsSnapshot(doc);
-  if (after === before && propsAfter === propsBefore) return null;
+  if (after === before && propsAfter === propsBefore && audioBefore === audio()) return null;
   const cmd: StructCmd = { kind: "struct", label, before, after, selBefore, selAfter: sel };
+  if (audioBefore !== audio()) cmd.audio = { before: audioBefore, after: audio() };
   if (propsAfter !== propsBefore) Object.assign(cmd, { propsBefore, propsAfter });
   return cmd;
 }

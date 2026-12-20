@@ -8,7 +8,7 @@ export type AddedFile = { name: string; data: Uint8Array; group?: string | strin
 
 export type OverlayAssets = SceneAssets & {
   /** group = 拥有它的模型路径（如 models/editor/x.json）；该模型不再被文档引用时，保存清单里不带它 */
-  put(name: string, data: Uint8Array, group?: string): void;
+  put(name: string, data: Uint8Array, group?: string | string[]): void;
   /**
    * 让 to 也成为 from 名下全部文件的拥有者。写时复制出的新模型仍引用旧副本带来的文件
    *（第二次换贴图时，第一次换上的材质 / 源图挂在旧副本名下），旧副本不再被引用后它们也不能掉出保存清单

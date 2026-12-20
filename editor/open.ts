@@ -44,7 +44,13 @@ function trackReads(entry: string, read: SceneAssets["read"]): SceneAssets {
   };
 }
 
-export type Opened = { doc: EditorDoc; source: Source; assets?: SceneAssets };
+export type Opened = {
+  doc: EditorDoc;
+  source: Source;
+  assets?: SceneAssets;
+  /** Original file hashes and parsed baseline, read only on a proposal import. */
+  reviewBase?: () => Promise<{ sha256: Record<string,string>; project: EditorDoc["project"]; scene: EditorDoc["scene"] }>;
+};
 
 export type LocalFile = { path: string; file: File };
 
@@ -303,7 +309,8 @@ export async function openLocalFiles(input: LocalFile[]): Promise<Opened> {
   };
 
   const projectFile = lookup("project.json");
-  const project = projectFile ? parseJsonBytes(await projectFile.arrayBuffer()) : null;
+  const manifest = projectFile ? await projectFile.arrayBuffer() : null;
+  const project = parseJsonBytes(manifest);
   const declared = declaredFile(project);
   // 没声明 type 但 `file` 指向 html 的目录按 web 归类：与原生 infer_type 的
   // 「index.html → web」同口径，否则这种工程整条打不开
@@ -403,6 +410,17 @@ export async function openLocalFiles(input: LocalFile[]): Promise<Opened> {
     return {
       doc: makeDoc(title, project, await sceneJsonOf(assets), "pkg"),
       source: bytesSource(bytes, project, key),
+      reviewBase: manifest && assets && pkgFile === lookup("scene.pkg") ? async () => {
+        const hash = async (data: ArrayBuffer) =>
+          Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data)), n => n.toString(16).padStart(2, "0")).join("");
+        const sha256: Record<string, string> = { "project.json": await hash(manifest), "scene.pkg": await hash(bytes) };
+        const preview = project?.preview;
+        if (typeof preview === "string" && preview) {
+          const file = lookup(preview);
+          if (file && !/[\\/:]/.test(preview) && /\.(png|webp|jpe?g|gif)$/i.test(preview)) sha256[preview] = await hash(await file.arrayBuffer());
+        }
+        return { sha256, project: parseJsonBytes(manifest), scene: await sceneJsonOf(assets) };
+      } : undefined,
       assets: assets ?? undefined,
     };
   }

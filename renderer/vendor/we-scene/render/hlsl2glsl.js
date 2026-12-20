@@ -1566,6 +1566,10 @@ export function hlsl2glsl(src, stage, combos, includeResolver, siblingSrc) {
   // rewriteCall 的 isDeclaration 会跳过声明形式，故头里的定义不会被改写成
   // 非法的 `float atan(float y, float x)`；改写只作用于调用点，
   // 头里那份定义随之变成无人调用的死代码（GLSL 允许）。
+  // HLSL log10 has scalar and vector forms. Keep an author's own GLSL implementation.
+  if (!/\b(?:float|vec[234])\s+log10\s*\(/.test(code)) {
+    code = rewriteCall(code, 'log10', (arg) => '(log(' + arg + ') * 0.4342944819032518)')
+  }
   code = rewriteCall(code, 'atan2', (inner) => 'atan(' + inner + ')')
   // fmod(x, y)：HLSL 向零截断，GLSL mod 向下取整；两者仅在被除数为负时不同。
   // 全库 6 处实参皆为正（fmod(g_Time, ...)），但仍按语义严格实现，

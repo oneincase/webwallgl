@@ -1930,6 +1930,12 @@ const upEngine = await imp("renderer/vendor/we-scene/scene/user-props.js");
   check(!u.propOf(hd, "k") && hd.scene.objects[0].alpha === undefined, "撤销：属性表与对象一并换回");
   historyMod.restoreObjects(hd, c2.after, c1.propsAfter);
   check(u.propOf(hd, "k")?.value === 0.5 && hd.scene.objects[0].alpha.user === "k", "重做：属性表与对象一并换回");
+  const audioCmd = historyMod.structCommand(hd, "频谱", null, (d) => {
+    d.project.general.supportsaudioprocessing = true;
+    return null;
+  });
+  check(audioCmd?.audio?.before === undefined && audioCmd?.audio?.after === true && audioCmd.propsBefore === undefined,
+    "structCommand：独立记录音频处理声明与未声明状态");
   check(historyMod.propsSnapshot(hd) === json(hd.project.general.properties), "propsSnapshot = general.properties 的 JSON");
 }
 
@@ -2098,7 +2104,7 @@ function fakeMp4(w, h, tail = 0) {
   }
   check(threw, "encodeTexVideo：非 mp4 字节拒绝");
 
-  const wpRoot = path.join(os.homedir(), "Library/Application Support/io.github.oneincase.wallpaperem/wallpapers");
+  const wpRoot = LIB;
   let realChecked = 0;
   for (const id of ["2958411739", "2955378002", "2903412088"]) {
     const pkgPath = path.join(wpRoot, id, "scene.pkg");
@@ -5368,8 +5374,8 @@ section("I. 接线");
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #40：反特性：没有预览/编辑器模式切换）
     check(!/wb-modes|id="act-bench"|href="\.\.\/"/.test(html) && /<button type="button" class="wb-icon-btn" id="ed-help"/.test(html), "工作台没有「预览 / 编辑器」模式切换，帮助按钮在页内打开使用说明");
     check(json(tabsOf("ed-layers")) === json(["layers", "library"]) && json(tabsOf("ed-center")) === json(["viewport", "docs"]) &&
-      json(tabsOf("ed-console")) === json(["console", "perf"]) && json(tabsOf("ed-right")) === json(["inspector", "config"]),
-      `面板标签：左 图层|壁纸库，中 视口|使用说明，底 控制台|性能，右 检视器|壁纸配置（${json([tabsOf("ed-layers"), tabsOf("ed-center"), tabsOf("ed-console"), tabsOf("ed-right")])}）`);
+      json(tabsOf("ed-console")) === json(["console", "perf"]) && json(tabsOf("ed-right")) === json(["inspector", "config", "agent"]),
+      `面板标签：左 图层|壁纸库，中 视口|使用说明，底 控制台|性能，右 检视器|壁纸配置|Agent（${json([tabsOf("ed-layers"), tabsOf("ed-center"), tabsOf("ed-console"), tabsOf("ed-right")])}）`);
     // [task-33 台账 #41 delete] 页面装上了壁纸库 / 使用说明 / 性能 / 壁纸配置 / 渲染设置的控件与样式 —— 用户可见行为已由 headless「AT 段（壁纸库 / 说明 / 性能 / 配置面板）」覆盖，文本断言删除
 
     // 渲染选项从右侧标签搬进视口工具条的弹出菜单：控件 id 一个不少，标签和面板都不再存在
@@ -5504,7 +5510,7 @@ section("I. 接线");
 
   check(/userPlaying = instance\.paused;\s*if \(userPlaying\) instance\.resume\(\);/.test(main) && /function pauseForStepping\(\) \{\s*userPlaying = false;/.test(main), "播放按钮记住用户意图；逐帧 / 拖时间轴会把它清掉");
   check(/<div id="tl-track">\s*<input id="tl-range"[^>]*\/>\s*<div id="tl-keys" aria-hidden="true"><\/div>/.test(html), "时间轴关键帧标记层叠在滑条上");
-  check(/rebaseClock\(t, performance\.now\(\)\);\s*animSeekPending = true;/.test(sm) && /for \(const run of animRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);\s*else run\.ctrl\.advance\(clockDt\);/.test(sm) && /for \(const run of overrideAnimRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);/.test(sm), "引擎 seek：下一帧字段 / 粒子 override 关键帧按绝对时间定位");
+  check(/rebaseClock\(t, performance\.now\(\)\);\s*resetUpscalingHistory = true;\s*animSeekPending = true;/.test(sm) && /for \(const run of animRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);\s*else run\.ctrl\.advance\(clockDt\);/.test(sm) && /for \(const run of overrideAnimRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);/.test(sm), "引擎 seek：下一帧字段 / 粒子 override 关键帧按绝对时间定位");
   const animKeys = [...main.matchAll(/et\(\s*"((?:anim|insp\.anim|log\.anim|log\.key)[\w.]*)"/g)].map((m) => m[1]).concat(kfMod.ANIM_MODES.map((m) => `anim.mode.${m}`));
   const missingAnim = [...new Set(animKeys)].filter((k) => (i18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
   check(animKeys.length > 15 && missingAnim.length === 0, `关键帧文案中英文都有（缺 ${json(missingAnim)}）`);
@@ -6154,7 +6160,7 @@ section("J. 变异红测");
 
   const hiPath = path.join(ROOT, "editor/history.ts");
   const hiSrc = fs.readFileSync(hiPath, "utf8");
-  const mutHi = hiSrc.replace("if (after === before && propsAfter === propsBefore) return null;", "if (after === before) return null;");
+  const mutHi = hiSrc.replace("if (after === before && propsAfter === propsBefore && audioBefore === audio()) return null;", "if (after === before) return null;");
   // TEXT-ONLY-BY-DESIGN（变异锚点守卫：盯的就是源码文本，不能吃预处理文本）
   check(mutHi !== hiSrc, "注入点存在（只改属性表的结构命令）");
   const hm = await loadEditorModule("history", { [hiPath]: mutHi });

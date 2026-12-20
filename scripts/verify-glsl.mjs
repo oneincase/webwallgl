@@ -42,7 +42,11 @@ const HEAD = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
 const FS = (body, globals = "") =>
   `${HEAD}uniform float u_f; uniform vec2 u_v2; uniform vec3 u_v3; uniform vec4 u_v4;\n${globals}\nout vec4 o;\nvoid main() {\n${body}\n}\n`;
 
+const { hlsl2glsl } = await imp("renderer/vendor/we-scene/render/hlsl2glsl.js");
+const logs = hlsl2glsl("void main(){ gl_FragColor = vec4(log10(vec3(2.0)), log10(10.0)); }", "frag", {}, () => "");
+check(!logs.includes("log10(") && glc("frag", logs.startsWith("#version") ? logs : HEAD + logs).length === 0, "log10 标量和向量转译");
 const CASES = [
+  ["pow 向量指数广播", FS("vec3 a = u_f * pow(u_v3 / u_f, u_f); o = vec4(a, 1.0);"), /vec3\(u_f\)/],
   ["vec2 - vec4 → 宽侧截断", FS("vec2 a = u_v2 - (u_f * u_v4); o = vec4(a, 0.0, 1.0);"), /\)\.xy/],
   ["int 字面量 + 向量", FS("float a = (1 + u_v2 * 2.0).x; o = vec4(a);"), /float\(1\)/],
   ["max(int, float)", FS("int k = 1; float a = max(k, u_f); o = vec4(a);"), /max\(float\(k\)/],
@@ -78,10 +82,9 @@ for (const [name, src, expect] of CASES) {
   const r = repairGlsl(ok, (s) => glc("frag", s));
   check(r.ok && r.src === ok && r.fixes === 0, "已能编译的 shader 不应被改写");
 }
-console.log(`单元用例：${CASES.length + 1} 项，失败 ${errors.length}`);
+console.log(`单元用例：${CASES.length + 2} 项，失败 ${errors.length}`);
 
 if (!process.argv.includes("--quick") && fs.existsSync(LIB)) {
-  const { hlsl2glsl } = await imp("renderer/vendor/we-scene/render/hlsl2glsl.js");
   const { WE_SHADER_HEADERS } = await imp("renderer/vendor/we-scene/headers.ts");
   const { WE_BUILTIN_SHADERS } = await imp("renderer/vendor/we-scene/shaders-builtin.ts");
   const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");

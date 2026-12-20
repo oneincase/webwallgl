@@ -1,0 +1,101 @@
+Already up to date
+Done in 144ms using pnpm v11.17.0
+$ npm run typecheck && node scripts/verify-arch.mjs && npm run verify
+
+> webwallgl@3.3.0 typecheck
+> tsc --noEmit
+
+verify-arch：边界完好（53 个引擎模块全部 Node 可加载，依赖方向与契约面无违规）
+
+> webwallgl@3.3.0 verify
+> node scripts/verify-all.mjs
+
+历史样本不完整，共 42 个场景包。运行 pnpm check:corpus 查看缺项。所有检查照常执行。
+
+════════ verify-all 汇总 ════════
+  ✓ verify-wwl           1.1s
+  ✓ verify-wwl-mcp       0.5s
+  ✓ verify-audio         0.3s
+  ✗ verify-camera        0.7s  ← 未通过
+      └   - 2D 人物网格必须仍有深 z（否则 keepZ 的闸门没有意义）实得 [] /   - M12/B7 带 path 的相机对象实测 6（< 48，语料回归）
+  ✗ verify-sprites       1.0s  ← 未通过
+      └   - 带 TEXS 段的贴图数异常偏低: 27（预期 ≥30） /   - spritesheet 图层数异常偏低: 42（预期 ≥45）
+  ✗ verify-props         1.0s  ← 未通过
+      └   ✗ LIGHTING=1 的 genericimage pass 应是 57（2026-10-06 台账），实得 3 /   ✗ LIGHTING 壁纸 2645592994 未扫到（材质路径/combo 解析回退？） /   ✗ LIGHTING 壁纸 2890473419 未扫到（材质路径/combo 解析回退？） /   ✗ LIGHTING 壁纸 2894296965 未扫到（材质路径/combo 解析回退？）
+  ✗ verify-text          1.0s  ← 未通过
+      └   ! 全库 engine.setTimeout/setInterval 语料应 ≥60 段（2026-09-03 实测 76），实得 19 —— 扫描正则或库路径回归 /   ! 含定时器脚本的壁纸应 ≥20 张（实测 26），实得 8 /   ! localStorage 语料扫描仅 5 段（台账 ≈39，解析/收集可能回退） /   ! localStorage 壁纸数仅 3（台账 ≈11）
+  ✓ verify-shaders       2.6s
+  ✓ verify-glsl          5.2s
+  ✓ verify-effects       0.3s
+  ✓ verify-fx-chain-clear 0.0s
+  ✗ verify-defprojects   1.2s  ← 未通过
+      └   - arsenal: 相机路径首帧与静态快照相差 2.70 /   - corsair_collection: 跳过（type=web） /   - corsair_o_tron: 跳过（type=web） /   - demon_core: 相机路径首帧与静态快照相差 1.41
+  ✓ verify-mdl-source    0.5s
+  ✓ verify-diag          0.2s
+  ✓ verify-animation     1.4s
+  ✗ verify-attachments   0.1s  ← 未通过
+      └   ✗ 对照壁纸几乎全部缺席（跳过 7 张），附着点语义未被实测
+  ✓ verify-transform     0.6s
+  ✗ verify-media         0.9s  ← 未通过
+      └   - 全库应至少有 20 处图层自身材质的保留名绑定（5d 语料前提），实得 7 /   - 3151551777 的 models/album.json 应有 1 处材质级 $mediaThumbnail，实得 0
+  ✓ verify-textures      3.7s
+  ✓ verify-bloom         0.0s
+  ✓ verify-cover-peek    0.0s
+  ✗ verify-pointer       0.7s  ← 未通过
+      └   ✗ 未找到任何使用骨骼 API 的脚本（探测有误） /   ✗ 一个外观切换用例都没跑起来（壁纸缺失或脚本探测失效） / ✗ 共 2 处问题
+  ✗ verify-groups        1.7s  ← 未通过
+      └   ✗ 壁纸库样本过少: 42 /   ✗ puppet 样本数异常: 30（预期 ≥100） /   ✗ 「网格越界且有效果」样本异常偏低: 8（预期 ≥40） /   ✗ 壁纸库缺少样本 3264246690
+  ✓ verify-script-hooks  0.4s
+  ✓ verify-web           0.2s
+  ✓ verify-web-cors      0.0s
+  ✓ verify-resolution    0.0s
+  ✓ verify-quality       0.0s
+  ✓ verify-fsr31         0.0s
+  ✓ verify-fsr31-budget  0.0s
+  ✓ verify-lz4           0.0s
+  ✗ verify-mdl-sections  0.5s  ← 未通过
+      └   ✗ 语料必须覆盖到 MDAT（附着点表）—— 本轮 0 个，夹具失效 /   ✗ 没有任何模型解析出附着点表（MDAT 定位或解析回归） /   ✗ 骨架里一个非空骨名都没有（布局错位：读到的名字其实是 JSON 字段） /   ✗ 语料里没有多子网格模型（mesh_count>1）—— 夹具失效，覆盖不到本次缺陷
+  ✗ verify-mdl-write     3.9s  ← 未通过
+      └   ✗ 可表达的语料样本过少（39），夹具失效
+  ✓ verify-mdl-corpus    2.1s
+  ✓ verify-mdl-uniforms  0.0s
+  ✗ verify-blink         0.4s  ← 未通过
+      └   ✗ 语料里应有一批带掩码块的 puppet（实测 1）
+  ✓ verify-mdl-depth     0.0s
+  ✓ verify-quality-auto  0.0s
+  ✓ verify-bake          0.0s
+  ✓ verify-occlusion     0.1s
+  ✓ verify-dist-layout   2.0s
+  ✓ verify-lifecycle     0.2s
+  ✓ verify-fog           0.0s
+  ✓ verify-noise         0.0s
+  ✓ verify-rng           1.3s
+  ✓ verify-mat           0.6s
+  ✓ verify-link          0.0s
+  ✓ verify-hlsl-macro    0.0s
+  ✓ verify-sandbox       0.1s
+  ✓ verify-sandbox-params 0.0s
+  ✓ verify-web-capture   0.0s
+  ✓ verify-native-state  0.0s
+  ✓ verify-tex-constants 0.1s
+  ✓ verify-light-constants 0.0s
+  ✓ verify-particle-constants 0.1s
+  ✓ verify-scenescript-constants 0.0s
+  ✓ verify-fade-in       0.1s
+  ✓ verify-camera-constants 0.0s
+  ✓ verify-loose         0.2s
+  ✗ verify-editor        7.5s  ← 未通过
+      └ ✗ 21 处问题（通过 2538） /   ✗ 语料：1 张夹具壁纸的 puppet 表 / 树上模型层与 parseMDL 参照一致（不符 []） /   ✗ 语料：0 个图层的 attachedWorld ≡ 引擎 parseScene + applyAttachmentBindOrigins（绑定姿势）；0 个挂件「解绑 → 世界不变 → 重绑 → 局部 origin 复原」往返 0 个（不符 []） /   ✗ 语料：0 条动画层 getAnimLayers ≡ 引擎
+  ✗ verify-editor-model  4.2s  ← 未通过
+      └ ✗ 6 处问题 /   ✗ RESID-1a 语料：无动画 + 引擎能解析出尾表姿势的模型 0 个（≥5） /   ✗ RESID-1c 其中尾表长于 14+84N 的 0 个 ⇒ 必须用引擎同款定位，硬算 14+84N 会错 /   ✗ RESID-2 没有可用的「无动画姿势」夹具
+  ✓ verify-draft         0.2s
+  ✓ verify-plugin-kernel 0.1s
+  ✓ verify-we-export     0.4s
+  ✓ verify-plugins       2.6s
+  ✓ verify-plugin-perms  0.5s
+  ✓ verify-bundle-hygiene 0.1s
+  ✓ verify-instance-textures 0.4s
+  ✓ verify-text-script   0.3s
+
+稳定集：55 通过 / 0 基线已知失败 / 14 未通过
+[ELIFECYCLE] Command failed with exit code 1.

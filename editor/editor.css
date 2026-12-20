@@ -3169,3 +3169,26 @@ dialog.studio {width:min(860px,92vw);height:min(720px,88vh);background:#20232b;c
 .studio .studio-code .cm-tooltip{color:#16202c;background:#e3eaf1;padding:3px}
 .studio .studio-code .cm-activeLine{background:#ffffff0c}
 .studio pre{white-space:pre-wrap}
+
+/* Agent review lives in the workbench, never in the wallpaper. */
+#ed-agent {
+  padding: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+#ed-agent h3 { font-size: 14px; margin: 0; }
+#ed-agent p { margin: 8px 0 14px; }
+#ed-agent .agent-note, #ed-agent code { color: var(--wb-fg-dim); font-size: var(--wb-font-sm); }
+#ed-agent .agent-error { color: var(--wb-danger); }
+#ed-agent .agent-intent { border-left: 2px solid var(--wb-accent); padding-left: 10px; }
+#ed-agent .agent-change {
+  padding: 10px;
+  margin: 8px 0;
+  border-radius: var(--wb-radius);
+  border: 1px solid var(--wb-line);
+  background: var(--wb-bg-2);
+}
+#ed-agent code { margin-left: 8px; }
+#ed-agent .agent-value { font-size: 17px; font-variant-numeric: tabular-nums; margin: 3px 0; }
+#ed-agent .agent-value strong { color: var(--wb-accent); }
+#ed-agent .agent-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }

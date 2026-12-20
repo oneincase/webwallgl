@@ -61,6 +61,7 @@ import { FIF, decodeMipLevel, parseTex } from "../renderer/src/api/core";
 import { getLang, onChangeLang, setLang, t, type Lang } from "../bench/i18n";
 import { DOC_KINDS, renderDocs, type DocKind } from "../bench/docs";
 import { applyPlatformClasses } from "../shared/workbench/platform";
+import { agentReview } from "./ui/agent-review";
 import { initTabs } from "../shared/workbench/tabs";
 import { load, save } from "../shared/workbench/storage";
 import { libraryKindOf, mountLibraryPanel } from "./ui/library-panel";
@@ -1192,6 +1193,7 @@ async function openWith(name: string, load: () => Promise<Opened>, opts: OpenOpt
   resetHistory();
   opts.after?.();
   void detectPuppets();
+  reviewPanel.reset();
   if (doc.type === "scene" && !doc.scene) log(et("log.noScene"), "warn");
   emptyEl.hidden = true;
   syncDocTitle();
@@ -2864,6 +2866,7 @@ function applyPatch(id: number | string, patch: Patch, record = true): Promise<v
 
 function markDirty() {
   scheduleAutosave();
+  reviewPanel.changed();
   if (dirty) return;
   dirty = true;
   syncDocTitle();
@@ -3225,6 +3228,12 @@ function undoRedo(dir: "undo" | "redo") {
     // 顺序要紧 —— 重挂才会拿换回去的字节重新解析 pass 链（effects-parse.js:163-264），
     // 反过来则是「先按新结构挂上、再改字节」，这一帧的引擎状态与文档不符。
     const snaps = fxFileJournal.get(cmd);
+    if (cmd.audio && doc?.project) {
+      const general = (doc.project.general ??= {}) as Record<string, unknown>;
+      const value = dir === "undo" ? cmd.audio.before : cmd.audio.after;
+      if (value === undefined) delete general.supportsaudioprocessing;
+      else general.supportsaudioprocessing = value;
+    }
     if (snaps) for (const f of snaps) applyFxBytes(f.path, dir === "undo" ? f.before : f.after);
     restoreObjects(
       dir === "undo" ? cmd.before : cmd.after,
@@ -4183,6 +4192,40 @@ const panelTabs = {
   }),
   right: initTabs($("#ed-right"), { storageKey: "we-editor-tab-right" }),
 };
+const reviewPanel = agentReview($("#ed-agent"), {
+  current: () => current,
+  hasAssetEdits: () => {
+    if (!overlay?.added().length) return false;
+    const active = new Set(overlay.list());
+    return overlay.added().some(f => active.has(f.name));
+  },
+  locked: isLocked,
+  hasDirectory: () => !!projectDir,
+  async openCopy(files) {
+    if (current) return;
+    const opened = await openLocalFiles(files);
+    if (!opened.reviewBase || opened.doc.type !== "scene") throw new Error(et("agent.needProject"));
+    if (current) return;
+    await openWith(opened.doc.title, async () => opened, {
+      origin: { kind: "local" },
+      after: () => {
+        releaseProject();
+        scriptsAllowed = false;
+      },
+    });
+  },
+  apply({ project, scene, sceneChanged, files, diff }) {
+    structEdit(et("agent.history", { n: diff.length }), (d) => {
+      d.project = project;
+      if (sceneChanged && d.scene) {
+        for (const f of files) overlay!.put(f.name, f.data, f.group);
+        d.scene.objects = scene.objects;
+      }
+      return selectedId;
+    });
+  },
+});
+
 // initTabs 的首次 select 不触发 onChange，这里补一次，面板工具条才不会错档显示
 syncPanelTools($("#ed-layers"), panelTabs.left.current());
 

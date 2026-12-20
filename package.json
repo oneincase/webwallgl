@@ -16,6 +16,24 @@
   "description": "WebWallGL —— 浏览器端 WE 场景壁纸渲染库（npm / CDN）与独立预览",
   "scripts": {
     "dev": "vite",
+    "wwl": "node tools/wwl/cli.mjs",
+    "check:corpus": "node scripts/check-corpus.mjs",
+    "check:wallpaper": "node scripts/check-wallpaper.mjs",
+    "check:wallpaper:render": "node scripts/check-wallpaper.mjs --render",
+    "wwl:mcp": "node tools/wwl/mcp.mjs",
+    "verify:agent:finale": "node scripts/verify-agent-finale.mjs",
+    "create:agent:finale": "node scripts/create-agent-finale-rigged.mjs && node wallpaper-design/agent-finale/build-preview.mjs",
+    "verify:wwl:recommend": "node scripts/verify-wwl-recommend.mjs",
+    "verify:wwl:graph": "node scripts/verify-wwl-graph.mjs",
+    "verify:wwl:effects": "node scripts/verify-wwl-effects.mjs",
+    "verify:wwl:layout": "node scripts/verify-wwl-layout.mjs",
+    "verify:wwl:audit": "node scripts/verify-wwl-preview.mjs && node scripts/verify-wwl-audit.mjs",
+    "verify:wwl:motion": "node scripts/verify-wwl-motion.mjs && node wallpaper-design/agent-motion/verify-preview.mjs",
+    "verify:wwl:assets": "node scripts/verify-wwl-assets.mjs",
+    "verify:wwl:preview": "node scripts/verify-wwl-preview.mjs && node scripts/verify-wwl-mcp-render.mjs",
+    "verify:wwl:mcp": "node scripts/verify-wwl-mcp.mjs",
+    "verify:wwl:editor": "node scripts/verify-wwl-editor.mjs",
+    "verify:wwl": "node scripts/verify-wwl.mjs",
     "desktop": "node scripts/desktop.mjs",
     "build": "tsc --noEmit && vite build",
     "build:app": "npm run build && node scripts/build-app.mjs",
@@ -86,7 +104,9 @@
     "publish:diff": "node scripts/publish-renderer.mjs diff"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@types/node": "^26.4.0",
+    "ag-psd": "34.2.8",
     "electron": "^44.5.1",
     "electron-builder": "^26.15.3",
     "esbuild": "^0.28.2",
@@ -99,6 +119,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.3",
     "codemirror": "^6.0.2",
+    "fast-png": "6.4.0",
     "mediabunny": "^1.56.0"
   }
 }

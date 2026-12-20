@@ -295,11 +295,11 @@ function keyIn(host: Record<string, unknown>, def: ScriptHook, params: Record<st
   if ("literal" in def.key) return def.key.literal;
   const want = params[def.key.wildcard];
   if (!want) return null;
+  // A material may expose Stage and stage at once. Preserve the exact slot on round trips.
+  if (Object.prototype.hasOwnProperty.call(host, want)) return want;
   if (def.keyPolicy === "insensitive") {
     const lower = want.toLowerCase();
     for (const k of Object.keys(host)) if (k.toLowerCase() === lower) return k;
-  } else if (Object.prototype.hasOwnProperty.call(host, want)) {
-    return want;
   }
   return create && def.createKey ? want : null;
 }

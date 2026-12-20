@@ -669,9 +669,10 @@ const { check, errors } = createChecker();
   check(/else if \(instUtName\) \{\s*pendingInstanceMedia\.push/.test(smSrc),
     "实例层绑不到保留纹理时必须登记 pendingInstanceMedia");
   // 两个触发点：texJobs 完成（壁纸自带封面等）与真实封面上传进表（系统实况）。
-  // 3.1 渐显在 await 与补绑之间插进了「停预览循环 + opacity 拉满」的 handover（约
-  // 200 字符），窗口跟着切口搬到 400 —— 语义不变：**贴图落地后第一件事**仍是补绑。
-  check(/await Promise\.all\(texJobs(?:Settled)?\);[\s\S]{0,400}bindPendingInstanceMedia\(\)/.test(smSrc),
+  // 预热和渐显会改变代码长度，按加载完成与烘焙之间的调用顺序检查。
+  const loaded = smSrc.indexOf("await Promise.all(texJobsSettled);");
+  const bind = smSrc.indexOf("bindPendingInstanceMedia();", loaded);
+  check(loaded >= 0 && bind > loaded && bind < smSrc.indexOf("if (bakeEnabled)", loaded),
     "texJobs 完成后必须补绑一次 pending 实例层");
   const uploadIdx5c = smSrc.indexOf("const uploadThumbnailBitmap");
   check(uploadIdx5c >= 0 &&

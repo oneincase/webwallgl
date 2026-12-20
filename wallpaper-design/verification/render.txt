@@ -1,0 +1,246 @@
+Already up to date
+Done in 250ms using pnpm v11.17.0
+$ node scripts/check-wallpaper.mjs --render
+▶ wwl
+wwl init / inspect / propose / verify passed
+▶ wwl-mcp
+wwl MCP stdio passed (scope, CLI parity, retry, source and draft conflicts)
+▶ wwl-assets
+MCP assets passed
+▶ wwl-preview
+Tint moved from protected region to target and rechecked [ 0, 4617 ]
+Generic previews passed: source, three viewport crops, disabled script, draft, source unchanged
+▶ wwl-mcp-render
+MCP PNG round trip passed 1280x720-miss.png 18
+P4 preview and export passed agent-p4/character { width: 1280, height: 800 }
+P4 preview and export passed agent-p4/flat/draft { width: 1280, height: 720 }
+▶ wwl-editor
+wwl editor passed (mask preview, discard, accept, undo/redo, conflict)
+▶ wwl-effects
+[
+  [ '猫头', 0, 0, undefined ],
+  [ '猫头', 1, 0, undefined ],
+  [ '猫头', 2, 0, undefined ],
+  [ '猫头', 3, 0, undefined ],
+  [ '水光', 0, 595, undefined ],
+  [ '水光', 1, 542, undefined ],
+  [ '水光', 2, 744, undefined ],
+  [ '水光', 3, 673, undefined ],
+  [ '云层', 0, 51, undefined ],
+  [ '云层', 1, 58, undefined ],
+  [ '云层', 2, 67, undefined ],
+  [ '云层', 3, 66, undefined ]
+] [ { level: 'warn', message: 'scripts disabled: skipped 10' } ]
+Audio response { low: 470, high: 0 }
+Atmosphere verified {
+  'project.json': 'eaf765aa4324b2350d7afeed09a1f79ab1b839cd8de31ac96ff08f0a006b8958',
+  'scene.pkg': 'c162522f858f727e3326e2bb1a49cca10461f5f56bd6ba4dfa80cbd39a375baa'
+}
+▶ wwl-layout
+Before [
+  {
+    status: 'fail',
+    code: 'PROTECTED_CHANGE',
+    name: '猫头',
+    expect: 'unchanged',
+    rect: [ 805, 353, 295, 195 ],
+    box: [ 616, 270, 226, 149 ],
+    reference: 'source',
+    limit: 4,
+    frame: 0,
+    count: 4475,
+    bounds: [ 616, 319, 221, 84 ]
+  }
+]
+After [
+  [ 'cover', 0, 10201, undefined ],
+  [ 'cover', 1, 12769, undefined ],
+  [ 'cover', 2, 22800, undefined ],
+  [ 'track', 0, 5887, undefined ],
+  [ 'track', 1, 7514, undefined ],
+  [ 'track', 2, 12959, undefined ],
+  [ 'time', 0, 2711, undefined ],
+  [ 'time', 1, 3213, undefined ],
+  [ 'time', 2, 4990, undefined ],
+  [ 'calendar', 0, 1814, undefined ],
+  [ 'calendar', 1, 2028, undefined ],
+  [ 'calendar', 2, 3636, undefined ],
+  [ 'spectrum', 0, 11308, undefined ],
+  [ 'spectrum', 1, 13972, undefined ],
+  [ 'spectrum', 2, 25053, undefined ],
+  [ '猫头', 0, 0, undefined ],
+  [ '猫头', 1, 0, undefined ],
+  [ '猫头', 2, 0, undefined ]
+]
+MCP layout and native export passed {
+  'project.json': '19f00d91d68606bc33cb63058d8880cf9699129502036790a15cd95979b35773',
+  'scene.pkg': '20df5b1e234fba852f49655484c5fd83bd6aad81a06adec8782c6c751bf4b1bd'
+}
+▶ wwl-graph
+[] [
+  [ '太阳中央', 0, 8, undefined ],
+  [ '太阳中央', 1, 8, undefined ],
+  [ '太阳中央', 2, 2, undefined ],
+  [ '太阳中央', 3, 2, undefined ],
+  [ '光轨', 1, 72768, undefined ],
+  [ '光轨', 3, 89847, undefined ],
+  [ '楼顶', 1, 7433, undefined ],
+  [ '楼顶', 3, 8951, undefined ],
+  [ '光束', 0, 37122, undefined ],
+  [ '光束', 1, 36930, undefined ],
+  [ '光束', 2, 45703, undefined ],
+  [ '光束', 3, 45434, undefined ]
+]
+{ low: 432856, high: 0 }
+Matched path changes [ 0, 0, 0, 0 ]
+Isolated wwlchain1n0 314565
+Isolated wwlchain1n1 74461
+Isolated wwlchain1n2 5911
+Isolated wwlchain1n3 304457
+Isolated wwlchain1n4 21441
+Isolated wwlchain1n5 78830
+Shader chain passed {
+  'project.json': '57ee1c65f14fe6f09564fa6007a61ab7eb0496da0a883e7b7cdf15115a61d364',
+  'scene.pkg': '5788599e6879cc62a6b8ad8aa56d50a013f139581d4a8f64218be70b1247b826'
+}
+▶ wwl-recommend
+neon pulse [
+  [
+    'ambient',
+    {
+      changed: 14102,
+      motion: 13481,
+      activeMotion: 13481,
+      clipped: 0,
+      leaks: 0,
+      meanDelta: 0.22154,
+      pixels: 518400,
+      scores: [Object],
+      issues: [],
+      score: 67.17775
+    }
+  ],
+  [
+    'pulse',
+    {
+      changed: 207150,
+      motion: 117289,
+      activeMotion: 117283,
+      clipped: 0,
+      leaks: 0,
+      meanDelta: 8.58774,
+      pixels: 518400,
+      scores: [Object],
+      issues: [],
+      score: 85.49261
+    }
+  ],
+  [
+    'beams',
+    {
+      changed: 156276,
+      motion: 1732,
+      activeMotion: 1732,
+      clipped: 0,
+      leaks: 0,
+      meanDelta: 4.89607,
+      pixels: 518400,
+      scores: [Object],
+      issues: [],
+      score: 61.78496
+    }
+  ]
+]
+coast drift [
+  [
+    'ambient',
+    {
+      changed: 4043,
+      motion: 4016,
+      activeMotion: 4016,
+      clipped: 0,
+      leaks: 0,
+      meanDelta: 0.1112,
+      pixels: 518400,
+      scores: [Object],
+      issues: [],
+      score: 71.73441
+    }
+  ],
+  [
+    'drift',
+    {
+      changed: 5209,
+      motion: 5022,
+      activeMotion: 4966,
+      clipped: 1,
+      leaks: 0,
+      meanDelta: 0.31556,
+      pixels: 518400,
+      scores: [Object],
+      issues: [],
+      score: 74.26809
+    }
+  ],
+  [
+    'beams',
+    {
+      changed: 23400,
+      motion: 42,
+      activeMotion: 42,
+      clipped: 0,
+      leaks: 0,
+      meanDelta: 1.00407,
+      pixels: 518400,
+      scores: [Object],
+      issues: [],
+      score: 61.08187
+    }
+  ]
+]
+▶ wwl-motion
+Motion at [ 0, 2, 3.6, 6 ] [
+  { tail: 0, bell: 0, total: 0 },
+  { tail: 11061, bell: 1038, total: 12115 },
+  { tail: 9196, bell: 1700, total: 11100 },
+  { tail: 0, bell: 0, total: 0 }
+]
+Fixed camera and native animation export passed
+▶ wwl-audit
+layout fail [ [ 2, '猫尾', 'REGION_CLIPPED', [ 0, 0, 0, 84 ] ] ]
+retry pass []
+motion pass [ [ 1, '猫尾摆动', 'motion', 8901 ], [ 2, '风铃纸签', 'motion', 2024 ] ]
+negative fail [
+  [ 1, '反例：猫尾静止', 'REGION_DRIFT', 8901 ],
+  [ 1, '反例：木廊移动', 'NO_VISIBLE_CHANGE', 0 ],
+  [ 1, '反例：两秒复位', 'LOOP_MISMATCH', 8901 ]
+]
+▶ agent-finale
+finale passed { objects: 13, effects: 7, properties: 23, frames: 3 }
+models/welcome.mdl 2017 0.55352
+models/welcome_lids.mdl 2017 0.55352
+models/swim.mdl 3010 0.35085
+models/swim_lids.mdl 3010 0.35085
+models/welcome_half.mdl 2017 0.55352
+bubble highlights and motion 1301 1164
+pose 0 face vs empty 17.828518518518518 75.58259259259259
+pose 1 face vs empty 16.98814814814815 76.01814814814814
+pose 0 face vs empty 17.828518518518518 75.58259259259259
+pose 1 face vs empty 16.98814814814815 76.01814814814814
+pose 0 face vs empty 17.828518518518518 75.58259259259259
+pose 1 face vs empty 16.98814814814815 76.01814814814814
+pose 1 face vs empty 16.98814814814815 76.01814814814814
+pose 0 face vs empty 17.828518518518518 75.58259259259259
+blink changed channels 2117
+iris pairs [ '80,78', '22,58', '0,0' ]
+blink changed channels 743
+fin changed 40789
+fin changed 22639
+clock glow 16072
+reef and palace 35510 61919
+surface movement 49481
+fish movement 14357
+orbit 0 118815 131507
+orbit 1 157734 182259
+fallback passed
+壁纸检查通过 13 / 13

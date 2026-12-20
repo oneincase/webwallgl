@@ -22,10 +22,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ROOT, LIB as DEFAULT_LIB, imp } from "./lib/verify-kit.mjs";
 
-/** puppet：有动画 / 有附着点 / 16 个模型 14 个附着点 / 含 MDLV0019 / MDLV0016 */
-export const PUPPET_FIXTURES = ["3444535389", "3465215190", "3463520581", "3238423642", "2952574984"];
-/** 真 3D：天空盒 + 恒星（单网格 LIGHTING）、多子网格 */
-export const MESH_FIXTURES = ["3509243656", "3477054430"];
+import { PUPPET_FIXTURES, MESH_FIXTURES } from "./lib/corpus.mjs";
+export { PUPPET_FIXTURES, MESH_FIXTURES };
 /**
  * 引擎合理跳过、仍留作普通图层的模型对象（壁纸 → 对象 id）。不在表里的跳过一律算缺陷：
  * 3465215190 #2480 曾因材质槽 0 是 $mediaThumbnail、封面未到就不写占位贴图而被误跳过。

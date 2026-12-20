@@ -4,126 +4,142 @@
 
 # WebWallGL
 
-**在浏览器里播放 Wallpaper Engine 壁纸，用可视化编辑器制作自己的动态场景。**
+**在浏览器中播放 Wallpaper Engine 壁纸，并用可视化编辑器制作动态场景。**
 
 [![npm](https://img.shields.io/npm/v/webwallgl?color=4263eb&label=webwallgl)](https://www.npmjs.com/package/webwallgl)
 [![Desktop](https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows%20%7C%20Linux-334155)](https://github.com/oneincase/webwallgl/releases)
 [![License](https://img.shields.io/badge/license-MIT-16866a)](https://github.com/oneincase/webwallgl/blob/main/LICENSE)
 
-简体中文 · [English](https://github.com/oneincase/webwallgl/blob/main/README.en.md)
+简体中文 · [English](README.en.md)
 
-[下载桌面版](https://github.com/oneincase/webwallgl/releases) · [制作壁纸](#制作壁纸) · [嵌入网页](#嵌入网页) · [参与开发](#参与开发) · [反馈问题](https://github.com/oneincase/webwallgl/issues)
+[下载桌面版](https://github.com/oneincase/webwallgl/releases) · [制作壁纸](#制作壁纸) · [嵌入网页](#嵌入网页) · [Agent 与 MCP](#agent-与-mcp) · [参与开发](#参与开发)
 
 </div>
 
-![WebWallGL 动画工作区，左侧为图层树，中间预览 Afterglow 场景，右侧调整缩放动画，下方编辑多轨关键帧](https://raw.githubusercontent.com/oneincase/webwallgl/main/.github/assets/editor-zh.jpg)
+![WebWallGL 编辑器工作区](https://raw.githubusercontent.com/oneincase/webwallgl/main/.github/assets/editor-zh.jpg)
 
-WebWallGL 提供一个 **WebGL2 播放库**和一个**场景编辑器**。播放库支持场景、网页和视频壁纸，可嵌入网页、WebView 或桌面应用。编辑器能打开 `scene.pkg` 和松散工程目录，也能从一张图片开始制作壁纸。
+WebWallGL 提供 WebGL2 播放库、壁纸编辑器、桌面工作台和 Agent 制作工具。它可以打开 scene.pkg 或松散工程目录，也可以从一张原画开始拆图、排版、添加动画和导出 Wallpaper Engine 场景。
 
 ## 快速开始
 
-| 我想做什么 | 从这里开始 |
+| 目标 | 命令或入口 |
 | --- | --- |
-| 直接使用工作台 | 从 [Releases](https://github.com/oneincase/webwallgl/releases) 下载 macOS、Windows 或 Linux 安装包 |
-| 在浏览器里试用 | 已安装 Node.js 时运行 `npx webwallgl-app --web` |
-| 给网站或应用添加动态背景 | 安装 [`webwallgl`](https://www.npmjs.com/package/webwallgl)，查看[接入示例](#嵌入网页) |
-| 开发编辑器插件 | 从 [7 个示例插件](https://github.com/oneincase/webwallgl/tree/main/examples/plugins) 中选择模板 |
+| 下载桌面版 | 从 [Releases](https://github.com/oneincase/webwallgl/releases) 下载对应系统版本 |
+| 浏览器启动工作台 | npx webwallgl-app --web |
+| 使用本地壁纸库 | npx webwallgl-app --web --library "/path/to/wallpapers" |
+| 安装播放器 | npm install webwallgl |
+| 从原画制作壁纸 | node tools/wwl/cli.mjs decompose artwork.png --out ./split --psd |
 
-本地服务默认打开 <http://127.0.0.1:1431/editor/>。要加载已有壁纸库，运行 `npx webwallgl-app --web --library "/path/to/wallpapers"`。省略 `--web` 可启动桌面窗口。
+本地开发服务默认地址为 http://127.0.0.1:1430/editor/。桌面工作台的 Web 模式默认使用 1431 端口。
 
 ## 制作壁纸
 
-试着复现上图的飘雪场景。准备一张自己的风景图即可。
+编辑器支持图层树、变换、关键帧、贝塞尔曲线、粒子、遮罩、Shader、音频响应、用户属性、模型和骨骼动画。
 
-1. **新建场景**。选择「新建 → 以图片为背景」，再通过图层面板添加文字。
-2. **添加动态效果**。选中文字层，打开「工作室 → 动态化 → 冬日飘雪」。文字会获得循环缩放动画，雪花会出现在独立的粒子层。
-3. **调整节奏**。切换到「动画」工作空间，在「多轨」中移动关键帧。点击轨道名，拖动曲线手柄调整缓动。
-4. **检查并导出**。在「工作室 → 发布检查」查看兼容性问题，再导出 `scene.pkg`。需要继续协作时，可以导出松散工程 ZIP。
+1. 选择「新建 → 以图片为背景」，或使用 wwl decompose 拆分原画。
+2. 在图层面板中添加文字、粒子、环境效果和交互。
+3. 在动画工作区调整关键帧、曲线、骨骼和木偶动作。
+4. 使用发布检查确认资源、脚本和属性，再导出 scene.pkg 或松散工程。
 
-> 新工程默认保存在当前浏览器。清除站点数据会删除本地工程和版本快照。请将重要工程另存到本机目录或导出备份。从壁纸库打开的原文件保持不变。
+~~~bash
+pnpm install --frozen-lockfile
+pnpm dev
+# 打开 http://localhost:1430/editor/
+~~~
 
-| 工作流 | 主要能力 |
-| --- | --- |
-| 场景与动画 | 多选变换、吸附与安全区、模型导入、骨骼与操控变形、多轨时间轴、贝塞尔曲线 |
-| 效果与粒子 | 多通道着色器、局部遮罩、粒子发射区、颜色与速度、音频响应 |
-| 交互与复用 | 用户属性绑定、条件显示、动态组件、SceneScript 编辑与错误定位 |
-| 工程与交付 | 资源引用检查、重复文件检测、版本恢复、帧率监视、PNG 和 MP4 输出 |
+## Agent 与 MCP
 
-[编辑器与工作室指南](https://github.com/oneincase/webwallgl/blob/main/guides/editor.md) · [插件开发指南](https://github.com/oneincase/webwallgl/blob/main/guides/plugins.md)
+项目技能位于 [.agents/skills/webwallgl/SKILL.md](.agents/skills/webwallgl/SKILL.md)，覆盖拆图、PSD、排版、角色木偶、眨眼、骨骼、Shader、粒子、音频响应、鼠标拖尾、时钟、媒体组件、属性绑定、预览、验证和导出。
+
+### CLI
+
+~~~bash
+node tools/wwl/cli.mjs --help
+node tools/wwl/cli.mjs inspect "/path/to/project" --scope all
+node tools/wwl/cli.mjs propose "/path/to/project" proposal.json --out ./draft
+node tools/wwl/cli.mjs verify "/path/to/project" proposal.json --draft ./draft
+~~~
+
+### MCP
+
+~~~bash
+node tools/wwl/mcp.mjs \
+  --project "/absolute/path/to/project" \
+  --drafts "/absolute/path/to/drafts"
+~~~
+
+主要工具包括 wwl_inspect、wwl_init、wwl_decompose、wwl_effects、wwl_layout、wwl_recommend、wwl_pipeline、wwl_propose、wwl_verify、wwl_render 和 wwl_export。推荐先调用 wwl_pipeline 的 analyze，再查看 recommend 或 finalize，最后创建草稿、渲染验收和导出。
+
+详细说明见 [MCP 文档](tools/wwl/README.md)。
+
+## 项目示例
+
+- [深海蓝侍 · 潮汐双偶](wallpaper-design/agent-finale/README.md)
+- [深海蓝侍制作说明](wallpaper-design/agent-finale/README.md)
+- [壁纸验收记录](wallpaper-design/verification/README.md)
+- [编辑器指南](guides/editor.md)
+- [播放器接入指南](guides/player.md)
+- [插件开发指南](guides/plugins.md)
+
+深海成品正式文件位于 wallpaper-design/agent-finale/final-project/。运行 pnpm create:agent:finale 可从源素材重建工程和预览。
 
 ## 嵌入网页
 
-```bash
+~~~bash
 npm install webwallgl
-```
+~~~
 
-在支持 ES 模块的前端工程中，给容器设置明确的高度。将壁纸工程放到站点静态目录，使浏览器可以访问 `/wallpapers/demo/project.json` 和对应的场景资源。
-
-```html
-<div id="wallpaper" style="position: relative; width: 100%; height: 400px"></div>
-
+~~~html
+<div id="wallpaper" style="position:relative;width:100%;height:400px"></div>
 <script type="module">
   import { httpSource, mount } from "webwallgl";
-
-  const player = await mount(document.getElementById("wallpaper"), {
+  const player = await mount(document.querySelector("#wallpaper"), {
     source: httpSource("/wallpapers/demo"),
-    scripts: false,
+    scripts: false
   });
-
-  // 在组件卸载时调用 player.destroy() 释放渲染资源。
+  player.destroy();
 </script>
-```
+~~~
 
-`httpSource` 接收工程目录地址。用户选择本机 `scene.pkg` 时，改用 `fileSource(file)`。示例关闭了场景的 SceneScript，依赖脚本的时钟等内容会停在静态值。只对可信场景启用脚本。网页壁纸有独立的 iframe 策略。
+httpSource 接收松散工程目录地址。可信场景才启用 SceneScript。用户选择本机 scene.pkg 时使用 fileSource(file)。
 
-| 包 | 适用场景 |
+## 验证与构建
+
+~~~bash
+pnpm check                    # 类型、架构和全仓回归
+pnpm check:wallpaper          # CLI、MCP 和素材入口
+pnpm check:wallpaper:render  # 预览、编辑器、动效和深海成品
+pnpm check:corpus             # 检查本机工坊样本覆盖
+pnpm build                    # 构建前端
+pnpm build:lib                # 构建播放器库
+pnpm build:app                # 构建桌面工作台
+~~~
+
+部分全仓检查依赖本机 Wallpaper Engine 工坊样本。样本不足时使用 pnpm check:corpus 查看缺项，壁纸专项检查仍可独立运行。
+
+## 目录说明
+
+| 目录 | 用途 |
 | --- | --- |
-| [`webwallgl`](https://www.npmjs.com/package/webwallgl) | 播放、切换壁纸，更新用户属性 |
-| [`@webwallgl/core`](https://www.npmjs.com/package/@webwallgl/core) | 在 Node.js 或浏览器中解码 `.pkg` 和 `.tex`，计算画面适配，零依赖 |
-| [`@webwallgl/editor`](https://www.npmjs.com/package/@webwallgl/editor) | 构建自己的编辑器，使用场景树、拾取、帧捕获和打包 API。需配套完全相同版本的 `webwallgl` |
-| [`webwallgl-app`](https://www.npmjs.com/package/webwallgl-app) | 从命令行启动桌面工作台或本地服务 |
+| renderer/ | WebGL 播放器、场景解析和渲染引擎 |
+| editor/ | 场景编辑器和工作台界面 |
+| host/、desktop/ | 本地资源服务和桌面入口 |
+| tools/wwl/ | CLI、MCP 和壁纸制作流水线 |
+| shared/ | 编辑器、MCP 和渲染器共用模块 |
+| scripts/ | 构建、验证和示例生成脚本 |
+| examples/ | 插件和播放器示例 |
+| wallpaper-design/ | 壁纸示例、正式成品和验收记录 |
 
-[无打包器接入与 CDN 用法](https://github.com/oneincase/webwallgl/blob/main/guides/player.md) · [播放 API 类型声明](https://github.com/oneincase/webwallgl/blob/main/renderer/src/api/entry.d.ts)
+本地构建输出、调试缓存、工坊素材和桌面安装包不纳入项目源文件，需要时可通过对应命令重新生成。
 
 ## 参与开发
 
-推荐使用与 CI 一致的 Node.js 24 和 [package.json](https://github.com/oneincase/webwallgl/blob/main/package.json) 指定的 pnpm 版本。
+推荐使用 Node.js 24 和锁文件指定的 pnpm 版本。提交前运行 pnpm check，修改渲染器时额外运行 pnpm check:wallpaper:render。
 
-```bash
-git clone https://github.com/oneincase/webwallgl.git
-cd webwallgl
-pnpm install --frozen-lockfile
-pnpm dev
-```
-
-打开 <http://localhost:1430/editor/>，点击标题栏的「?」查看内置说明。开发服务和 `webwallgl-app` 使用不同的默认端口。
-
-| 目录 | 职责 |
-| --- | --- |
-| `renderer/src/api/` | 播放、解码和编辑器的公共接口 |
-| `editor/` · `bench/` | 场景编辑器、工作台界面和内置文档 |
-| `host/` · `desktop/` | 本地资源服务、系统集成和 Electron 桌面入口 |
-| `examples/plugins/` | 效果、粒子、导入器、检视器、命令和导出检查示例 |
-| `scripts/` | 构建、打包和回归验证 |
-
-- **构建**　`pnpm build` 构建站点，`pnpm build:lib` 构建三个库包，`pnpm dist:desktop` 生成当前平台的安装包。
-- **验证**　`pnpm check` 运行类型、架构和回归检查。部分用例需要本机壁纸样本。动画和工作室的浏览器回归分别运行 `pnpm verify:editor:motion` 和 `pnpm verify:editor:studio`。
-- **贡献**　请先阅读 [PR 模板](https://github.com/oneincase/webwallgl/blob/main/.github/PULL_REQUEST_TEMPLATE.md)。报告兼容性问题时请附上系统、浏览器、复现步骤及预期画面，避免上传未获授权的素材。
+请先阅读 [贡献指南](CONTRIBUTING.md) 和 [PR 模板](.github/PULL_REQUEST_TEMPLATE.md)。报告兼容性问题时请附系统、浏览器、复现步骤和预期画面，不要上传未获授权的壁纸素材。
 
 ## 许可与致谢
 
-代码采用 [MIT 许可证](https://github.com/oneincase/webwallgl/blob/main/LICENSE)。壁纸、贴图、音视频及其他素材的版权归各自作者。使用或分发这些素材前，请确认授权范围。
+代码采用 [MIT 许可证](LICENSE)。壁纸、贴图、音视频和其他素材的版权归各自作者。使用或分发素材前请确认授权。
 
-内置磁流体效果 `cuiliuti` 改写自 **Hope麻匪（HopeMafei）** 公开分享的着色器，由 0ran 收录。效果面板、导出工程和源码中均保留署名。
-
-<a id="sponsor"></a>
-<details>
-<summary>支持项目 · Sponsor</summary>
-
-如果 WebWallGL 帮到了你，欢迎请作者喝杯咖啡。
-
-| 微信支付 · WeChat Pay | 支付宝 · Alipay |
-| --- | --- |
-| <img src="https://cdn.jsdelivr.net/gh/oneincase/webwallgl@main/public/imgs/wechat.png" width="180" alt="微信支付"> | <img src="https://cdn.jsdelivr.net/gh/oneincase/webwallgl@main/public/imgs/alipay.png" width="180" alt="支付宝"> |
-
-</details>
+内置磁流体效果 cuiliuti 改写自 **Hope麻匪（HopeMafei）** 公开分享的着色器，由 0ran 收录。效果面板、导出工程和源码中均保留署名。
