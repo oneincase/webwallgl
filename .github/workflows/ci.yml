@@ -1,0 +1,40 @@
+# 确定性核心 CI 门禁：不依赖本地 Steam / WE_LIBRARY 语料，每次 push / PR 必须 100% 通过。
+name: CI Core Gates
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck & Architecture Boundaries
+        run: |
+          pnpm run typecheck
+          node scripts/verify-arch.mjs
+      - name: Deterministic Core Verifiers (no local corpus)
+        run: |
+          pnpm run verify:core
+          pnpm run check:wallpaper
+      - name: Build Site & Library Packages
+        run: |
+          pnpm run build
+          pnpm run build:lib
+      - name: Bundle Budgets & Release Consistency
+        run: |
+          pnpm run verify:budget
+          pnpm run verify:release

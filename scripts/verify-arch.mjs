@@ -20,6 +20,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
+import { readSceneSources } from "./lib/verify-kit.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, "..");
 const VENDOR = path.join(ROOT, "renderer/vendor/we-scene");
@@ -454,9 +456,9 @@ check(
 // `pkg.getEntry(parsedPkg, …)` 都会让那张贴图/模型在松散形态下静默缺席
 // （包形态毫发无损，所以只有拿松散条目 A/B 才看得出）。数值面见 verify-loose。
 {
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene/assets.ts"), "utf8");
   const direct = [...mount.matchAll(/pkg\.getEntry\(parsedPkg/g)].length;
-  check(direct <= 2, `scene-mount 只剩 readAsset 与 assetExists 两处直接 getEntry（实得 ${direct} 处）`);
+  check(direct <= 2, `scene/assets.ts 只剩 readAsset 与 assetExists 两处直接 getEntry（实得 ${direct} 处）`);
   check(
     /sceneDir \? await sceneDir\.read\(name, pkgAbort\.signal\) : pkg\.getEntry\(parsedPkg, name\)/.test(mount),
     "readAsset 必须按形态分流（松散=按名 HTTP、包=零拷贝视图）",
@@ -471,13 +473,13 @@ check(
 // framebuffer 拉伸 → 看起来像没适配。渲染循环必须每帧 syncCanvasSize。
 {
   const shell = fs.readFileSync(path.join(ROOT, "renderer/src/shell.ts"), "utf8");
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const loopSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene/loop.ts"), "utf8");
   const media = fs.readFileSync(path.join(ROOT, "renderer/src/media.ts"), "utf8");
   check(/export function syncCanvasSize/.test(shell), "shell.ts 必须导出 syncCanvasSize（画布 backing store 对齐窗口）");
   // 2026-09-03 库化第 2 步：state 单例 → Runtime 实例（rt 首参），守卫模式随之更新
   check(
-    /^[ \t]*syncCanvasSize\s*\(\s*rt\s*,\s*c\s*,\s*rt\.cfg\s*\)/m.test(mount),
-    "scene-mount 渲染循环必须每帧 syncCanvasSize（窗口改比例后 cover 才跟着裁，否则 CSS 把旧 framebuffer 拉伸）",
+    /^[ \t]*syncCanvasSize\s*\(\s*rt\s*,\s*c\s*,\s*rt\.cfg\s*\)/m.test(loopSrc),
+    "scene/loop.ts 渲染循环必须每帧 syncCanvasSize（窗口改比例后 cover 才跟着裁，否则 CSS 把旧 framebuffer 拉伸）",
   );
   check(
     /^[ \t]*syncCanvasSize\s*\(\s*rt\s*,\s*c\s*,\s*rt\.cfg\s*\)/m.test(media),
@@ -494,7 +496,7 @@ check(
 // 库形态没有 wrap，画布被留下复用 —— 于是「切清晰度后壁纸黑屏且零报错」。
 {
   const apiMount = fs.readFileSync(path.join(ROOT, "renderer/src/api/mount.ts"), "utf8");
-  const sceneMount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sceneAssets = fs.readFileSync(path.join(ROOT, "renderer/src/scene/assets.ts"), "utf8");
   const media = fs.readFileSync(path.join(ROOT, "renderer/src/media.ts"), "utf8");
   // [2026-10 契约变更] 这条规则从「调用方传 reuse=false」升级为「**函数内部建过就换**」：
   // loseContext 异步生效，任何调用方都可能拿着死画布来（不只是 remountCurrent），
@@ -543,7 +545,7 @@ check(
     );
   }
   // 两条 WebGL 装配路径都要打标记，否则 isCanvasContextLost 无从判断
-  for (const [name, src] of [["scene-mount.ts", sceneMount], ["media.ts", media]]) {
+  for (const [name, src] of [["scene/assets.ts", sceneAssets], ["media.ts", media]]) {
     check(
       /setAttribute\(\s*["']data-webwallgl-gl["']\s*,\s*["']1["']\s*\)/.test(src),
       `${name} 创建 WebGL2 上下文后必须打 data-webwallgl-gl 标记（供重挂前检测上下文丢失）`,
@@ -646,7 +648,7 @@ check(
 // 互动声音/视频：startsilent 不得一律 play；getVideoTexture 不得恒 null。
 // 2887099508 一加载就 video play fail AbortError、点耳朵没声音，就是这两处 stub。
 {
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   const textSrc = fs.readFileSync(path.join(VENDOR, "render/text.js"), "utf8");
   check(
     /soundprops\?\.startsilent/.test(mount),
@@ -665,7 +667,7 @@ check(
 // pause/resume/改自定义配置不得整包重挂；大 pkg 不得每入口再拷一份。
 {
   const main = fs.readFileSync(path.join(ROOT, "renderer/src/main.ts"), "utf8");
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   const container = fs.readFileSync(path.join(VENDOR, "pkg/container.js"), "utf8");
   const host = fs.readFileSync(path.join(ROOT, "host/wallpaper-host.ts"), "utf8");
   const resume = (main.match(/  resume\(\) \{[\s\S]*?\n  \w+\(/) || [""])[0];
@@ -857,9 +859,31 @@ check(
   for (const t of ["EditorOverlayMode", "EditorOverlayStats", "EditorLayerAddSpec", "EditorHotAddCheck"]) {
     check(editorApi.includes(t), `M12 新类型 ${t} 必须从 renderer/src/api/editor.ts 出口导出（页面不许 import 深层实现）`);
   }
-  const sceneMountSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const baseSceneFiles = [
+    "renderer/src/scene-mount.ts",
+    "renderer/src/scene/stage-types.ts",
+    "renderer/src/scene/assets.ts",
+    "renderer/src/scene/audio.ts",
+    "renderer/src/scene/textures.ts",
+    "renderer/src/scene/particles.ts",
+    "renderer/src/scene/puppets.ts",
+    "renderer/src/scene/scripts.ts",
+    "renderer/src/scene/loop.ts",
+  ];
+  const editorControlsSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene/editor-controls.ts"), "utf8");
+  for (const rel of baseSceneFiles) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    const badImport =
+      /from\s+["'][^"']*\/editor\//.test(src) ||
+      /from\s+["'][^"']*editor-controls["']/.test(src) ||
+      /^\s*import\s+[^;]*\b(fsr31|video-webcodecs|tex-write)\b/m.test(src);
+    check(
+      !badImport,
+      `M4 隔离：基础场景模块 ${rel} 不得静态导入 editor/* / editor-controls / fsr31 / video-webcodecs / tex-write`,
+    );
+  }
   for (const m of ["setOverlayMode", "getOverlayStats", "canHotAddLayer", "addLayer", "removeLayer", "reorderLayer", "setLayerScript"]) {
-    check(sceneMountSrc.includes(m), `M12 引擎控制面必须实现 ${m}（装配核心 renderer/src/scene-mount.ts）`);
+    check(editorControlsSrc.includes(m), `M12 引擎控制面必须实现 ${m}（renderer/src/scene/editor-controls.ts）`);
   }
 
   // B7（相机路径）：新增的编辑器侧读写面同样必须离线可加载、不碰 DOM；并且**必须复用引擎

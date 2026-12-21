@@ -1,6 +1,6 @@
 {
   "name": "webwallgl",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.17.0",
@@ -97,8 +97,14 @@
     "build:plugin-sdk": "node scripts/build-plugin-sdk.mjs",
     "verify:mdl-write:gpu": "node scripts/verify-mdl-write.mjs --headless",
     "verify": "node scripts/verify-all.mjs",
+    "verify:core": "node scripts/verify-all.mjs --core",
+    "verify:corpus": "node scripts/verify-all.mjs --corpus",
+    "verify:budget": "node scripts/verify-bundle-budget.mjs",
+    "verify:release": "node scripts/verify-release-consistency.mjs",
+    "verify:van-gogh": "node scripts/verify-van-gogh.mjs",
     "verify:all": "node scripts/verify-all.mjs --all",
-    "check": "npm run typecheck && node scripts/verify-arch.mjs && npm run verify",
+    "check": "npm run typecheck && node scripts/verify-arch.mjs && npm run verify:core",
+    "check:core": "npm run typecheck && node scripts/verify-arch.mjs && npm run verify:core && npm run check:wallpaper && npm run verify:release",
     "preview": "vite preview",
     "publish:renderer": "node scripts/publish-renderer.mjs publish",
     "publish:diff": "node scripts/publish-renderer.mjs diff"

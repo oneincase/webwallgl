@@ -59,14 +59,22 @@ function playerAsExternal() {
 
 // ① 播放包 ESM（webwallgl.mjs，npm + bundler 主路径）。唯一清空 dist/lib 的构建。
 const playerEs = base("dist/lib", true, isMediabunny);
+playerEs.build.rollupOptions = {
+  ...playerEs.build.rollupOptions,
+  output: { chunkFileNames: "chunks/[name]-[hash].mjs" },
+};
 playerEs.build.lib = {
   entry: PLAYER_ENTRY,
   formats: ["es"],
   fileName: () => "webwallgl.mjs",
 };
 
-// ② 播放包 UMD（全局变量 WebWallGL，<script> CDN 入口）：依赖全部内联
+// ② 播放包 UMD（全局变量 WebWallGL，<script> CDN 入口）：依赖与懒加载块全部内联
 const playerUmd = base("dist/lib", false);
+playerUmd.build.rollupOptions = {
+  ...playerUmd.build.rollupOptions,
+  output: { inlineDynamicImports: true },
+};
 playerUmd.build.lib = {
   entry: PLAYER_ENTRY,
   name: "WebWallGL",
@@ -85,6 +93,10 @@ core.build.lib = {
 // ④ 编辑器包（@webwallgl/editor）：播放面从 webwallgl re-export，自身只含编辑器实现
 const editor = base("dist/lib-editor", true, isMediabunny);
 editor.plugins = [playerAsExternal(), ...editor.plugins];
+editor.build.rollupOptions = {
+  ...editor.build.rollupOptions,
+  output: { chunkFileNames: "chunks/[name]-[hash].mjs" },
+};
 editor.build.lib = {
   entry: entry("editor.ts"),
   formats: ["es"],

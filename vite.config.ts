@@ -59,6 +59,53 @@ export default defineConfig({
         renderer: here("renderer/index.html"),
         editor: here("editor/index.html"),
       },
+      output: {
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, "/");
+          if (norm.includes("/node_modules/@lezer/")) {
+            return "lezer";
+          }
+          if (norm.includes("/node_modules/@codemirror/") || norm.includes("/node_modules/codemirror/")) {
+            return "codemirror";
+          }
+          if (
+            /\/renderer\/vendor\/we-scene\/(?:render\/(?:math|gl-util|gl-registry|animation|camera-path|audio|media|hittest|cursor-dispatch|system-textures|gradient-textures|pattern-textures|storage|text|text-layout|particle-util|particle-shaders|shaders-builtin|hlsl-preprocessor|hlsl2glsl|effects|rng|mdl-math|mdl-parse|mdl-skin)|scene\/(?:parse|user-props|effects)|pkg\/(?:limits|container|texture|tex-codecs|lz4))\.js$/.test(
+              norm,
+            )
+          ) {
+            return "we-vendor-base";
+          }
+          if (
+            /\/renderer\/vendor\/we-scene\/render\/renderer(?:-(?:glsl|fbo|lights|camera|fsr|materials|mesh|shadows))?\.js$/.test(
+              norm,
+            )
+          ) {
+            return "we-render";
+          }
+          if (
+            norm.endsWith("/renderer/vendor/we-scene/render/particles.js") ||
+            norm.endsWith("/renderer/vendor/we-scene/render/particle-textures.js") ||
+            norm.endsWith("/renderer/vendor/we-scene/render/mdl.js")
+          ) {
+            return "we-particles-mdl";
+          }
+          if (
+            (/\/renderer\/src\/scene\/[^/]+\.ts$/.test(norm) && !norm.endsWith("/scene/editor-controls.ts")) ||
+            /\/renderer\/src\/(?:api\/(?:core|index|mount|source|types)|audio-calibrate|bake-cache|bgm-analyser|diag-level|dispatch|fade-in|gpu-probe|gpu-timer|live-system|local-assets|main|media|occlusion|pointer|quality|quality-auto|recover|res-scale|scene-mount|script-host|shell|tex-decode|types|vendor|video-loop|web|webcodecs-support)\.ts$/.test(
+              norm,
+            )
+          ) {
+            return "we-player";
+          }
+          if (norm.endsWith("/editor/i18n.ts")) {
+            return "editor-i18n";
+          }
+          if (norm.includes("/editor/plugins/") || norm.includes("/shared/agent-")) {
+            return "editor-plugins";
+          }
+          return undefined;
+        },
+      },
     },
   },
 });

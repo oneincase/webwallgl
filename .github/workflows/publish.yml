@@ -1,4 +1,4 @@
-# npm 发布：push 无 v 前缀的版本标签（如 2.1.0、2.1.1-beta1）触发。
+# npm 发布：push 无 v 前缀的版本标签（如 3.5.0、3.5.0-beta.1）触发。
 #
 # 库包是三个：webwallgl、@webwallgl/core、@webwallgl/editor（scripts/publish-npm.mjs 按序发布）。
 # 走 npm「可信发布」（Trusted Publishing / OIDC）：npmjs.com 上**每个包**的设置里登记
@@ -9,7 +9,7 @@ name: Publish to npm
 
 on:
   push:
-    tags: ["[0-9]+.[0-9]+.[0-9]+*"] # 2.1.0 / 2.1.1-beta1，无 v 前缀
+    tags: ["[0-9]+.[0-9]+.[0-9]+*"] # 3.5.0 / 3.5.0-beta.1，无 v 前缀
 
 permissions:
   contents: read
@@ -39,7 +39,10 @@ jobs:
             echo "::error::标签 $GITHUB_REF_NAME 与 package.json 版本 $v 不一致 —— 先提交版本号改动再打标签"
             exit 1
           fi
+      - run: pnpm run check:core
+      - run: pnpm run build
       - run: pnpm run build:lib
+      - run: pnpm run verify:budget
       - run: node scripts/publish-npm.mjs --ci
         env:
           npm_config_provenance: true # npmjs 上带「已验证来源」标记

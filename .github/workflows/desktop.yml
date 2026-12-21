@@ -1,7 +1,7 @@
 # 桌面安装包：macOS（dmg/zip，arm64+x64）、Windows（nsis 安装器 x64+arm64、portable x64）、
 # Linux（AppImage/deb arm64+x64、tar.gz x64）。
 #
-# - 推版本标签（与 publish.yml 同规则，如 2.1.0 / 2.1.1-beta1）：三平台构建后发 GitHub Release
+# - 推版本标签（与 publish.yml 同规则，如 3.5.0 / 3.5.0-beta.1）：三平台构建后发 GitHub Release
 #   （标签含 "-" 的标为 prerelease）。
 # - 手动触发（Actions 页 Run workflow）：只构建，产物在本次运行的 Artifacts 里下载。
 #
@@ -50,6 +50,9 @@ jobs:
             echo "::error::标签 $GITHUB_REF_NAME 与 package.json 版本 $v 不一致"
             exit 1
           fi
+      - run: pnpm run typecheck
+      - run: node scripts/verify-arch.mjs
+      - run: pnpm run verify:release
       - run: pnpm run build:app
       - name: 下载 media-bridge（随安装包内置）
         run: node scripts/fetch-media-bridge.mjs --platform ${{ matrix.platform }}

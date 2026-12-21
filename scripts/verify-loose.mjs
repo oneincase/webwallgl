@@ -43,7 +43,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { locateDefaultProjects } from "./lib/default-projects.mjs";
-import { ROOT, LIB, itemDir, imp } from "./lib/verify-kit.mjs";
+import { ROOT, LIB, itemDir, imp, readSceneSources } from "./lib/verify-kit.mjs";
 
 const effMod = await imp("renderer/vendor/we-scene/scene/effects-parse.js");
 const mdlMod = await imp("renderer/vendor/we-scene/render/mdl.js");
@@ -468,7 +468,7 @@ function looseCandidates(root) {
 // C. 接线文本断言
 // ───────────────────────────────────────────────────────────────────────────
 {
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   const getEntryHits = [...mount.matchAll(/pkg\.getEntry\(parsedPkg/g)].length;
   check(getEntryHits <= 2, `装配期只剩 readAsset/assetExists 两处直接 getEntry（实得 ${getEntryHits} 处）`);
   check(
@@ -517,18 +517,56 @@ if (process.argv.includes("--headless")) {
 
 async function runHeadlessAb() {
   const { launchHeadless, instrument } = await imp("scripts/headless-gpu.mjs");
+  const { writePkg } = await imp("renderer/vendor/we-scene/pkg/container.js");
+  const { makeRgbaPng } = await imp("scripts/lib/core-fixtures.mjs");
   const { createServer } = await import("vite");
   const net = await import("node:net");
   const item = process.env.WE_LOOSE_ITEM || "arsenal";
-  const srcDir = defaults && !fs.existsSync(itemDir(item)) ? path.join(defaults, item) : itemDir(item);
+  let srcDir = defaults && !fs.existsSync(itemDir(item)) ? path.join(defaults, item) : itemDir(item);
+  if (!fs.existsSync(srcDir)) {
+    srcDir = path.join(tmpRoot, "synth-loose", item);
+    fs.mkdirSync(path.join(srcDir, "models"), { recursive: true });
+    fs.mkdirSync(path.join(srcDir, "materials"), { recursive: true });
+    fs.writeFileSync(path.join(srcDir, "project.json"), JSON.stringify({ title: item, type: "scene", file: "scene.json" }));
+    fs.writeFileSync(
+      path.join(srcDir, "scene.json"),
+      JSON.stringify({
+        general: { orthogonalprojection: { width: 1280, height: 720 }, clearcolor: "0 0 0" },
+        objects: [
+          { id: 1, name: "bg", image: "models/bg.json", origin: "640 360 0", size: "1280 720", scale: "1 1 1", angles: "0 0 0" },
+          { id: 2, name: "fg", image: "models/fg.json", origin: "640 360 0", size: "320 180", scale: "1 1 1", angles: "0 0 0" },
+        ],
+      }),
+    );
+    fs.writeFileSync(path.join(srcDir, "models/bg.json"), JSON.stringify({ material: "materials/bg.json", width: 64, height: 64 }));
+    fs.writeFileSync(path.join(srcDir, "models/fg.json"), JSON.stringify({ material: "materials/bg.json", width: 64, height: 64 }));
+    fs.writeFileSync(path.join(srcDir, "materials/bg.json"), JSON.stringify({ passes: [{ shader: "genericimage2", textures: ["bg"] }] }));
+    fs.writeFileSync(path.join(srcDir, "materials/bg.png"), makeRgbaPng(16, 16, () => [40, 120, 220, 255]));
+  }
   const hasPkg = fs.existsSync(path.join(srcDir, "scene.pkg"));
-  console.log(`\n[A/B] 条目 ${item}（松散 + ${hasPkg ? "包" : "无包"}）`);
 
   // 临时库：<item> = 完整条目（两形态齐全，做 A/B）；<item>-looseonly = 去掉 *.pkg 的副本
   // （**纯松散条目**：没有任何包，只能靠自动判定走松散 —— 这正是「无需打包」那条路）
   const tmpLib = path.join(tmpRoot, "lib-headless");
   fs.mkdirSync(tmpLib, { recursive: true });
-  fs.cpSync(srcDir, path.join(tmpLib, item), { recursive: true });
+  const bothDir = path.join(tmpLib, item);
+  fs.cpSync(srcDir, bothDir, { recursive: true });
+  if (!hasPkg) {
+    const pkgEntries = [];
+    const collectFiles = (dirRel = "") => {
+      const full = path.join(bothDir, dirRel);
+      for (const e of fs.readdirSync(full, { withFileTypes: true })) {
+        const rel = dirRel ? `${dirRel}/${e.name}` : e.name;
+        if (e.isDirectory()) collectFiles(rel);
+        else if (!/\.pkg$/i.test(e.name) && !/^preview\./i.test(rel) && rel !== "project.json") {
+          pkgEntries.push({ name: rel, data: new Uint8Array(fs.readFileSync(path.join(bothDir, rel))) });
+        }
+      }
+    };
+    collectFiles();
+    fs.writeFileSync(path.join(bothDir, "scene.pkg"), writePkg(pkgEntries));
+  }
+  console.log(`\n[A/B] 条目 ${item}（松散 + ${hasPkg ? "已有包" : "自动打包"}）`);
   fs.cpSync(srcDir, path.join(tmpLib, `${item}-looseonly`), {
     recursive: true,
     filter: (s) => !s.toLowerCase().endsWith(".pkg"),

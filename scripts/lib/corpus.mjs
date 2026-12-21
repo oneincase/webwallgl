@@ -51,12 +51,17 @@ export function corpusReport(root = LIB) {
   const missing = Object.entries(groups)
     .map(([group, ids]) => [group, ids.filter((id) => !packed.has(id))])
     .filter(([, ids]) => ids.length);
+  const missingCount = missing.reduce((sum, [, ids]) => sum + ids.length, 0);
+  const incomplete = numeric < 300 || named < 10 || missing.length > 0;
   return {
+    status: incomplete ? "skipped" : "ok",
     root,
+    libraryPresent: fs.existsSync(root),
     packed: packed.size,
     numeric,
     named,
+    missingCount,
     missing: Object.fromEntries(missing),
-    incomplete: numeric < 300 || named < 10 || missing.length > 0,
+    incomplete,
   };
 }

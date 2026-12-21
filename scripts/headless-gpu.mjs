@@ -126,9 +126,11 @@ export function findChrome(explicit) {
     }
   }
   push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+  push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
   push("/Applications/Chromium.app/Contents/MacOS/Chromium");
   push("/usr/bin/google-chrome");
   push("/usr/bin/chromium");
+  push("/usr/bin/microsoft-edge");
   for (const c of cands) if (fs.existsSync(c)) return { bin: c, headlessShell: false };
 
   // 兜底：headless shell 也支持 --use-angle=metal，但值得告警

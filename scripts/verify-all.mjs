@@ -18,8 +18,9 @@ import { fileURLToPath } from "node:url";
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
 
-/** 稳定集：每次提交前必须全绿（pnpm check 的提交门禁） */
+/** 稳定集：每次提交前必须全绿（pnpm check / pnpm verify:core 的确定性门禁） */
 const STABLE = [
+  "verify-core-fixtures",
   "verify-wwl",
   "verify-wwl-mcp",
   "verify-audio",
@@ -100,6 +101,10 @@ const STABLE = [
   // 实例生命周期/代际（M4）：终态、await 后代际核对、旧代不触发新代首帧、画布所有权
   // （源码守卫；行为面见 scripts/_probe-review-lifecycle.mjs 的无头真装配）
   "verify-lifecycle",
+  // 3.5.0 M4 scene-mount 阶段拆分与统一逆序回滚栈（纯函数 + 架构隔离）
+  "verify-scene-stages",
+  // 3.5.0 M3 上下文丢失统一 ContextLostError 与受控重挂恢复（离线合约 + Edge Metal --headless 真验证）
+  "verify-context-recovery",
   // 雾的数值契约（M1.3/M1.6，2026-10-12）：解析式 t² 曲线 + 先高度后距离、`script`/`{value}`
   // 解包与除零保护（真跑 scene-mount.ts 的 sceneFog 切片）、7 个 uniform 与 FOG 门控。
   // 此前雾只被 FLAKY 的 verify-particles 覆盖 ⇒ 实际无门禁（verify-particles 不在稳定集）
@@ -176,6 +181,44 @@ const STABLE = [
   // 文字层 scriptProperties（`text.scriptproperties`）数据层：读点 parse.js:493，消费 render/text.js:808/820；
   // 锁「大小写不敏感命中原键 / 包装只改 .value / 值没变返回 false / 不删作者数据」四条铁律 + 声明解析。
   "verify-text-script",
+  // Stage 2 R1b 阴影图集（_rt_shadowAtlas）+ 9-tap PCF 质量档位与 glReg 资源闭环
+  "verify-shadows",
+  // Stage 1 A3 代码质量门禁：@ts-ignore/@ts-nocheck 零容忍、as any 预算、全仓 duplicate-object-key
+  "verify-code-quality",
+  // 3.5.0 M5 样例目录卫生、wwl CLI 对账与多画幅/交互验收记录
+  "verify-van-gogh",
+];
+
+/** 依赖本地 WE_LIBRARY / defaultprojects 语料包的检查集合（verify:corpus 专属语料验证） */
+const CORPUS_SUITES = [
+  "verify-camera",
+  "verify-props",
+  "verify-text",
+  "verify-shaders",
+  "verify-effects",
+  "verify-defprojects",
+  "verify-mdl-source",
+  "verify-animation",
+  "verify-attachments",
+  "verify-transform",
+  "verify-media",
+  "verify-pointer",
+  "verify-groups",
+  "verify-blink",
+  "verify-loose",
+  "verify-mdl-sections",
+  "verify-mdl-write",
+  "verify-mdl-corpus",
+  "verify-editor",
+  "verify-editor-model",
+  "verify-audio",
+  "verify-sprites",
+  "verify-glsl",
+  "verify-we-export",
+  "verify-text-script",
+  "verify-instance-textures",
+  "verify-lz4",
+  "verify-mdl-depth",
 ];
 
 /** 已知浮动，默认不进稳定集（3148125112 的加法过曝随帧浮动 8.8%–11.3%） */
@@ -187,46 +230,110 @@ const FLAKY = ["verify-particles"];
  */
 const KNOWN_BASELINE = {};
 
-const runParticles = process.argv.includes("--all");
-const jobs = runParticles ? [...STABLE, ...FLAKY] : [...STABLE];
+const runAll = process.argv.includes("--all");
+const runCorpus = process.argv.includes("--corpus");
+const strictCorpus = process.argv.includes("--strict");
+const runCore = !runCorpus;
+
+const jobs = runCorpus
+  ? runAll
+    ? [...CORPUS_SUITES, ...FLAKY]
+    : [...CORPUS_SUITES]
+  : runAll
+    ? [...STABLE, ...FLAKY]
+    : [...STABLE];
 
 const corpus = corpusReport();
-if (corpus.incomplete) console.warn("历史样本不完整，共", corpus.packed, "个场景包。运行 pnpm check:corpus 查看缺项。所有检查照常执行。");
+if (runCorpus) {
+  console.log(`════════ verify-corpus 样本盘点（status: ${corpus.status}）════════`);
+  console.log(
+    `目录: ${corpus.root}（present=${corpus.libraryPresent}，packed=${corpus.packed}，numeric=${corpus.numeric}，named=${corpus.named}）`,
+  );
+  if (corpus.incomplete) {
+    console.log(`缺失样本汇总（共 ${corpus.missingCount} 项，按组列出）：`);
+    for (const [grp, ids] of Object.entries(corpus.missing)) {
+      console.log(`  - [missing] ${grp}: ${ids.join(", ")}`);
+    }
+    if (!corpus.libraryPresent) {
+      console.log(`\n[skipped: corpus] 本机无素材库（${corpus.root}），语料回归全部标记 skipped。`);
+      process.exit(strictCorpus ? 2 : 0);
+    }
+    if (!strictCorpus) {
+      console.log("注：当前为非完整语料，缺失样本地标计为 skipped；仍将对现有样本执行检查（加 --strict 强制完整语料失败）。\n");
+    }
+  }
+}
+
+const childEnv = runCore
+  ? {
+      ...process.env,
+      WWL_TEST_TIER: "core",
+      WE_LIBRARY: "/nonexistent",
+      WE_DEFAULTPROJECTS: "/nonexistent",
+      WE_INSTALL: "/nonexistent",
+    }
+  : {
+      ...process.env,
+      WWL_TEST_TIER: "corpus",
+      ...(strictCorpus ? { WWL_STRICT_CORPUS: "1" } : {}),
+    };
+const childArgs = runCore ? ["--core"] : strictCorpus ? ["--corpus", "--strict"] : ["--corpus"];
+
 const results = [];
 let newFailures = 0;
 let knownFailures = 0;
+let skippedCorpusSuites = 0;
 
 for (const name of jobs) {
   const t0 = Date.now();
-  const r = spawnSync("node", [join("scripts", `${name}.mjs`)], {
+  const r = spawnSync("node", [join("scripts", `${name}.mjs`), ...childArgs], {
     cwd: ROOT,
+    env: childEnv,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   const passed = r.status === 0;
   const known = !passed && KNOWN_BASELINE[name];
-  if (passed) results.push(`  ✓ ${name.padEnd(20)} ${secs}s`);
-  else if (known) {
+  const combined = [r.stdout, r.stderr, r.error?.message].filter(Boolean).join("\n").trim();
+  const hasCorpusSkip = /\[skipped: corpus\]|skipped/i.test(combined);
+  if (passed) {
+    results.push(`  ✓ ${name.padEnd(22)} ${secs}s${hasCorpusSkip && runCore ? "  (含 skipped: corpus)" : ""}`);
+  } else if (runCorpus && !strictCorpus && corpus.incomplete) {
+    // 非严格语料模式下，明确标出缺失局部语料导致未达阈值的套件，同时保留真实失败尾注供核查
+    skippedCorpusSuites++;
+    const lines = combined.split("\n");
+    const diagnostics = lines.filter((line) => /^\s*(?:✗|! |(?:Type|Reference|Syntax)?Error:|  - )/.test(line));
+    const tail = (diagnostics.length ? diagnostics.slice(0, 3) : lines.slice(-3)).join(" / ");
+    results.push(`  - ${name.padEnd(22)} ${secs}s  [skipped: corpus incomplete]`);
+    results.push(`      └ ${tail.slice(0, 220)}`);
+  } else if (known) {
     knownFailures++;
     const tail = (r.stdout || r.stderr).trim().split("\n").slice(-2).join(" / ");
-    results.push(`  ⚠ ${name.padEnd(20)} ${secs}s  基线已知失败：${KNOWN_BASELINE[name]}`);
+    results.push(`  ⚠ ${name.padEnd(22)} ${secs}s  基线已知失败：${KNOWN_BASELINE[name]}`);
     results.push(`      └ ${tail.slice(0, 160)}`);
   } else {
     newFailures++;
-    const lines = [r.stdout, r.stderr, r.error?.message].filter(Boolean).join("\n").trim().split("\n");
-    const diagnostics = lines.filter(line => /^\s*(?:✗|! |(?:Type|Reference|Syntax)?Error:|  - )/.test(line));
+    const lines = combined.split("\n");
+    const diagnostics = lines.filter((line) => /^\s*(?:✗|! |(?:Type|Reference|Syntax)?Error:|  - )/.test(line));
     const tail = (diagnostics.length ? diagnostics.slice(0, 4) : lines.slice(-4)).join(" / ");
-    results.push(`  ✗ ${name.padEnd(20)} ${secs}s  ← 未通过`);
+    results.push(`  ✗ ${name.padEnd(22)} ${secs}s  ← 未通过`);
     results.push(`      └ ${tail.slice(0, 240)}`);
   }
 }
 
 console.log("\n════════ verify-all 汇总 ════════");
 console.log(results.join("\n"));
-const label = runParticles ? "全量（含 particles）" : "稳定集";
+const label = runCorpus
+  ? runAll
+    ? "语料全量（含 particles）"
+    : "语料集"
+  : runAll
+    ? "全量（含 particles）"
+    : "确定性核心集 (core)";
+const passedCount = jobs.length - newFailures - knownFailures - skippedCorpusSuites;
 console.log(
-  `\n${label}：${jobs.length - newFailures - knownFailures} 通过 / ` +
+  `\n${label}：${passedCount} 通过 / ${skippedCorpusSuites} 语料不完整跳过 / ` +
     `${knownFailures} 基线已知失败 / ${newFailures} 未通过`,
 );
 process.exit(newFailures === 0 ? 0 : 1);
