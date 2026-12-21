@@ -2271,6 +2271,130 @@ function sniffMediaType(url) {
   );
 }
 
+// ---------- 13. host/system-live：候选解析 + 原生音频阻塞 stdio 时的 --no-audio 回落 ----------
+{
+  const { build } = await import("esbuild");
+  const out = await build({
+    entryPoints: [join(ROOT, "host/system-live.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "node",
+    target: "es2022",
+  });
+  const tmpMod = join(ROOT, "scripts", `.tmp-system-live-${process.pid}.mjs`);
+  fs.writeFileSync(tmpMod, out.outputFiles[0].text);
+  const liveDir = join(ROOT, "scripts", `.tmp-fake-bridge-${process.pid}`);
+  fs.mkdirSync(liveDir, { recursive: true });
+  const prevBridgeEnv = process.env.MEDIA_BRIDGE_BIN;
+  const prevNoBridgeEnv = process.env.WWGL_NO_MEDIA_BRIDGE;
+  try {
+    const live = await import(pathToFileURL(tmpMod).href);
+
+    // 13a. 候选列表包含 vendor/media-bridge 与 ../media-bridge/{target/release,dist,target/debug}
+    const macCands = live.mediaBridgeCandidates([ROOT], "darwin", "arm64");
+    check(
+      macCands.some((p) => p.endsWith("/vendor/media-bridge/mac-arm64/media-bridge")),
+      "macOS 候选路径必须包含 vendor/media-bridge/mac-arm64/media-bridge",
+    );
+    check(
+      macCands.some((p) => p.endsWith("/media-bridge/dist/media-bridge-darwin-universal")),
+      "macOS 候选路径必须包含 ../media-bridge/dist/media-bridge-darwin-universal",
+    );
+
+    // 13b. 模拟「CoreAudio 阻塞 spectrum 订阅但 --no-audio 正常」的假 bridge：必须自动回落并保留 Now Playing
+    const hangBridge = join(liveDir, "hang-audio-bridge.cjs");
+    fs.writeFileSync(
+      hangBridge,
+      `#!/usr/bin/env node
+const readline = require("readline");
+const noAudio = process.argv.includes("--no-audio");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (raw) => {
+  const line = raw.trim();
+  if (!line) return;
+  const req = JSON.parse(line);
+  if (req.method === "hello") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { version: "0.1.5" } }) + "\\n");
+  } else if (req.method === "now") {
+    process.stdout.write(JSON.stringify({
+      id: req.id,
+      ok: true,
+      result: {
+        hasMedia: true,
+        track: { title: "Regression Track", artist: "Tester", album: "Suite", durationMs: 120000, source: { appName: "Music" } },
+        playback: { state: "playing", positionMs: 12000, durationMs: 120000 },
+      },
+    }) + "\\n");
+  } else if (req.method === "subscribe") {
+    const events = Array.isArray(req.params?.events) ? req.params.events : [];
+    if (!noAudio && events.includes("spectrum")) {
+      // 模拟 macOS AudioDeviceCreateIOProcIDWithBlock 阻塞 stdio，不再应答
+      return;
+    }
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { events } }) + "\\n");
+  } else if (req.method === "spectrum") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { bands: new Array(64).fill(0), peak: 0, rms: 0, sampleRate: 16000, tsMs: Date.now() } }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    delete process.env.WWGL_NO_MEDIA_BRIDGE;
+    const res1 = await live.useBridgeBinary(hangBridge);
+    const snap1 = live.getCachedMedia();
+    check(
+      res1.backend === "media-bridge" && res1.reason === "ready" && res1.bin === hangBridge,
+      `spectrum 阻塞 stdio 时必须自动以 --no-audio 重启并连上 media-bridge（实际 ${JSON.stringify(res1)}）`,
+    );
+    check(
+      snap1.hasMedia === true && snap1.title === "Regression Track" && snap1.source === "media-bridge",
+      `--no-audio 回落后必须立即拿到 Now Playing 快照（实际 ${JSON.stringify(snap1)}）`,
+    );
+    check(
+      live.getAudioStatus() === "unavailable",
+      `--no-audio 回落后 audioStatus 必须为 unavailable（实际 ${live.getAudioStatus()}）`,
+    );
+
+    // 13c. 模拟损坏的二进制：返回 backend="none" + reason="failed" + resolved bin，不误报「未找到」
+    live.stopLiveSystemService();
+    const badBridge = join(liveDir, "bad-bridge.cjs");
+    fs.writeFileSync(badBridge, "#!/usr/bin/env node\nprocess.exit(1);\n", { mode: 0o755 });
+    const resBad = await live.useBridgeBinary(badBridge);
+    check(
+      resBad.backend === "none" && resBad.reason === "failed" && resBad.bin === badBridge,
+      `找到二进制但启动失败时 reason 必须为 failed 并保留路径（实际 ${JSON.stringify(resBad)}）`,
+    );
+
+    // 13d. 显式禁用：WWGL_NO_MEDIA_BRIDGE=1 → reason="disabled"
+    live.stopLiveSystemService();
+    process.env.WWGL_NO_MEDIA_BRIDGE = "1";
+    const tmpModDisabled = join(ROOT, "scripts", `.tmp-system-live-disabled-${process.pid}.mjs`);
+    fs.writeFileSync(tmpModDisabled, out.outputFiles[0].text);
+    try {
+      const liveDisabled = await import(`${pathToFileURL(tmpModDisabled).href}?d=${Date.now()}`);
+      const resDisabled = await liveDisabled.startLiveSystemService();
+      check(
+        resDisabled.backend === "none" && resDisabled.reason === "disabled" && resDisabled.bin === null,
+        `WWGL_NO_MEDIA_BRIDGE=1 时 reason 必须为 disabled（实际 ${JSON.stringify(resDisabled)}）`,
+      );
+      liveDisabled.stopLiveSystemService();
+    } finally {
+      fs.unlinkSync(tmpModDisabled);
+    }
+
+    live.stopLiveSystemService();
+  } finally {
+    if (prevBridgeEnv === undefined) delete process.env.MEDIA_BRIDGE_BIN;
+    else process.env.MEDIA_BRIDGE_BIN = prevBridgeEnv;
+    if (prevNoBridgeEnv === undefined) delete process.env.WWGL_NO_MEDIA_BRIDGE;
+    else process.env.WWGL_NO_MEDIA_BRIDGE = prevNoBridgeEnv;
+    fs.unlinkSync(tmpMod);
+    fs.rmSync(liveDir, { recursive: true, force: true });
+  }
+}
+
 if (errors.length) {
   console.error(`verify-media: ${errors.length} 处失败`);
   for (const e of errors) console.error("  - " + e);

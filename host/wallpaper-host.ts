@@ -855,9 +855,20 @@ export function createHostMiddleware(opts: HostOptions = {}): HostHandler {
     }
   });
   logger.info(`[host] 壁纸库目录：${lib}`);
-  void startLiveSystemService().then(({ backend }) => {
+  void startLiveSystemService().then(({ backend, bin, reason }) => {
     if (backend === "media-bridge") {
-      logger.info(`[host] 系统实况：media-bridge（系统级 Now Playing + 系统输出频谱）`);
+      const audio = getAudioStatus();
+      const desc =
+        audio === "unavailable" || audio === "denied"
+          ? `Now Playing；系统音频暂不可用（${audio}）`
+          : "系统级 Now Playing + 系统输出频谱";
+      logger.info(`[host] 系统实况：media-bridge（${desc}${bin ? `：${bin}` : ""}）`);
+    } else if (reason === "disabled") {
+      logger.info("[host] 系统实况：已关闭 media-bridge（WWGL_NO_MEDIA_BRIDGE=1）；端点返回空快照");
+    } else if (reason === "failed") {
+      logger.info(
+        `[host] 系统实况：检测到 media-bridge 但启动失败${bin ? `（${bin}）` : ""}；端点返回空快照`,
+      );
     } else {
       logger.info(
         `[host] 系统实况：${opts.bridgeMissingHint ?? "未找到 media-bridge（构建 ../media-bridge 或设 MEDIA_BRIDGE_BIN）；端点返回空快照"}`,

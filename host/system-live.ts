@@ -8,9 +8,10 @@
  *     64 段 0-255 对数频谱（事件：spectrum，按订阅间隔推送）
  *   - 反向控制：play / pause / next / previous …（能力位 + 回执）
  *
- * 二进制解析顺序：MEDIA_BRIDGE_BIN 环境变量 → 自动安装位置 ~/.webwallgl/bin → 仓库同级
- * ../media-bridge/target/release/ → PATH 上的 media-bridge。都找不到时 backend="none"，
- * HTTP 端点照常应答（空快照），前端回落模拟源。打包应用会自动下载（app-entry.ts）或内置（桌面安装包）。
+ * 二进制解析顺序：MEDIA_BRIDGE_BIN 环境变量 → 自动安装位置 ~/.webwallgl/bin → 仓库内
+ * vendor/media-bridge/<os>-<arch>/ → 同级 ../media-bridge/{target/release,dist,target/debug}
+ * → PATH 上的 media-bridge。都找不到时 backend="none"，HTTP 端点照常应答（空快照），
+ * 前端回落模拟源。打包应用会自动下载（app-entry.ts）或内置（桌面安装包）。
  *
  * 前台窗口 media-bridge 不管，仍走 AppleScript 轮询（System Events）。
  *
@@ -18,10 +19,12 @@
  * 频谱帧经 onAudioFrame 回调交给 wallpaper-host 的 SSE 下发，浏览器侧不再采集。
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { constants } from "node:fs";
+import { access, readFile, stat } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { installedMediaBridgePath } from "./media-bridge-release.mjs";
+import { installedMediaBridgePath, mediaBridgeAsset } from "./media-bridge-release.mjs";
 import {
   lookupOnlineArtwork,
   onlineArtworkCacheKey,
@@ -103,10 +106,28 @@ const WINDOW_POLL_MS = 1_500;
 const BRIDGE_CALL_TIMEOUT_MS = 4_000;
 const BRIDGE_RESPAWN_DELAY_MS = 2_000;
 const BRIDGE_MAX_RESPAWNS = 8;
+/** 首次启用系统音频采集的等待上限：超时说明原生音频 tap 阻塞了 stdio 循环，自动回落 --no-audio 保住媒体实况 */
+const SPECTRUM_INIT_TIMEOUT_MS = 1_500;
 /** 频谱订阅间隔：20Hz 对可视化足够，SSE 本地转发无压力 */
 const SPECTRUM_INTERVAL_MS = 50;
+const MEDIA_EVENTS = ["track", "playback", "artwork", "lyrics", "status", "error"] as const;
+const ALL_EVENTS = [...MEDIA_EVENTS, "spectrum"] as const;
+
+class BridgeCallError extends Error {
+  readonly code: string;
+  constructor(message: string, code: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 // ---------- media-bridge 子进程（stdio JSON 行）----------
+
+export type LiveStartResult = {
+  backend: LiveService["backend"];
+  bin: string | null;
+  reason?: "ready" | "missing" | "disabled" | "failed";
+};
 
 type LiveService = {
   media: LiveMediaSnap;
@@ -125,10 +146,13 @@ const service: LiveService = {
 let bridgeBin: string | null = null;
 let bridgeBinResolved = false;
 let bridgeProc: ChildProcess | null = null;
+let startPromise: Promise<LiveStartResult> | null = null;
 let bridgeBuf = "";
 let bridgeSeq = 0;
 let bridgeRespawns = 0;
 let bridgeShuttingDown = false;
+let bridgeSessionReady = false;
+let audioDisabledByFallback = false;
 const pending = new Map<
   number,
   { resolve: (msg: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }
@@ -181,24 +205,61 @@ function recordAudioSourceState(state: string) {
   }
 }
 
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const VENDOR_OS_OF: Record<string, string> = { darwin: "mac", win32: "win", linux: "linux" };
+
+/** 枚举当前平台及工作目录/仓库下所有可能的 media-bridge 二进制候选路径 */
+export function mediaBridgeCandidates(
+  roots: string[] = [process.cwd(), resolve(MODULE_DIR, ".."), MODULE_DIR],
+  platform = process.platform,
+  arch = process.arch,
+): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string | null | undefined) => {
+    if (!p) return;
+    if (!seen.has(p)) {
+      seen.add(p);
+      candidates.push(p);
+    }
+  };
+  const override = process.env.MEDIA_BRIDGE_BIN?.trim();
+  add(override);
+  add(installedMediaBridgePath(platform));
+
+  const exe = platform === "win32" ? "media-bridge.exe" : "media-bridge";
+  const osDir = VENDOR_OS_OF[platform];
+  const archDir = arch === "arm64" ? "arm64" : "x64";
+  const releaseAsset = mediaBridgeAsset(platform, arch, false);
+
+  const uniqueRoots = [...new Set(roots.map((r) => resolve(r)))];
+  for (const base of uniqueRoots) {
+    if (osDir) {
+      add(resolve(base, "vendor", "media-bridge", `${osDir}-${archDir}`, exe));
+    }
+    for (const repoDir of [resolve(base, "../media-bridge"), resolve(base, "media-bridge")]) {
+      add(resolve(repoDir, "target", "release", exe));
+      if (releaseAsset) add(resolve(repoDir, "dist", releaseAsset));
+      add(resolve(repoDir, "target", "debug", exe));
+    }
+  }
+  return candidates;
+}
+
 /**
  * 解析 media-bridge 二进制：env 覆盖（桌面安装包内置的经 Electron 主进程设到这里）→ 自动安装位置
- * （~/.webwallgl/bin，见 media-bridge-release.mjs）→ 仓库同级构建产物 → PATH。结果（含失败）缓存。
+ * （~/.webwallgl/bin，见 media-bridge-release.mjs）→ 仓库 vendor/media-bridge → 同级构建产物 → PATH。
+ * 结果（含失败）缓存。
  */
-async function resolveBridgeBin(): Promise<string | null> {
+export async function resolveBridgeBin(): Promise<string | null> {
   if (bridgeBinResolved) return bridgeBin;
   bridgeBinResolved = true;
   if (process.env.WWGL_NO_MEDIA_BRIDGE === "1") return null;
-  const override = process.env.MEDIA_BRIDGE_BIN?.trim();
-  const candidates: string[] = [];
-  if (override) candidates.push(override);
-  candidates.push(installedMediaBridgePath());
-  // vite dev server 的 cwd 是仓库根；同级 checkout 是本机的常规布局
-  candidates.push(resolve(process.cwd(), "../media-bridge/target/release/media-bridge"));
-  candidates.push(resolve(process.cwd(), "media-bridge/target/release/media-bridge"));
-  for (const p of candidates) {
+  for (const p of mediaBridgeCandidates()) {
     try {
-      await access(p);
+      const st = await stat(p);
+      if (!st.isFile()) continue;
+      if (process.platform !== "win32") await access(p, constants.X_OK);
       bridgeBin = p;
       return bridgeBin;
     } catch {
@@ -237,14 +298,19 @@ function callBridge(
     const id = ++bridgeSeq;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`media-bridge ${method} 超时`));
+      reject(new BridgeCallError(`media-bridge ${method} 超时`, "timeout"));
     }, timeoutMs);
     const settle = (msg: Record<string, unknown>) => {
       if (msg.ok === true) {
         resolve((msg.result ?? {}) as Record<string, unknown>);
       } else {
         const err = (msg.error ?? {}) as Record<string, unknown>;
-        reject(new Error(String(err.message ?? err.code ?? `${method} 失败`)));
+        reject(
+          new BridgeCallError(
+            String(err.message ?? err.code ?? `${method} 失败`),
+            String(err.code ?? "error"),
+          ),
+        );
       }
     };
     pending.set(id, { resolve: settle, timer });
@@ -409,24 +475,34 @@ function handleBridgeLine(line: string) {
   entry.resolve(msg);
 }
 
-function stopBridge() {
+function rejectAllPending(code: string, message: string) {
+  for (const [, entry] of pending) {
+    clearTimeout(entry.timer);
+    entry.resolve({ ok: false, error: { code, message } });
+  }
+  pending.clear();
+}
+
+function stopBridge(signal: NodeJS.Signals = "SIGTERM") {
   bridgeShuttingDown = true;
+  bridgeSessionReady = false;
   if (bridgeProc) {
     try {
-      bridgeProc.kill("SIGTERM");
+      bridgeProc.kill(signal);
     } catch {
       /* ignore */
     }
     bridgeProc = null;
   }
-  for (const [, entry] of pending) clearTimeout(entry.timer);
-  pending.clear();
+  rejectAllPending("stopped", "media-bridge 已停止");
 }
 
-function spawnBridge(bin: string) {
+function spawnBridge(bin: string, extraArgs: string[] = []) {
+  bridgeShuttingDown = false;
+  bridgeSessionReady = false;
   let child: ChildProcess;
   try {
-    child = spawn(bin, ["serve"], { stdio: ["pipe", "pipe", "pipe"] });
+    child = spawn(bin, ["serve", ...extraArgs], { stdio: ["pipe", "pipe", "pipe"] });
   } catch {
     service.backend = "none";
     return;
@@ -448,40 +524,86 @@ function spawnBridge(bin: string) {
     /* media-bridge 的日志走 stderr；测试台不转发 */
   });
   child.on("error", () => {
-    if (bridgeProc === child) bridgeProc = null;
+    if (bridgeProc !== child) return;
+    bridgeProc = null;
+    rejectAllPending("error", "media-bridge 启动出错");
   });
   child.on("exit", () => {
     if (bridgeProc !== child) return;
+    const wasReady = bridgeSessionReady;
     bridgeProc = null;
+    bridgeSessionReady = false;
     service.backend = "none";
     audioStatus = "off";
     latestAudio = null;
-    // dev server 常驻，media-bridge 意外退出（崩溃/被杀）时拉起，别让实况静默死掉
-    if (!bridgeShuttingDown && service.started && bridgeRespawns < BRIDGE_MAX_RESPAWNS) {
+    rejectAllPending("exited", "media-bridge 已退出");
+    // dev server 常驻，已就绪的 media-bridge 意外退出（崩溃/被杀）时拉起，启动失败的不盲目反复重启
+    if (wasReady && !bridgeShuttingDown && service.started && bridgeRespawns < BRIDGE_MAX_RESPAWNS) {
       bridgeRespawns++;
       setTimeout(() => {
-        if (service.started && !bridgeProc) void startLiveSystemService();
+        if (!bridgeShuttingDown && !bridgeProc) {
+          service.started = false;
+          startPromise = null;
+          void startLiveSystemService();
+        }
       }, BRIDGE_RESPAWN_DELAY_MS).unref?.();
     }
   });
 }
 
-async function initBridgeSession(bin: string) {
+async function initBridgeSession(enableAudio: boolean) {
   await callBridge("hello", {}, 6_000);
   bridgeRespawns = 0;
+  bridgeSessionReady = true;
   service.backend = "media-bridge";
-  // 订阅要显式带上 spectrum（缺省 = 除频谱外全部）
-  await callBridge("subscribe", {
-    events: ["track", "playback", "artwork", "lyrics", "status", "error", "spectrum"],
-    intervalMs: SPECTRUM_INTERVAL_MS,
-  });
-  // 立刻有值：先取快照，再点一次 spectrum（首次调用触发音频 tap 创建）
+  // 1) 先只订阅媒体/歌词/状态事件（不触碰原生音频 tap），确保 Now Playing 立即建立且永不被音频权限阻塞
+  await callBridge("subscribe", { events: [...MEDIA_EVENTS] });
   applyNow(await callBridge("now"));
+  if (!enableAudio) {
+    audioStatus = "unavailable";
+    return;
+  }
+  // 2) 再尝试打开系统音频频谱；若 stdioDispatch 被原生音频初始化死锁（超时），抛给上层改用 --no-audio 重启
   try {
-    const frame = await callBridge("spectrum", {}, 6_000);
+    await callBridge(
+      "subscribe",
+      { events: [...ALL_EVENTS], intervalMs: SPECTRUM_INTERVAL_MS },
+      SPECTRUM_INIT_TIMEOUT_MS,
+    );
+    const frame = await callBridge("spectrum", {}, SPECTRUM_INIT_TIMEOUT_MS);
     if (Array.isArray(frame.bands)) recordAudioFrame(frame as unknown as AudioFrame);
-  } catch {
-    /* 音频侧不可用（未授权/无设备）不阻塞媒体实况 */
+  } catch (e) {
+    if (e instanceof BridgeCallError && e.code === "timeout") throw e;
+    const code = e instanceof BridgeCallError ? e.code : "unavailable";
+    recordAudioSourceState(code === "denied" ? "denied" : "unavailable");
+    void callBridge("subscribe", { events: [...MEDIA_EVENTS] }).catch(() => {
+      /* 退订失败不影响已建立的媒体事件流 */
+    });
+  }
+}
+
+async function startBridgeWithFallback(bin: string): Promise<boolean> {
+  try {
+    spawnBridge(bin, audioDisabledByFallback ? ["--no-audio"] : []);
+    await initBridgeSession(!audioDisabledByFallback);
+    return true;
+  } catch (e) {
+    const audioTimedOut = !audioDisabledByFallback && e instanceof BridgeCallError && e.code === "timeout";
+    stopBridge(audioTimedOut ? "SIGKILL" : "SIGTERM");
+    service.backend = "none";
+    if (audioTimedOut) {
+      audioDisabledByFallback = true;
+      audioStatus = "unavailable";
+      try {
+        spawnBridge(bin, ["--no-audio"]);
+        await initBridgeSession(false);
+        return true;
+      } catch {
+        stopBridge("SIGKILL");
+        service.backend = "none";
+      }
+    }
+    return false;
   }
 }
 
@@ -531,46 +653,71 @@ async function pollWindow() {
 /**
  * 启动后台采集（幂等）。Vite 插件 configureServer 时调一次即可。
  */
-export async function startLiveSystemService(): Promise<{ backend: LiveService["backend"] }> {
-  if (service.started) return { backend: service.backend };
+export async function startLiveSystemService(): Promise<LiveStartResult> {
+  if (service.started && startPromise) return startPromise;
+  if (service.started) {
+    return {
+      backend: service.backend,
+      bin: bridgeBin,
+      reason:
+        service.backend === "media-bridge"
+          ? "ready"
+          : process.env.WWGL_NO_MEDIA_BRIDGE === "1"
+            ? "disabled"
+            : bridgeBin
+              ? "failed"
+              : "missing",
+    };
+  }
   service.started = true;
   bridgeShuttingDown = false;
 
-  const bin = await resolveBridgeBin();
-  if (!bin) {
-    service.backend = "none";
-    return { backend: "none" };
-  }
+  startPromise = (async (): Promise<LiveStartResult> => {
+    const bin = await resolveBridgeBin();
+    if (!bin) {
+      service.backend = "none";
+      if (process.platform === "darwin") {
+        await pollWindow();
+        windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
+        windowTimer.unref?.();
+      }
+      return {
+        backend: "none",
+        bin: null,
+        reason: process.env.WWGL_NO_MEDIA_BRIDGE === "1" ? "disabled" : "missing",
+      };
+    }
 
-  try {
-    spawnBridge(bin);
-    await initBridgeSession(bin);
-  } catch {
-    // 起不来（二进制坏/协议对不上）：不反复重启，实况退化为空快照
-    stopBridge();
-    service.backend = "none";
-  }
+    const ok = await startBridgeWithFallback(bin);
 
-  if (process.platform === "darwin") {
-    await pollWindow();
-    windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
-    windowTimer.unref?.();
-  }
+    if (process.platform === "darwin") {
+      await pollWindow();
+      windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
+      windowTimer.unref?.();
+    }
 
-  return { backend: service.backend };
+    return {
+      backend: service.backend,
+      bin,
+      reason: ok ? "ready" : "failed",
+    };
+  })();
+  return startPromise;
 }
 
 /**
  * 运行中换上（新装好的）media-bridge：自动下载在服务起来之后才完成，此前解析结果已缓存为「没有」。
  * 已经连上一个 media-bridge 时不动它。
  */
-export async function useBridgeBinary(bin: string): Promise<{ backend: LiveService["backend"] }> {
+export async function useBridgeBinary(bin: string): Promise<LiveStartResult> {
   process.env.MEDIA_BRIDGE_BIN = bin;
-  if (bridgeProc) return { backend: service.backend };
+  if (bridgeProc) return { backend: service.backend, bin: bridgeBin, reason: "ready" };
   bridgeBinResolved = false;
   bridgeBin = null;
   bridgeRespawns = 0;
+  audioDisabledByFallback = false;
   service.started = false;
+  startPromise = null;
   return startLiveSystemService();
 }
 
@@ -633,6 +780,21 @@ export async function controlNowPlaying(action: MediaControl): Promise<LiveMedia
     /* 控制失败保留旧缓存 */
   }
   return service.media;
+}
+
+export function stopLiveSystemService() {
+  stopBridge("SIGKILL");
+  if (windowTimer) {
+    clearInterval(windowTimer);
+    windowTimer = null;
+  }
+  service.backend = "none";
+  service.started = false;
+  service.media = { ...EMPTY_MEDIA };
+  startPromise = null;
+  audioDisabledByFallback = false;
+  audioStatus = "off";
+  latestAudio = null;
 }
 
 process.on("exit", () => stopBridge());
