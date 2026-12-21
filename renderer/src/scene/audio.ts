@@ -616,6 +616,8 @@ export function mountAudioMediaStage(assets: AssetsStage): AudioMediaStage {
 
     const setSceneVolume = (vol: number) => {
       const v = Math.max(0, Math.min(1, vol));
+      // 解除静音可能刚刚通过 flush() 建立路由：先更新主增益再设置元素音量，避免与主增益双重衰减。
+      bgm.setVolume(v);
       for (const au of soundAudios) {
         if (bgm.routes(au)) {
           au.volume = 1;
@@ -634,7 +636,6 @@ export function mountAudioMediaStage(assets: AssetsStage): AudioMediaStage {
           unloadSound(au);
         }
       }
-      bgm.setVolume(v);
     };
 
     rt.sceneAudio = {

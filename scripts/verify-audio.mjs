@@ -599,6 +599,57 @@ export function update(value) {
     const ones = [...s.left64].filter((v) => v >= 0.999).length;
     check(ones < 64, `典型音乐不应全频段钳满（${ones}/64 段=1）`);
   }
+  // #37：静音首次出帧不打开输出，解除静音只绑定一次，再次静音应挂起。
+  {
+    const original = globalThis.AudioContext;
+    let contexts = 0, sources = 0;
+    const gain = { value: 1 };
+    let ctx;
+    globalThis.AudioContext = class {
+      state = "running";
+      constructor() { contexts++; ctx = this; }
+      createAnalyser() { return { frequencyBinCount: 1024 }; }
+      createGain() { return { gain, connect() {} }; }
+      createMediaElementSource() { sources++; return { connect() {} }; }
+      async suspend() { this.state = "suspended"; }
+      async resume() { this.state = "running"; }
+      async close() { this.state = "closed"; }
+    };
+    try {
+      const a = bgm.createBgmAnalyser();
+      const el = {};
+      a.setVolume(0);
+      a.attach(el);
+      a.flush();
+      a.resume();
+      check(contexts === 0 && !a.routes(el), "#37: 静音首帧不应创建 AudioContext");
+      a.setVolume(0.4);
+      check(a.routes(el) && gain.value === 0.4, "#37: 解除静音时接入待处理音源并恢复主增益");
+      a.setVolume(0);
+      a.resume();
+      check(ctx?.state === "suspended" && gain.value === 0, "#37: 静音时 play 不应唤醒上下文");
+      a.setVolume(0.7);
+      a.flush();
+      check(ctx?.state === "running" && contexts === 1 && sources === 1, "#37: 再次开启应复用音频图");
+      const lateEl = {};
+      a.attach(lateEl);
+      a.setVolume(0.8);
+      check(a.routes(lateEl) && sources === 2, "#37: 非静音期间后挂接音源应随 setVolume flush");
+      a.dispose();
+      a.setVolume(0.5);
+      check(ctx?.state === "closed" && contexts === 1, "#37: 销毁时关闭上下文且不再重建");
+    } finally {
+      if (original === undefined) delete globalThis.AudioContext;
+      else globalThis.AudioContext = original;
+    }
+    const audioSceneSrc = readSceneSources({ includeEditorControls: false });
+    check(
+      /const setSceneVolume = \(vol: number\) => \{[\s\S]{0,160}bgm\.setVolume\(v\);[\s\S]{0,300}for \(const au of soundAudios\)/.test(
+        audioSceneSrc,
+      ),
+      "#37: setSceneVolume 必须先 bgm.setVolume(v) 再按 bgm.routes(au) 写元素音量（防解除静音瞬间双重衰减）",
+    );
+  }
   // P1-4（2026-12-06）：AudioContext 的创建（无头真机实测 42–55ms）不得发生在 attach 里
   // —— attach 只登记，建图挪到 flush()，由 scene-mount 在首帧后的独立任务里调。
   {
