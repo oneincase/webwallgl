@@ -23,7 +23,7 @@ import { join } from "node:path";
 import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 
-import { LIB, ROOT, imp } from "./lib/verify-kit.mjs";
+import { CORE_MODE, LIB, ROOT, imp, readSceneSources } from "./lib/verify-kit.mjs";
 const {
   ParticleSystem,
   particlePassRefract,
@@ -62,12 +62,63 @@ function fitCover(projW, projH, W, H) {
   return { offX: (projW - viewW) / 2, offY: (projH - viewH) / 2, viewW, viewH, projH };
 }
 
+function syntheticParticleScenes() {
+  return [
+    {
+      id: "core-synth",
+      projW: 1280,
+      projH: 720,
+      systems: [
+        {
+          path: "particles/synth_steady.json",
+          name: "synth_steady",
+          pkg: null,
+          model: {
+            maxcount: 64,
+            emitter: [{ name: "boxrandom", rate: 24, origin: "0 0 0", distancemax: "40 40 0" }],
+            initializer: [
+              { name: "lifetimerandom", min: 1, max: 1.5 },
+              { name: "sizerandom", min: 8, max: 12 },
+              { name: "velocityrandom", min: "-10 10 0", max: "10 30 0" },
+            ],
+            operator: [{ name: "movement" }, { name: "alphafade", fadeintime: 0.1, fadeouttime: 0.8 }],
+            renderer: [{ name: "sprite" }],
+          },
+          material: { passes: [{ shader: "genericparticle", blending: "additive", textures: ["particle/halo"] }] },
+          texName: "particle/halo",
+          override: null,
+          layer: { origin: [640, 360, 0], scale: [1, 1, 1], angles: [0, 0, 0] },
+        },
+        {
+          path: "particles/synth_pointer_trail.json",
+          name: "synth_pointer_trail",
+          pkg: null,
+          model: {
+            maxcount: 48,
+            controlpoint: [{ id: 0, flags: 1, locktopointer: true, offset: "0 0 0" }],
+            emitter: [{ id: 1, name: "sphererandom", controlpoint: 0, rate: 30, distancemin: 0, distancemax: 0 }],
+            initializer: [
+              { name: "lifetimerandom", min: 0.5, max: 1.0 },
+              { name: "sizerandom", min: 6, max: 10 },
+            ],
+            operator: [{ name: "movement" }, { name: "alphafade" }],
+            renderer: [{ name: "sprite" }],
+          },
+          material: { passes: [{ shader: "genericparticle", blending: "translucent", textures: ["particle/halo"] }] },
+          texName: "particle/halo",
+          override: null,
+          layer: { origin: [640, 360, 0], scale: [1, 1, 1], angles: [0, 0, 0] },
+        },
+      ],
+    },
+  ];
+}
+
 // 遍历壁纸库，产出 { id, projW, projH, systems: [{name, model, layer, override, texName}] }
 function* eachScene() {
-  if (!fs.existsSync(LIB)) {
-    console.error(`✗ 找不到壁纸库：${LIB}`);
-    console.error("  用 WE_LIBRARY=/path/to/wallpapers 指定。");
-    process.exit(1);
+  if (CORE_MODE || !fs.existsSync(LIB)) {
+    yield* syntheticParticleScenes();
+    return;
   }
   for (const dir of fs.readdirSync(LIB).sort()) {
     const pkgPath = join(LIB, dir, "scene.pkg");
@@ -140,7 +191,8 @@ function build(sysDesc) {
   // 与真实宽高比），缺失时才程序化生成内置素材。
   let pixels = null;
   let frames = null;
-  if (sysDesc.texName) {
+  // 仅当有素材文件需要读真 .tex 时才解包（核心合成夹具 pkg=null 直接走程序化纹理）
+  if (sysDesc.texName && sysDesc.pkg) {
     const raw = getEntry(sysDesc.pkg, `materials/${sysDesc.texName}.tex`);
     if (raw) {
       try {
@@ -323,10 +375,18 @@ function runSim() {
       // 有效发射率（仿真秒内）= emitter.rate × count 倍率。
       // instanceoverride.rate 是仿真时间缩放，只改变 20 墙钟秒内推进的仿真时长，
       // 故下面「20s 内该有粒子」的判定按「仿真秒」口径：实际仿真时长 = 20·timeScale。
+      // 另外：audioDriven（无音频驱动时静音不发）与 lockToPointer（controlpoint.flags & 1，
+      // 无鼠标移动时不发）属于事件/外部输入驱动，不得误判为故障。
       const countMul = ps._ov.countMul !== undefined ? ps._ov.countMul : 1;
       const timeScale = ps.timeScale === undefined ? 1 : Math.max(0, ps.timeScale);
-      const rate = ps.emitters.reduce(
-        (s, e) => s + (e.fill ? Infinity : e.rate * countMul * (e.audioDriven ? 0 : 1)),
+      const isPointerEmitter = (e) =>
+        ps.controlPoints.some((c) => c.id === e.controlPoint && c.lockToPointer);
+      const unconditionalRate = ps.emitters.reduce(
+        (s, e) => s + (e.fill ? Infinity : e.rate * countMul * (e.audioDriven || isPointerEmitter(e) ? 0 : 1)),
+        0,
+      );
+      const pointerRate = ps.emitters.reduce(
+        (s, e) => s + (isPointerEmitter(e) ? e.rate * countMul : 0),
         0,
       );
 
@@ -337,9 +397,28 @@ function runSim() {
         errors.push(`${scene.id} ${d.path}: _aliveCount=${ps._aliveCount} ≠ 实际存活 ${live}`);
       }
       // 20 墙钟秒内理应至少生成 1 颗：实际仿真时长 = 20·timeScale，故按
-      // rate·20·timeScale >= 1 要求（低速流星 / 仿真大幅放慢时不苛求）。
-      if (peak === 0 && rate * 20 * timeScale >= 1)
-        errors.push(`${scene.id} ${d.path}: 发射率 ${rate}/s 但 20s 内 0 颗粒子`);
+      // unconditionalRate·20·timeScale >= 1 要求（低速流星 / 仿真大幅放慢 / 事件驱动时不苛求）。
+      if (peak === 0 && unconditionalRate * 20 * timeScale >= 1)
+        errors.push(`${scene.id} ${d.path}: 发射率 ${unconditionalRate}/s 但 20s 内 0 颗粒子`);
+      // 纯指针轨迹发射器（如 trail_1 / 鼠标光标）：验证给定光标输入后确实能够响应并生成粒子（或 maxcount>0 & rate>0 时验证 pointer 触发）
+      if (peak === 0 && unconditionalRate === 0 && pointerRate * timeScale >= 1 && (ps.maxCount ?? 0) > 0) {
+        try {
+          ps.setVisible(true);
+          ps.setPointer(scene.projW * 0.5, scene.projH * 0.5);
+          for (let i = 0; i < 60; i++) ps.advance(1 / 60);
+          let ptrLive = 0;
+          for (const p of ps.pool) if (p.alive) ptrLive++;
+          if (ptrLive === 0) {
+            // 若发射器首轮受 delay 阻挡再跳过；否则记录异常
+            const minDelay = Math.min(...ps.emitters.filter(isPointerEmitter).map((e) => e.timing?.delay || 0));
+            if (minDelay < 0.8) {
+              errors.push(`${scene.id} ${d.path}: 指针跟随发射器（rate=${pointerRate}/s）给入光标输入后仍 0 颗粒子`);
+            }
+          }
+        } catch (e) {
+          errors.push(`${scene.id} ${d.path}: pointer 模拟抛错 ${e.message}`);
+        }
+      }
       if (
         live > 0 &&
         (minX > scene.projW * 4 ||
@@ -638,8 +717,10 @@ function runTextures() {
   //    （docs/COMPLIANCE.md「零内嵌第三方素材」）。
   const assetFile = join(ROOT, "renderer/vendor/we-scene/render/particle-assets.js");
   if (fs.existsSync(assetFile)) errors.push("particle-assets.js 不应存在（CC0 素材层已移除）");
-  for (const f of ["renderer/vendor/we-scene/render/particle-textures.js", "renderer/src/scene-mount.ts"]) {
-    const src = fs.readFileSync(join(ROOT, f), "utf8");
+  for (const [f, src] of [
+    ["renderer/vendor/we-scene/render/particle-textures.js", fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/particle-textures.js"), "utf8")],
+    ["renderer/src/scene/*", readSceneSources({ includeEditorControls: false })],
+  ]) {
     if (/particle-assets/.test(src)) errors.push(`${f} 仍引用 particle-assets`);
   }
 
@@ -928,7 +1009,7 @@ function runNestedOrigins() {
   }
 
   // 源码护栏：followMode 不得把 child origin 清回父 origin
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   if (/origin:\s*followMode\s*\?/.test(mountSrc)) {
     errors.push("scene-mount.ts 又把 followMode 子级 origin 留在父 origin（Matrix 列会再叠回去）");
   }
@@ -1009,7 +1090,7 @@ function runMatrixSheetUv() {
   if (!/tex && tex\.width/.test(psrc) || /denW = \(list && \(\(raw && raw\.atlasWidth\)/.test(psrc)) {
     errors.push("setTexture UV 分母必须优先用实际上传的 tex.width（不能只用 atlasWidth）");
   }
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   if (!/atlasWidth = entry\.width/.test(mountSrc)) {
     errors.push("scene-mount 帧表 atlasWidth 必须挂实际上传尺寸 entry.width");
   }
@@ -2068,7 +2149,7 @@ function runRefractBlank() {
   if (!/ui_editor_properties_refract_amount/.test(pj)) {
     errors.push("未读取官方 Refract Amount（ui_editor_properties_refract_amount）");
   }
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   if (!/setNormalTexture/.test(mountSrc) || !/particleNormalNameForAlbedo/.test(mountSrc)) {
     errors.push("scene-mount 未加载粒子法线槽（REFRACT 缺法线仍会画白方块）");
   }
@@ -3387,9 +3468,9 @@ function runSoftRim() {
     let border = 0;
     for (let x = 0; x < W; x++) border = Math.max(border, A(x, 0), A(x, H - 1));
     for (let y = 0; y < H; y++) border = Math.max(border, A(0, y), A(W - 1, y));
-    // bubble3 也排除：原版就是「黑底小气泡群」——**形状在 RGB、alpha 恒 255**，走 additive
-    // （封 alpha 边对它没用，反而会把图集外圈整帧压没），与原版一致才是对的。
-    const isAtlasOrNormal = /normal|leaves|lightning|rain1|rain2|rain_drops|rosetepal|bubbles\/bubble3/.test(name);
+    // bubble3 / beam_1 也排除：原版就是黑底——形状在 RGB、alpha 恒 255，走 additive
+    // （封 alpha 边对它们没用，反而破坏 beam_1 的黑底亮线契约；见 particle-textures.js:2382）。
+    const isAtlasOrNormal = /normal|leaves|lightning|rain1|rain2|rain_drops|rosetepal|bubbles\/bubble3|beam\/beam_1/.test(name);
     if (isAtlasOrNormal) continue;
     if (border > 2) errors.push(`${name} 外圈 alpha=${border}（应严格 0，否则放大后露方块边）`);
     else sealed++;
@@ -3978,53 +4059,55 @@ function runEventChildren() {
 
 // ---------- 入口 ----------
 
-const action = process.argv[2] ?? "all";
+const action = process.argv.slice(2).find((a) => !a.startsWith("-")) ?? "all";
 let failed = 0;
 
-if (action === "all" || action === "combos") {
-  const cb = runComboCoverage();
-  console.log(`\n【combo 与混合面】问题 ${cb.errors.length}`);
-  cb.errors.forEach((e) => console.log("  ! " + e));
-  failed += cb.errors.length;
-}
+if (!CORE_MODE && fs.existsSync(LIB)) {
+  if (action === "all" || action === "combos") {
+    const cb = runComboCoverage();
+    console.log(`\n【combo 与混合面】问题 ${cb.errors.length}`);
+    cb.errors.forEach((e) => console.log("  ! " + e));
+    failed += cb.errors.length;
+  }
 
-if (action === "all" || action === "tex") {
-  const r = runTextures();
-  console.log(`\n【贴图】检查 ${r.checked} 个名字 → 问题 ${r.errors.length}`);
-  r.errors.forEach((e) => console.log("  ! " + e));
-  failed += r.errors.length;
-  const rb = runRefractBlank();
-  console.log(`\n【REFRACT 空白白图】问题 ${rb.errors.length}`);
-  rb.errors.forEach((e) => console.log("  ! " + e));
-  failed += rb.errors.length;
-  const ls = runLightShafts();
-  console.log(`\n【光照条 light_shafts】问题 ${ls.errors.length}`);
-  ls.errors.forEach((e) => console.log("  ! " + e));
-  failed += ls.errors.length;
-  const b3 = runBubbleSheet3();
-  console.log(`\n【气泡图集 bubble3】问题 ${b3.errors.length}`);
-  b3.errors.forEach((e) => console.log("  ! " + e));
-  failed += b3.errors.length;
-  const xw = runXrayWindow();
-  console.log(`\n【xray 开窗形状】问题 ${xw.errors.length}`);
-  xw.errors.forEach((e) => console.log("  ! " + e));
-  failed += xw.errors.length;
-  const r3 = runParticleRotation3D();
-  console.log(`\n【粒子 3D 旋转】问题 ${r3.errors.length}`);
-  r3.errors.forEach((e) => console.log("  ! " + e));
-  failed += r3.errors.length;
-  const rt = runRefractTangents();
-  console.log(`\n【REFRACT 切线】问题 ${rt.errors.length}`);
-  rt.errors.forEach((e) => console.log("  ! " + e));
-  failed += rt.errors.length;
-  const bf = runBuiltinFrames();
-  console.log(`\n【内置帧表】问题 ${bf.errors.length}`);
-  bf.errors.forEach((e) => console.log("  ! " + e));
-  failed += bf.errors.length;
-  const fb = runFrameBlend();
-  console.log(`\n【帧间交叉淡入】问题 ${fb.errors.length}`);
-  fb.errors.forEach((e) => console.log("  ! " + e));
-  failed += fb.errors.length;
+  if (action === "all" || action === "tex") {
+    const r = runTextures();
+    console.log(`\n【贴图】检查 ${r.checked} 个名字 → 问题 ${r.errors.length}`);
+    r.errors.forEach((e) => console.log("  ! " + e));
+    failed += r.errors.length;
+    const rb = runRefractBlank();
+    console.log(`\n【REFRACT 空白白图】问题 ${rb.errors.length}`);
+    rb.errors.forEach((e) => console.log("  ! " + e));
+    failed += rb.errors.length;
+    const ls = runLightShafts();
+    console.log(`\n【光照条 light_shafts】问题 ${ls.errors.length}`);
+    ls.errors.forEach((e) => console.log("  ! " + e));
+    failed += ls.errors.length;
+    const b3 = runBubbleSheet3();
+    console.log(`\n【气泡图集 bubble3】问题 ${b3.errors.length}`);
+    b3.errors.forEach((e) => console.log("  ! " + e));
+    failed += b3.errors.length;
+    const xw = runXrayWindow();
+    console.log(`\n【xray 开窗形状】问题 ${xw.errors.length}`);
+    xw.errors.forEach((e) => console.log("  ! " + e));
+    failed += xw.errors.length;
+    const r3 = runParticleRotation3D();
+    console.log(`\n【粒子 3D 旋转】问题 ${r3.errors.length}`);
+    r3.errors.forEach((e) => console.log("  ! " + e));
+    failed += r3.errors.length;
+    const rt = runRefractTangents();
+    console.log(`\n【REFRACT 切线】问题 ${rt.errors.length}`);
+    rt.errors.forEach((e) => console.log("  ! " + e));
+    failed += rt.errors.length;
+    const bf = runBuiltinFrames();
+    console.log(`\n【内置帧表】问题 ${bf.errors.length}`);
+    bf.errors.forEach((e) => console.log("  ! " + e));
+    failed += bf.errors.length;
+    const fb = runFrameBlend();
+    console.log(`\n【帧间交叉淡入】问题 ${fb.errors.length}`);
+    fb.errors.forEach((e) => console.log("  ! " + e));
+    failed += fb.errors.length;
+  }
 }
 if (action === "all" || action === "sim") {
   const r = runSim();
@@ -4032,65 +4115,76 @@ if (action === "all" || action === "sim") {
   r.errors.forEach((e) => console.log("  ! " + e));
   failed += r.errors.length;
 }
-if (action === "all" || action === "sim" || action === "events") {
-  const ec = runEventChildren();
-  console.log(`\n【事件子级 eventspawn/eventdeath】装配 ${ec.checked} 个子级 → 问题 ${ec.errors.length}`);
-  ec.errors.forEach((e) => console.log("  ! " + e));
-  failed += ec.errors.length;
-}
-if (action === "all" || action === "raster") {
-  const r = runRaster(action === "raster");
-  console.log(`\n【光栅】合成 ${r.scenes} 个场景 → 问题 ${r.errors.length}`);
-  r.errors.forEach((e) => console.log("  ! " + e));
-  failed += r.errors.length;
-}
-if (action === "all" || action === "nested" || action === "sim") {
-  const r = runNestedOrigins();
-  console.log(`\n【嵌套 origin】Matrix 列距 ${r.checked} 列 → 问题 ${r.errors.length}`);
-  r.errors.forEach((e) => console.log("  ! " + e));
-  failed += r.errors.length;
-  const uv = runMatrixSheetUv();
-  console.log(`\n【图集 UV】TEXS ${uv.checked} 张 → 问题 ${uv.errors.length}`);
-  uv.errors.forEach((e) => console.log("  ! " + e));
-  failed += uv.errors.length;
-  const glyph = runMatrixGlyphSize();
-  console.log(`\n【Matrix 字号】问题 ${glyph.errors.length}`);
-  glyph.errors.forEach((e) => console.log("  ! " + e));
-  failed += glyph.errors.length;
-  const ang = runLayerAngleRadians();
-  console.log(`\n【图层角度单位（1039919954 烟带倾角）】问题 ${ang.errors.length}`);
-  ang.errors.forEach((e) => console.log("  ! " + e));
-  failed += ang.errors.length;
-}
-if (action === "all" || action === "sim" || action === "trail") {
-  const r = runSpriteTrail();
-  console.log(`\n【Sprite Trail】系统 ${r.sawSpriteTrail} → 问题 ${r.errors.length}`);
-  r.errors.forEach((e) => console.log("  ! " + e));
-  failed += r.errors.length;
-  const rr = runRopeTrail();
-  console.log(`\n【Rope Trail】问题 ${rr.errors.length}`);
-  rr.errors.forEach((e) => console.log("  ! " + e));
-  failed += rr.errors.length;
-  const rp = runRope();
-  console.log(`\n【Rope 连续光束】问题 ${rp.errors.length}`);
-  rp.errors.forEach((e) => console.log("  ! " + e));
-  failed += rp.errors.length;
-  const wo = runWorldspaceAndOps();
-  console.log(`\n【worldspace / 振荡 / 恒力吸引】问题 ${wo.errors.length}`);
-  wo.errors.forEach((e) => console.log("  ! " + e));
-  failed += wo.errors.length;
+if (!CORE_MODE && fs.existsSync(LIB)) {
+  if (action === "all" || action === "sim" || action === "events") {
+    const ec = runEventChildren();
+    console.log(`\n【事件子级 eventspawn/eventdeath】装配 ${ec.checked} 个子级 → 问题 ${ec.errors.length}`);
+    ec.errors.forEach((e) => console.log("  ! " + e));
+    failed += ec.errors.length;
+  }
+  if (action === "all" || action === "raster") {
+    const r = runRaster(action === "raster");
+    console.log(`\n【光栅】合成 ${r.scenes} 个场景 → 问题 ${r.errors.length}`);
+    r.errors.forEach((e) => console.log("  ! " + e));
+    failed += r.errors.length;
+  }
+  if (action === "all" || action === "nested" || action === "sim") {
+    const r = runNestedOrigins();
+    console.log(`\n【嵌套 origin】Matrix 列距 ${r.checked} 列 → 问题 ${r.errors.length}`);
+    r.errors.forEach((e) => console.log("  ! " + e));
+    failed += r.errors.length;
+    const uv = runMatrixSheetUv();
+    console.log(`\n【图集 UV】TEXS ${uv.checked} 张 → 问题 ${uv.errors.length}`);
+    uv.errors.forEach((e) => console.log("  ! " + e));
+    failed += uv.errors.length;
+    const glyph = runMatrixGlyphSize();
+    console.log(`\n【Matrix 字号】问题 ${glyph.errors.length}`);
+    glyph.errors.forEach((e) => console.log("  ! " + e));
+    failed += glyph.errors.length;
+    const ang = runLayerAngleRadians();
+    console.log(`\n【图层角度单位（1039919954 烟带倾角）】问题 ${ang.errors.length}`);
+    ang.errors.forEach((e) => console.log("  ! " + e));
+    failed += ang.errors.length;
+  }
+  if (action === "all" || action === "sim" || action === "trail") {
+    const r = runSpriteTrail();
+    console.log(`\n【Sprite Trail】系统 ${r.sawSpriteTrail} → 问题 ${r.errors.length}`);
+    r.errors.forEach((e) => console.log("  ! " + e));
+    failed += r.errors.length;
+    const rr = runRopeTrail();
+    console.log(`\n【Rope Trail】问题 ${rr.errors.length}`);
+    rr.errors.forEach((e) => console.log("  ! " + e));
+    failed += rr.errors.length;
+    const rp = runRope();
+    console.log(`\n【Rope 连续光束】问题 ${rp.errors.length}`);
+    rp.errors.forEach((e) => console.log("  ! " + e));
+    failed += rp.errors.length;
+    const wo = runWorldspaceAndOps();
+    console.log(`\n【worldspace / 振荡 / 恒力吸引】问题 ${wo.errors.length}`);
+    wo.errors.forEach((e) => console.log("  ! " + e));
+    failed += wo.errors.length;
+    const ob = runOverbright();
+    console.log(`\n【Overbright】问题 ${ob.errors.length}`);
+    ob.errors.forEach((e) => console.log("  ! " + e));
+    failed += ob.errors.length;
+    const sr = runSoftRim();
+    console.log(`\n【精灵硬边封印】问题 ${sr.errors.length}`);
+    sr.errors.forEach((e) => console.log("  ! " + e));
+    failed += sr.errors.length;
+    const pw = runPrewarmBudget();
+    console.log(`\n【预热步数预算（3509806978 卡死回归）】问题 ${pw.length}`);
+    pw.forEach((e) => console.log("  ! " + e));
+    failed += pw.length;
+  }
+} else if (action === "all" || action === "sim" || action === "trail") {
   const ob = runOverbright();
-  console.log(`\n【Overbright】问题 ${ob.errors.length}`);
+  console.log(`\n【Overbright（core）】问题 ${ob.errors.length}`);
   ob.errors.forEach((e) => console.log("  ! " + e));
   failed += ob.errors.length;
   const sr = runSoftRim();
-  console.log(`\n【精灵硬边封印】问题 ${sr.errors.length}`);
+  console.log(`\n【精灵硬边封印（core）】问题 ${sr.errors.length}`);
   sr.errors.forEach((e) => console.log("  ! " + e));
   failed += sr.errors.length;
-  const pw = runPrewarmBudget();
-  console.log(`\n【预热步数预算（3509806978 卡死回归）】问题 ${pw.length}`);
-  pw.forEach((e) => console.log("  ! " + e));
-  failed += pw.length;
 }
 
 {

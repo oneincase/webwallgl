@@ -28,12 +28,12 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { LIB, ROOT, itemDir, createChecker } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, itemDir, createChecker, CORE_MODE } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker({ echo: true });
 
-/** `--quick`：跳过语料段（不读壁纸库），只跑合成夹具段。与 `WE_LIBRARY=/nonexistent` 等效。 */
-const QUICK = process.argv.includes("--quick");
+/** `--quick` / `--core`：跳过语料段（不读壁纸库），只跑合成夹具段。与 `WE_LIBRARY=/nonexistent` 等效。 */
+const QUICK = process.argv.includes("--quick") || CORE_MODE;
 
 /** 含 puppet / 真 3D 网格的壁纸（MDL 解析的覆盖面：蒙皮、附着点、静止姿势、真网格） */
 const ITEMS = process.env.WE_MDL_ITEMS

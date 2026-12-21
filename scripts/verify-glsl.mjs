@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import os from "node:os";
-import { LIB, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { LIB, imp, createChecker, dec, hasLibrary } from "./lib/verify-kit.mjs";
 
 if (spawnSync("glslangValidator", ["--version"]).status !== 0) {
   console.log("跳过：未找到 glslangValidator");
@@ -84,7 +84,7 @@ for (const [name, src, expect] of CASES) {
 }
 console.log(`单元用例：${CASES.length + 2} 项，失败 ${errors.length}`);
 
-if (!process.argv.includes("--quick") && fs.existsSync(LIB)) {
+if (!process.argv.includes("--quick") && hasLibrary()) {
   const { WE_SHADER_HEADERS } = await imp("renderer/vendor/we-scene/headers.ts");
   const { WE_BUILTIN_SHADERS } = await imp("renderer/vendor/we-scene/shaders-builtin.ts");
   const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");

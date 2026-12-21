@@ -1,871 +1,51 @@
-import { mat4Identity, mat4Multiply, mat4Ortho, mat4RotateX, mat4RotateY, mat4RotateZ, mat4Translate, mat4Scale, mat4Invert, mat4Transpose, mat4TransformPoint, buildCamera, buildLayerPerspectiveVP, isPerspectiveScene, layerParallaxOffset, resolveParallaxFormula, parallaxDepthFactor, layerWorldOrigin, letterboxBands } from './math.js'
-import { hlsl2glsl } from './hlsl2glsl.js'
+import { mat4Identity, mat4Multiply, mat4Transpose, mat4Ortho, mat4Translate, mat4Scale, mat4TransformPoint, buildCamera, buildLayerPerspectiveVP, resolveParallaxFormula, letterboxBands } from './math.js'
 // WebGL2 pass 管线：copy → 效果链（FBO 乒乓）→ 合成。层 FBO 正立（v-down）。
-// ALIGN/makeTexture* re-export 供 hittest / verify 与本文件共用同一份。
-import { COLOR_BLEND_GL, BLEND_PREP, COMPOSITE_BLEND_FRAG, COPY_VERT, COPY_FRAG, COPY_LIT_VERT, COPY_LIT_FRAG, COMPOSITE_FRAG, BACKDROP_FRAG, FXAA_FRAG, BLOOM_LIGHTMAP_VERT, BLOOM_LIGHTMAP_FRAG, BLOOM_BLUR_VERT, BLOOM_BLUR_FRAG, BLOOM_APPLY_FRAG, TONEMAP_FRAG, layerQuadVerts, passQuadVerts, passQuadVertsYUp, localQuadVerts, localQuadVertsYup, GL_TYPES, ALIGN } from './renderer-glsl.js'
-import { linkProgram, linkProgramParallel, compile, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
+// 从子模块 re-export 纯函数与常量，保持 renderer.js 单一入口。
+import {
+  COLOR_BLEND_GL, BLEND_PREP, COMPOSITE_BLEND_FRAG, COPY_VERT, COPY_FRAG, COPY_LIT_VERT, COPY_LIT_FRAG,
+  COMPOSITE_FRAG, BACKDROP_FRAG, FXAA_FRAG, BLOOM_LIGHTMAP_VERT, BLOOM_LIGHTMAP_FRAG, BLOOM_BLUR_VERT,
+  BLOOM_BLUR_FRAG, BLOOM_APPLY_FRAG, TONEMAP_FRAG, layerQuadVerts, passQuadVerts, passQuadVertsYUp,
+  localQuadVerts, localQuadVertsYup, ALIGN,
+} from './renderer-glsl.js'
+import { linkProgram, parseVec3Local, makeTexture, makeTextureMip, makeCompressedTextureMip, compressedFormatFor, makeR8TextureMip } from './gl-util.js'
 import { createGlRegistry } from './gl-registry.js'
-import { createFsr31Upscaler } from './fsr31.js'
-import { createFsr31CompositeInputs } from './fsr31-composite.js'
-import { createFsr31SceneInputs, fsr31DepthToView, fsr31Jitter, fsr31LayerDepth, fsr31RenderSize, FSR31_SCENE_FOV } from './fsr31-scene.js'
-import { createAnimation, linkAnimations } from './animation.js'
-// applyBlending：WE 32 个混合模式的 CPU 逐字实现，供 applyColorBlendCPU 在
-// shader 侧混合的模式下做参考（effects.js 零 import，不构成环）。
-import { applyBlending } from './effects.js'
+import {
+  chainAlphaMeaningful, layerWantsPreserveBackdrop, layerWantsComposeBackdrop, collectGroupDescendantIds,
+  colorBlendPlan, layerCompositeBlendMode, effectPassNeedsClear, needsShaderBlend, applyColorBlendCPU,
+  effectFboSize, clampCompositeFboSize, bloomPostParams, layerColorAmbient, createFboSystem,
+} from './renderer-fbo.js'
+import {
+  lightWorldPosition, lightColorIntensity, lightRadiusOf, lightExponentOf, MAX_SCENE_LIGHTS,
+  lightModelForShader, lightLaneForModel, litBaseLocalToWorld, collectSceneLights, createLightController,
+} from './renderer-lights.js'
+import {
+  cameraShakeOffset, daytimeFraction, puppetAnimMargin, layerCullBoundsOf, layerBoundsOutsideRoi,
+  createCameraTransformController,
+} from './renderer-camera.js'
+import { loadFsrModules, createFsrController } from './renderer-fsr.js'
+import {
+  xrayUvScale, XRAY_IDLE_LAYER_UV, xrayShouldParkPointer, rewriteXrayFragScale, indexMatMetaLower,
+  parseSamplerPaintDefaultColor, lookupMatMeta, effectComboKey, createMaterialRuntime,
+} from './renderer-materials.js'
+import { compositeSourceQuadSize, compositeSourcePlacement, createMeshDrawer } from './renderer-mesh.js'
+import {
+  SHADOW_QUALITY, SHADOW_TYPE, SHADOW_TEX_UNIT, SHADOW_ATLAS_SIZE, SHADOW_PCF_OFFSETS, POINT_CUBE_FACES,
+  normalizeShadowQuality, lightForwardVector, computePointShadowFace, projectPointShadowJS, isShadowCasterLayer,
+  buildDirectionalLightVP, buildSpotLightVP, buildPointFaceVPs, allocateShadowSlots, createShadowSystem,
+} from './renderer-shadows.js'
 
-/**
- * [we-scene patch] puppet 骨骼动画能把网格推出层矩形多远（视锥裁剪的额外余量，[x, y] 像素）。
- *
- * 视锥裁剪判的是图层的**静态** origin，可 puppet 的网格是被骨骼动画推着走的：
- * 「停在屏外、靠动画开进画面」的层会被每帧裁掉，动画永远播不出来。
- * 2477602742 的三节火车 origin 在 x=5613/11478/17315（场景仅 2560 宽），
- * Train2/Train3 静态判定下必被裁；它们的动画把根骨拉出 18000+px，正是驶过道口的那几秒。
- * 症状是道口灯闪、栏杆落、汽笛响，唯独没有车。
- *
- * 单独导出而非内联在 isLayerOffscreen 里，是为了能被 verify-groups 直接调用做回归 ——
- * 内联时只能用正则近似检查接线，改坏了测不出来。
- */
-export function puppetAnimMargin(layer) {
-  const b = layer && layer.puppet && layer.puppet.animBound
-  if (!b) return [0, 0]
-  // 两轴量级差很大（火车 x=18046 / y=4425），必须分轴，共用一个余量会过度放宽
-  return [b.x * Math.abs(layer.scale[0]), b.y * Math.abs(layer.scale[1])]
-}
-
-/**
- * [we-scene patch] 图层的「裁剪包围盒」：世界 AABB 中心/半宽高 + 余量（**纯函数**）。
- *
- * 从 isLayerOffscreen 的闭包内提到模块级导出，理由与上面的 puppetAnimMargin 逐字相同：
- * 视锥裁剪与 ROI 图层裁剪（V5 方案 E）必须共用**同一份** AABB/余量口径（视差上界、
- * puppet 动画余量这类「多裁一层就是事故」的逻辑只允许一个真源），而内联在
- * createRenderer 闭包里时 verify 只能用正则近似检查接线 —— **改坏了测不出来**。
- * 提到模块级之后 verify-occlusion 可以直接调用它做行为断言（同 puppetAnimMargin 被
- * verify-groups 直接调用的先例）。
- *
- * parallaxCtx 必须由调用方传入（renderScene 每帧就地更新它，是闭包态）；
- * 其余输入全部来自 layer / cam。返回 null = 该层不参与任何 AABB 裁剪
- * （透视场景 / 透视图层 / 尺寸未知），调用方照画。
- */
-export function layerCullBoundsOf(layer, cam, parallaxCtx) {
-  // 透视场景的世界单位不是像素，2D AABB 裁剪会把几乎所有层判到窗外。
-  if (cam && cam.perspective) return null
-  // perspective 图层：X/Y 旋转 + 透视投影后 2D AABB 不再成立（旋转可以把屏外
-  // 边缘转进画面），停用裁剪。
-  if (layer.perspective) return null
-  const sw = layer.size[0] * layer.scale[0]
-  const sh = layer.size[1] * layer.scale[1]
-  // 尺寸未知（0）的层不裁：文字/声音/纯效果层的 size 常为 0，但仍可能有内容
-  if (sw === 0 || sh === 0) return null
-  // 负缩放（镜像）会让宽高为负，取绝对值才是真实包围盒
-  let halfW = Math.abs(sw) / 2
-  let halfH = Math.abs(sh) / 2
-  // 旋转后的 AABB：用旋转矩阵作用于半宽半高向量，取绝对值之和
-  const ang = layer.angles[2]
-  if (ang !== 0) {
-    const c = Math.abs(Math.cos(ang))
-    const s = Math.abs(Math.sin(ang))
-    const rw = halfW * c + halfH * s
-    const rh = halfW * s + halfH * c
-    halfW = rw
-    halfH = rh
-  }
-  const cx = layer.origin[0]
-  const cy = cam.projH - layer.origin[1]
-  // 视差与相机抖动会让层浮动；留余量避免边缘层被误裁。
-  // 注意：**相机抖动（camerashake）没有进这个余量**（它右乘到 viewProj 上做世界平移，
-  // cam 自身不变）。当前语料 21 张开启抖动的场景 roughness 全部 ≤1，峰值 ≤12.2px
-  // （1080p）≪ 64px，所以不可触发；若将来出现 roughness>1 且 amp 较大的场景，
-  // 这里需要补上 shake 位移，否则 ROI 会在摇镜时误裁可见区边缘的层。
-  let margin = 64
-  if (layer.parallaxDepthOwn || layer.parallaxDepth || layer.parallaxDepthProp) {
-    if (parallaxCtx.active && parallaxCtx.mode === 'mirage') {
-      // 引擎原式上界 = |anchor − center + mouse| × |d| × amount（静态项也计入，
-      // 见 math.js mirageParallaxOffset）
-      const depth = layer.parallaxDepthProp || layer.parallaxDepth || [0, 0]
-      const anchor = layer.parallaxAnchor || [cx, cam.projH - cy]
-      const ox = Math.abs(anchor[0] - parallaxCtx.cx + parallaxCtx.mx) * Math.abs(depth[0]) * parallaxCtx.amount
-      const oy = Math.abs(anchor[1] - parallaxCtx.cy + parallaxCtx.my) * Math.abs(depth[1]) * parallaxCtx.amount
-      margin += ox + oy
-    } else if (parallaxCtx.active && layer.parallaxDepth) {
-      // Legacy 上界 = |d|/2 × |parOff|（parOff 已 60px 封顶）
-      margin += Math.abs(parallaxDepthFactor(layer.parallaxDepth[0]) * parallaxCtx.lx)
-      margin += Math.abs(parallaxDepthFactor(layer.parallaxDepth[1]) * parallaxCtx.ly)
-    }
-  }
-  // [we-scene patch] puppet 的骨骼动画会把网格推离 origin，而这里判的是**静态** origin，
-  // 于是「停在屏外、靠动画开进来」的层会被每帧裁掉，动画永远播不出来。
-  // 2477602742 的三节火车 origin 在 x=5613/11478/17315（场景仅 2560 宽），
-  // 动画把根骨从 +102 拉到 -17944 —— 那正是火车驶过道口的那几秒。
-  // 症状是道口灯闪、栏杆落、汽笛响，唯独没有车。
-  const ext = puppetAnimMargin(layer)
-  return { cx, cy, halfW, halfH, marginX: margin + ext[0], marginY: margin + ext[1] }
-}
-
-/**
- * [we-scene patch] ROI 相交判定（**纯函数**，isLayerOutsideRoi 与 verify 共用）：
- * 包围盒（已含与视锥裁剪同源的余量）与**全部** ROI 世界矩形都不相交 → true（可跳过）。
- * 多矩形天然支持：任一相交就画。
- *
- * 这里是**严格**相交（`>` / `<`）：边界接触算不相交 → 跳过。余量已把 AABB 外扩，
- * 边界接触意味着图层本体离 ROI 至少一个余量，必然落在可见区之外 —— 保守方向仍是
- * 「多画」，只有确认完全不相交才跳（漏画在 preserveDrawingBuffer 画布上会留陈旧像素）。
- */
-export function layerBoundsOutsideRoi(b, roiRects) {
-  // 没有 ROI（undefined / 空表）= 不裁 —— 宿主没推遮挡时与引入本功能前**零行为差**
-  if (!roiRects || roiRects.length === 0) return false
-  // 包围盒未知（透视场景 / 透视图层 / 尺寸 0）→ 不裁，照画
-  if (!b) return false
-  for (let i = 0; i < roiRects.length; i++) {
-    const r = roiRects[i]
-    if (
-      b.cx + b.halfW + b.marginX > r.x0 &&
-      b.cx - b.halfW - b.marginX < r.x1 &&
-      b.cy + b.halfH + b.marginY > r.y0 &&
-      b.cy - b.halfH - b.marginY < r.y1
-    ) {
-      return false
-    }
-  }
-  return true
-}
-
-/**
- * [we-scene patch] 容器效果链输出的 alpha 是否携带形状信息（合成方式判据）。
- * 抽成纯函数供 renderer 与 verifier 单源共用（复合层合成 3395777145 白屏根因）：
- *  - 任一 pass 写 `float alpha = <非 scene.a>`（Simple_Audio_Bars 的 bar*opacity）→ 有信息；
- *  - 任一 pass 调用 `BlendTransparency(` **且** WRITEALPHA 把波形写进 alpha
- *    （`ApplyBlending(..., opacity * wave.a)` / `vec4(u_color, u_brightness * smoothed)`）
- *    → 有信息：alpha 按波形成形，rgb 常自带背景，按 SRC_ALPHA 合成；误判成「无信息 →
- *    加法」会把背景叠两遍 → 整屏泛白（3395777145）。
- *  - WRITEALPHA=0（默认）时 wave.a 恒 1 且不参与 rgb 权重，`BlendTransparency(Normal)`
- *    仍等于 scene.a —— 形状只在 rgb。此时必须判「无信息 → 加法」，否则空画布 / 组
- *    FBO 下 a=0 会让波形消失；再叠主画布 passthrough（RGB8→a=1）则整块变成不透明底
- *    （3078285611 歌手名下「音频识别跳动」）。
- */
-export function chainAlphaMeaningful(fragSources) {
-  for (const src of fragSources || []) {
-    if (typeof src !== 'string') continue
-    const m = src.match(/\bfloat\s+alpha\s*=\s*([^;]+);/)
-    if (m && !/^\s*scene\s*\.\s*a\s*$/.test(m[1])) return true
-    if (src.includes('BlendTransparency(')) {
-      // WRITEALPHA=1：波形进 alpha（混合权重乘 wave.a，或 wave = vec4(color, smoothed)）
-      if (/ApplyBlending\s*\([^;]*wave\.a/.test(src)) return true
-      if (/vec4\s*\(\s*u_color\s*,\s*u_brightness\s*\*\s*smoothed\s*\)/.test(src)) return true
-      // WRITEALPHA=0：仅有 BlendTransparency 调用不足以说明 alpha 携带形状
-      continue
-    }
-  }
-  return false
-}
-
-/**
- * [we-scene patch] 空容器效果把 Transparency 设成 Preserve（combo=0）时，
- * shader 写 `alpha = scene.a`。空画布 scene.a=0 ⇒ 音条整层消失或变成一块纯色。
- * 作者要的是「叠在已画内容上、没 bar 的地方保持原样」，等价于 passthrough。
- * 3233141951「剑音条」显式 TRANSPARENCY=0 却没打 passthrough 旗标；中音条走默认
- * REPLACE（1），不走这条。
- */
-export function layerWantsPreserveBackdrop(layer) {
-  for (const e of (layer && layer.effects) || []) {
-    if (e.visible === false) continue
-    const n = Math.max((e.passes || []).length, (e.materialPasses || []).length)
-    for (let i = 0; i < n; i++) {
-      const pc = (e.passes && e.passes[i] && e.passes[i].combos) || {}
-      const mc = (e.materialPasses && e.materialPasses[i] && e.materialPasses[i].combos) || {}
-      const t = pc.TRANSPARENCY !== undefined ? pc.TRANSPARENCY : mc.TRANSPARENCY
-      if (Number(t) === 0) return true
-    }
-  }
-  return false
-}
-
-/**
- * [we-scene patch] 空 composelayer（无子层）挂效果时，层内容 = 身后已渲染画面。
- *
- * WE 编辑器「可调整组合层」默认不写 `config.passthrough`（全库 36 处：
- * CRT / vignette / 模糊 / 滤镜），但语义就是一块局部后期画布，着色器采
- * `g_Texture0` framebuffer。fullscreenlayer 已走 `isPostProcess`；有子层的
- * 走 groupTex。空画布 +「alpha 无信息 → 加法」会把效果链输出的黑底不透明
- * 盖住背景 —— 3798926489 GlitchGirl 人物还在、彩色故障底没了，诊断正好是
- * `container "Adjustable Composition Layer" alpha 无信息 → 加法`。
- * 已显式 passthrough 的 98 处路径不变。
- */
-export function layerWantsComposeBackdrop(layer) {
-  // 无子层的 composelayer：效果链输入默认是身后画面（3798926489 的 crt/vhs/vignette 滤镜链、
-  // 官方真值证实必须喂身后画面）。但作者在 WE 编辑器里显式关掉「复制背景」时
-  // （copybackground === false，例：3351179520 的 393 circular_text / 103 音条）
-  // 层内容必须是自己的空画布，否则滤镜把整块背景副本重新合成一遍 ⇒ 画面中部出现大斜面。
-  if (!layer || !layer.isContainer || layer.hasChildren) return false
-  // 只有作者**显式**写进 scene.json 的 copybackground:false 才算「不要背景」；
-  // 键不存在时（3798926489 的 crt/vhs/vignette）仍是回读身后画面。
-  if (layer.copybackgroundExplicit && layer.copybackground === false) return false
-  return true
-}
-
-/**
- * [we-scene patch] 组渲染目标要收进 FBO / 主循环跳过的图层 id。
- *
- * `layer.childIds` 只有**直接**孩子。3787937755 的「可调整组合层」1361 挂
- * depthparallax，直接孩子只有身子 68；眼睛 1115、手 72 是 68 的孩子。
- * 只 add 直接 childIds 的话，身子进组吃视差，眼睛在主循环按世界坐标另画，
- * 鼠标一动就从眼眶里滑出去。全库 6 个组容器带孙层 / 5 张壁纸。
- *
- * 粒子和后期层不进组（renderContainerGroup 本来就不画它们），留给主循环。
- */
-export function collectGroupDescendantIds(layer, layerById, out) {
-  if (!out) out = new Set()
-  if (!layerById) return out
-  for (const id of layer.childIds || []) {
-    const child = layerById.get(id)
-    if (!child || child.particle || child.isPostProcess) continue
-    out.add(id)
-    collectGroupDescendantIds(child, layerById, out)
-  }
-  return out
-}
-
-/**
- * [we-scene patch] 图层 colorBlendMode → GL 混合模式名 + shader 侧源色预处理档位。
- *
- * 返回 `{ mode, prep }`：`mode` 交给 blendFunc 选因子，`prep` 是 u_BlendPrep 的值
- * （0=直通 / 1=乘 src.a / 2=向白插值）。**两者必须配套**，单独改一边就错。
- *
- * WE 的语义是 `mix(dst, Blend(dst, src), op)`，op 含层 alpha × 效果链写出的 alpha：
- *   Screen   展开 = dst + op*(src - dst*src)
- *   Multiply 展开 = dst*(1 - op + op*src)
- * op 都乘在 **src 一侧**，而固定管线的 dst 因子只有 ONE_MINUS_SRC_COLOR / SRC_COLOR
- * 这种「原样的 src」可选 —— op 不可能在 blendFunc 里表达，只能预先合进 src.rgb：
- *   Screen  : src' = src*op          ⇒ blendFunc(ONE, ONE_MINUS_SRC_COLOR)
- *   Multiply: src' = mix(1, src, op) ⇒ blendFunc(DST_COLOR, ZERO)
- * 取 1 / 0 分别是两种混合的单位元（Screen 叠黑不变、Multiply 叠白不变），
- * 故 op=0 时精确退化为「这一层不存在」。
- *
- * 不做预处理的后果：src.a 在 blendFunc 里根本没出现，任何半透明层都按**全不透明**合成。
- * 3789462324「Clouds Back」层 alpha=0.5、opacity 效果再乘 0.26（实际 0.13），
- * 却把云按 100% 盖在人物脸上 —— 即用户报的「云被渲染在人物前面」。
- * 归属证据：把该层 colorBlendMode 由 7 改成 0（走 translucent，正确用了 SRC_ALPHA）
- * 人物立刻干净。
- *
- * 单独导出而非内联进 setColorBlend，是为了能被 verify-groups 直接调用做数值回归 ——
- * 内联时只能用正则近似检查接线，改坏了测不出来（见 G 区块同样的教训）。
- */
-export function colorBlendPlan(colorBlendMode) {
-  const mode = COLOR_BLEND_GL[colorBlendMode] || 'translucent'
-  return { mode, prep: BLEND_PREP[mode] || 0 }
-}
-
-/**
- * 层最终合成到画布时用哪个混合模式。
- *
- * 优先 scene.json 对象自带的 colorBlendMode（非 0）；对象没写（默认 0）时回退到
- * **基色材质的 blending 字段**：材质声明 additive 的发光层（黑底光斑贴图，
- * 2734266359 的两个 spot overlay）必须加法合成，否则全不透明黑底按 translucent
- * 糊成一整块黑方块。全库「additive 材质 + 对象无 colorBlendMode」只有 3 层
- * （2734266359 ×2、3789604238 ×1），其余 additive 材质的对象都带 colorBlendMode，
- * 所以这个回退不会改变既有壁纸的行为。纯函数，verify-groups 直接跑。
- */
-export function layerCompositeBlendMode(colorBlendMode, materialBlending) {
-  const m = Number(colorBlendMode)
-  if (Number.isFinite(m) && m !== 0) return m
-  return materialBlending === 'additive' ? 9 : (Number.isFinite(m) ? m : 0)
-}
-
-/**
- * 效果链里「这个 pass 开始前要不要先清空写入目标」。
- *
- * 三档语义（与 WE 的 loadOp 对齐）：
- *   · normal/其它      → DONT_CARE + force_clear，**总是清**（栅格化没画到的区域会
- *                        原样留下目标旧内容，见 3486806915 的白楔）。
- *   · translucent/additive → LOAD 语义，**保留目标**，链中间的 pass 就靠这个把本 pass
- *                        叠到上一 pass 的输出上。
- *   · 但 LOAD 语义的前提是「目标里装着**本帧**已经画好的东西」。乒乓缓冲 fboB 没有
- *     对应的清理点：`getFBO` 的缓存键只有 `tag|WxH|format`，tag 是字面量 'pong'
- *     （不含 layer.id），命中即原样复用 —— 于是 fboB 会带着**上一帧**的内容跨帧存活。
- *     链的第一个 pass（尤其是单 pass 链）写 fboB 时，LOAD 的叠加对象就是上一帧残留，
- *     而链尾又会把 fboB 直接当结果合成出去。
- *
- * 后果（实测）：单 pass + additive + 大面积蒙版的工坊壁纸，r8 贴图经 fromR8 解出
- * alpha≡1 ⇒ `blendFuncSeparate(SRC_ALPHA, ONE, …)` 的 SRC_ALPHA 恒为 1 ⇒ 每帧满量
- * 叠加，几十帧后饱和成**蒙版形状的纯白块**（作者侧看是「壁纸右侧一大片白」）。
- * 桌面 WE 不受影响，因为它是每帧重建渲染目标。
- *
- * 修法就是这里：本帧**第一次**写 fboB 时无条件清一次，语义回到「每帧从干净目标
- * 开始」。链中后续 pass 仍走 LOAD，交错读写不受影响。
- *
- * 纯函数，verify-fx-chain-clear 直接跑数值回归。
- */
-export function effectPassNeedsClear(hasTarget, blendMode, targetIsPong, firstPongWrite) {
-  if (hasTarget) return false
-  if (targetIsPong && firstPongWrite) return true
-  return blendMode !== 'translucent' && blendMode !== 'additive'
-}
-
-/**
- * [we-scene patch] 这个 colorBlendMode 是否必须走 shader 侧混合（回读背景）。
- *
- * COLOR_BLEND_GL 只收录能用固定管线 blendFunc 表达的 5 个编号（2/6/7/9/31）。
- * 其余非 0 编号此前一律回退 translucent —— 即「按不透明色盖上去」，对
- * ColorBurn / Overlay / SoftLight / HSL 系这些 dst 的非线性函数完全不成立。
- *
- * 实测后果（3287715210「发光少女」，用户报「壁纸不显示人物」）：作者在人物层
- * **之上**放了一张 7200x4800 的渐变图，colorBlendMode=3（ColorBurn）。该图是
- * JPEG——没有 alpha 通道，解码后 alpha 恒 1——所以 translucent 回退把它当成
- * 一张完全不透明的幕布，人物 100% 被盖住。作者预览图里人物清晰可见，渐变只是
- * 一层染色。
- *
- * mode 0（Normal）与缺省不在此列：它们的语义本就是 translucent 的 mix，
- * 固定管线精确表达，走回读只是白烧一次画布拷贝。
- *
- * 影响面（本地库 246 张全扫）：16 个编号 / 65 层 / 约 30 张壁纸此前静默走错。
- * 单独导出而非内联，是为了让离线判据能直接调用做数值回归。
- */
-export function needsShaderBlend(colorBlendMode) {
-  const m = Number(colorBlendMode)
-  if (!Number.isFinite(m) || m === 0) return false
-  return !COLOR_BLEND_GL[m]
-}
-
-/**
- * [we-scene patch] colorBlendPlan 的 CPU 参考实现：给定 dst/src/op 算出合成结果。
- * 与 GPU 路径**同源**（同一张 COLOR_BLEND_GL / BLEND_PREP 表 + 同样的因子），
- * 供 verify-groups 逐模式核对代数恒等式。改了 GPU 侧却没同步这里，测试会立刻炸。
- */
-export function applyColorBlendCPU(colorBlendMode, dst, src, op) {
-  // shader 侧混合的模式：CPU 参考就是 applyBlending 本体（effects.js 那份逐字实现），
-  // 不能套固定管线那套因子推导 —— 两条路径的代数完全不同。
-  if (needsShaderBlend(colorBlendMode)) {
-    return applyBlending(colorBlendMode, [dst, dst, dst], [src, src, src], op)[0]
-  }
-  const { mode, prep } = colorBlendPlan(colorBlendMode)
-  // shader 侧的 u_BlendPrep
-  let s = src
-  if (prep === 1) s = src * op
-  else if (prep === 2) s = 1 - op + src * op
-  // 固定管线的 blendFunc
-  if (mode === 'screen') return s + dst * (1 - s) // (ONE, ONE_MINUS_SRC_COLOR)
-  if (mode === 'multiply') return dst * s // (DST_COLOR, ZERO)
-  if (mode === 'additive') return dst + src * op // (SRC_ALPHA, ONE)
-  return dst * (1 - op) + src * op // translucent (SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
-}
-
-/**
- * 效果自定义 FBO 的像素尺寸。
- *
- * `scale`：相对层 FBO 的除数（2 = 半分辨率），工坊 bloom/bokeh 用这个。
- * `fit`：长边上限。cursorripple 的 `_rt_EightBuffer*` 写 `fit: 512`，配套蒙版
- * 按这个分辨率绘制（3299228616 的 simulate 蒙版就是 512×288 = 3840×2160 纳入
- * 512 长边）。忽略 fit 时力场跑在整层（4K），`simTexel * 100` 的邻域在 UV 里
- * 缩了 7.5 倍，8bit 每帧再减 1/255，波还没传开就被量化掉 —— 看起来就是
- * 「鼠标涟漪没触发」。
- *
- * 单独导出给 verify-pointer 做数值回归：改坏了公式，离线就能红。
- */
-export function effectFboSize(fboDef, baseW, baseH) {
-  const scale = (fboDef && Number(fboDef.scale)) || 1
-  let w = Math.max(1, Math.round(baseW / (scale || 1)))
-  let h = Math.max(1, Math.round(baseH / (scale || 1)))
-  const fit = fboDef && Number(fboDef.fit)
-  if (Number.isFinite(fit) && fit > 0) {
-    const long = Math.max(w, h)
-    if (long > fit) {
-      const s = fit / long
-      w = Math.max(1, Math.round(w * s))
-      h = Math.max(1, Math.round(h * s))
-    }
-  }
-  return [w, h]
-}
-
-/**
- * [we-scene patch 3448845950] 跨层合成源 FBO 的尺寸钳制。
- *
- * 素材层（`visible:false` 的隐藏层，被 `_rt_imageLayerComposite_<id>_a` 引用）
- * 的 FBO 按「层尺寸 × 层缩放」开。**文本素材层**的尺寸是 autosize 长出来的：
- * 3448845950 的「圆盘文字」（环形文字遮罩）报 13136×736，而 MAX_TEXTURE_SIZE
- * 只有 8192 的机器上 texImage2D 直接 INVALID_VALUE —— 附件尺寸为 0 的 FBO，
- * 之后每次 clear/draw 都是 GL_INVALID_FRAMEBUFFER_OPERATION（每帧刷屏），
- * `_rt_imageLayerComposite_102_a` 整张作废，引用它的那一层拿不到遮罩。
- *
- * 钳法：等比缩到长边 ≤ maxTex，并把同一个 k 交给调用方折进源层的 scale
- * （quad 恰好铺满缩小后的 FBO，UV 关系不变）。
- *
- * 单独导出给 verify-groups 做数值回归：改坏了钳制比例，离线就能红。
- *
- * @param {number} swRaw 源层像素宽（size[0] × |scale[0]|）
- * @param {number} shRaw 源层像素高
- * @param {number} maxTex GL_MAX_TEXTURE_SIZE
- * @returns {{width:number, height:number, k:number}} 钳后尺寸与缩放系数（k ≤ 1）
- */
-export function clampCompositeFboSize(swRaw, shRaw, maxTex) {
-  const sw = Math.max(1, Math.round(Math.abs(swRaw) || 1))
-  const sh = Math.max(1, Math.round(Math.abs(shRaw) || 1))
-  const limit = Math.max(1, Math.floor(Number(maxTex) || 1))
-  const k = Math.min(1, limit / sw, limit / sh)
-  return {
-    width: Math.max(1, Math.round(sw * k)),
-    height: Math.max(1, Math.round(sh * k)),
-    k,
-  }
-}
-
-/**
- * 内置 Bloom 后期（general.bloom）的参数解析。纯函数，离线判据直接跑这个。
- *
- * 「HDR 切换无效果」的根因是 general.bloom 没有任何消费者（壁纸把 hdr 属性绑在
- * `general.bloom` 上做 SDR/HDR 后期切换）。参数到 WE 内置 Bloom（localeffects
- * 2822917890）uniform 的映射，按字段名与材质注释逐一对号：
- *   bloomhdrscatter → u_radius（材质 label 就叫 "Scatter"）；bloomhdriterations →
- *   u_iterations；bloomhdrstrength / bloomstrength → u_strength；bloomhdrthreshold /
- *   bloomthreshold → u_threshold；bloomhdrfeather → u_damp（"Damp brightness"，
- *   亮部阈值软边；命名对应是推断，语料值 0~0.3 落在合理区间）；bloomtint → u_tint。
- *
- * `general.hdr === true`（场景以 HDR 模式保存的旗标，全库 4 张 hdr 绑定壁纸都是
- * true）用 bloomhdr* 家族；否则用经典 strength/threshold/tint，未指定的迭代/散射/
- * 软边取材质默认 8 / 3 / 0.5。strength ≤ 0.001 时 WE 原 shader 全部分支直通
- * （light_map/blur 输出 0、apply 直通场景），等价于无 bloom —— 调用方据此跳过。
- *
- * ⛔ **HDR 家族（metric=1）的分支是「冻结」的，禁止再动**（用户指令，2026-10-03）：
- * 2026-10-03 曾按官方素材把 HDR 家族换成 `hdr_downsample`/`combine_hdr` 的 **fp16 金字塔链**
- * （提交 c936db5），实机验证显示**改坏了 HDR 壁纸**，随后整条回滚（提交 f147d8a）。结论：
- * HDR 家族**保持本文件这套 SDR 等效校准**（raw sRGB 亮度 + smoothstep 软窗口 + strength 双乘），
- * 它是当年对 4 张 HDR 壁纸实测对齐的既有口径，也是本仓对 HDR 壁纸的**验收基线**。
- * 官方那条链（含 `bloomhdriterations` 当层数、`bloomhdrfeather` 当 knee 的读法）在 3299228616
- * 上能对上官方 preview，但整体观感与既有基线冲突（例如 2927608774 过曝、暗部被抬起来）；
- * 除非有**官方运行时同属性出帧**做定标，否则不要重开这件事 —— 判据（verify-bloom）锁的
- * 就是这套口径，改它等于改验收基线。
- *
- * **亮度判定口径（metric）**：
- * 经典家族（metric=0）= WE 引擎 `downsample_quarter_bloom` 原样——
- * `albedo × saturate(max(r,g,b) − threshold)` 软拐点（只留超阈能量，亮场景
- * 不会全屏通过）→ 饱和度 ×2 → ×strength 一次（2026-09-11 起，取代误用的
- * 「pow2.2 + 三通道求和硬判定 + blur 双程 strength²」，3791670523 等整屏冲白）。
- * HDR 家族（metric=1）= 既有 raw sRGB 亮度 + 软窗口校准（2646504847 过曝修复，
- * threshold 以 1.0=白点标定）；其真身是 fp16 金字塔 + combine_hdr，尚未重写。
- */
-/**
- * [we-scene patch] 图层基色的环境光乘子。
- *
- * 官方 genericimage2/3/4 与 genericparticle 在 `#if LIGHTING` 下：
- *   ambient = max(0.001, g_LightAmbientColor) * color
- *   color   = CombineLighting(directLight, ambient)
- * 直射项由 COPY_LIT_FRAG 那条路径按官方 common_pbr.h 实算（场景有灯光对象时不再
- * 是 0），本函数只负责 ambient 那一半。
- * **g_LightAmbientColor ≠ 原始 ambientcolor**：引擎按辐照度口径喂入
- * ambientcolor×π（3737267090 实测：ambient=0.3 灰默认 + 无灯光时，官方
- * preview/反照率整帧比值 ≈0.94~1.03；3047405322 同为 0.87——raw 0.3 直乘会
- * 整体压暗 70%，3737267090「整体太黑」即此；ambient=1.0 的 2894296965 比值
- * 中位 ≈1.03 → 封顶 1；三体 ambient=0 → 0.001 地板仍近黑）。
- * - lightingEnabled=false（99.9% 的层，combo 没开 LIGHTING）：返回 [1,1,1]，不碰。
- * - true：逐分量 min(1, max(0.001, a)×π)（0.3 灰默认 ≙ 0.94 近原亮度，
- *   白色封顶 1，纯黑保官方 0.001 下限×π）。
- *
- * 场景灯光对象的**直射项**不在这里（2026-09-24 起已实现，见 COPY_LIT_FRAG 与
- * collectSceneLights）：本函数只管 ambient 那一半。注意 ambient 也要在 LIGHTING
- * 层里只应用一次（color4 侧给恒等，见 renderLayer）。
- *
- * 纯函数供离线 verifier 直接跑（不创建 WebGL 上下文）。
- */
-export function layerColorAmbient(lightingEnabled, ambient) {
-  if (!lightingEnabled) return [1, 1, 1]
-  const a = ambient || [0, 0, 0]
-  return [
-    Math.min(1, Math.max(0.001, Number(a[0]) || 0) * Math.PI),
-    Math.min(1, Math.max(0.001, Number(a[1]) || 0) * Math.PI),
-    Math.min(1, Math.max(0.001, Number(a[2]) || 0) * Math.PI),
-  ]
-}
-
-// ---------- 场景灯光对象（light: point/lpoint/spot/lspot/directional） ----------
-//
-// **两条通道 × 两代衰减公式**（2026-09-24 定性；依据 = 官方 shader 明文
-// `local-assets/shaders/{common_pbr.h,common_pbr_2.h,common_fragment.h,generic*.frag}`
-// ＋ 对本机已安装运行时（`wallpaper64.exe`）的只读静态分析
-// （见 `docs/re/scene-lighting.md`；给出生成器 `0x140169140` 打出的字符串原文），两者互证）：
-//
-//   ① **V1 通道**：`light` 串**带** `l` 前缀（lpoint/lspot/ltube/ldirectional）。
-//      引擎把 `color×intensity` 填 `g_LPoint_Color[i].rgb`、**radius 填同一个
-//      `.w`**、exponent 填 `g_LPoint_Origin[i].w`，并**只按 `lightconfig` 给的
-//      槽位数装箱**（未写 lightconfig ⇒ 一盏都不装；`point` 这类老串被这条通道
-//      整个丢掉）。消费它的是 generic4 / genericimage4 这一代材质——官方那份
-//      `PerformLighting_V1` **不在 .frag 文件里**，是引擎按场景灯清单生成的字
-//      符串（本地运行时清单实测），正文转 `common_pbr_2.h::ComputePBRLightShadow`：
-//          radiance = color×intensity × saturate(1 − d/radius)^exponent
-//      没有 1/d²：**radius 是衰减半径、exponent 是衰减指数**（这就是 scene.json
-//      里那个 exponent 的唯一读者）。
-//
-//   ② **老通道（4 槽固定）**：`light` 串**不带** `l`（`point` 或未知串，官方
-//      enum = 5）。引擎填 `g_LightsPosition[4]` + `g_LightsColorRadius[4]`
-//      （rgb = color×intensity、w = radius），另有一份预乘 `g_LightsColorPremultiplied`
-//      = color×intensity×radius²。消费者是 genericimage2（2D 图层：
-//      `ComputePBRLight(..., g_LightsColorPremultiplied[i].rgb, …)`
-//      ⇒ `radiance = color×intensity×radius²/d²`，官方 common_pbr.h 的 1/d²）
-//      与 generic/generic2（`ComputeLight` 的 `color × saturate(1−d/radius)²`，
-//      **本仓未实现**，全库没有 LIGHTING pass 用它——verify-props 有名单断言）。
-//
-// **两代公式不能互相替换**：3737267090 的 `lpoint`（i=1.79 r=2048 e=4，灯在桌
-// 前 z=609）按老通道的 radius²/d² 算，灯正下方权重 ≈ 1.79×(2048/609)² ≈ **20**，
-// 整片桌面饱和过曝再被 bloom 抹成大白斑（实测 8.14% 像素 ≥250，灯关掉 0%）；
-// 按 V1 的 `1.79×(1−609/2048)^4 ≈ 0.44` 才是作者 preview 里的柔和暖光。
-// 反过来 2890473419 的三盏是 `point`（老通道），换成 V1 公式会整体偏暗。
-// 判据见 verify-props 第 12 节（模型分派 + 两条公式形状 + 真实语料峰值 <1）。
-
-/** 灯光世界位置：与 layerModelMatrix 同一套坐标约定（2D 场景 y 取 projH−origin.y）。 */
-export function lightWorldPosition(light, cam) {
-  const o = (light && light.origin) || [0, 0, 0]
-  const z = Number(o[2]) || 0
-  if (cam && cam.perspective) return [Number(o[0]) || 0, Number(o[1]) || 0, z]
-  const projH = cam && Number.isFinite(cam.projH) ? cam.projH : 0
-  return [Number(o[0]) || 0, projH - (Number(o[1]) || 0), z]
-}
-
-/**
- * V1 通道的颜色槽：官方 `g_LPoint_Color[i].rgb = color × intensity`
- * （本地运行时实测 `0x140193283`–`0x1401932c8`）。radius² 不在 CPU 侧预乘，
- * 由着色器按模型决定要不要乘（老通道的 `g_LightsColorPremultiplied` 才是预乘版）。
- * 缺省 intensity 1（灯对象默认 0 只在作者没写时生效，本仓保留 1 以兼容无该字段
- * 的旧语料；全库有灯壁纸都显式写了 intensity 或绑了用户属性）。
- */
-export function lightColorIntensity(light) {
-  const c = (light && light.color) || [1, 1, 1]
-  const i = Number(light && light.intensity)
-  const k = Number.isFinite(i) ? i : 1
-  return [(Number(c[0]) || 0) * k, (Number(c[1]) || 0) * k, (Number(c[2]) || 0) * k]
-}
-
-/** 灯的衰减半径：装配侧字段名 lightRadius，兼容直接传 `radius` 的夹具。缺省 1000。 */
-export function lightRadiusOf(light) {
-  const r = Number(light && (light.lightRadius !== undefined ? light.lightRadius : light.radius))
-  return Number.isFinite(r) ? r : 1000
-}
-
-/** 灯的衰减指数（仅 V1 通道用）。缺省 2 = 官方 LightObject 注册默认。 */
-export function lightExponentOf(light) {
-  const e = Number(light && light.exponent)
-  return Number.isFinite(e) ? e : 2
-}
-
-/** 一盏灯最多占 4 槽（老通道固定 4；V1 的 `lightconfig` 上限 15，本仓按 4 装配）。 */
-export const MAX_SCENE_LIGHTS = 4
-
-/**
- * 材质 shader → 光照模型（官方两代分派表，见上面的通道注释）：
- *   'v1'    generic4 / genericimage4 / chroma4 / fur4 / foliage4（＋两种粒子）：
- *           V1 通道 + `saturate(1−d/radius)^exponent`
- *   'v0'    generic3 / genericimage3：V1 通道 + `radius²/d²`（SHADERVERSION≥62 口径）
- *   'lit2d' genericimage2：老通道 + `radius²/d²`
- * 未知 shader 落 'lit2d'（老通道 + d²，即改动前的行为），并由 verify-props 的
- * 台账断言「全库 LIGHTING pass 只出现上述四种 shader」兜住——generic/generic2
- * 那条 `saturate(1−d/radius)²` 通道没实现，真出现时要人看一眼，别静默套错公式。
- */
-export function lightModelForShader(shader) {
-  const s = String(shader || '').toLowerCase()
-  if (s === 'generic4' || s === 'genericimage4' || s === 'chroma4' || s === 'fur4' ||
-      s === 'foliage4' || s === 'genericparticle' || s === 'genericropeparticle') return 'v1'
-  if (s === 'generic3' || s === 'genericimage3') return 'v0'
-  return 'lit2d'
-}
-
-/** 模型 → 它消费的灯通道（'v1' = l* 前缀的灯；'legacy' = 不带前缀的 `point`）。 */
-export function lightLaneForModel(model) {
-  return model === 'lit2d' ? 'legacy' : 'v1'
-}
-
-/**
- * [we-scene patch] 效果链底图那一趟的「局部 → 世界」矩阵：底图 quad 的局部空间是
- * [0,fboW]×[0,fboH]（layerQuadVerts），而 layerWorldModelMatrix 期望的局部空间是
- * [-0.5,0.5]²（两者的 UV 都等于 (x/w, y/h)，只差一次归一化平移）。
- *
- * **矩阵合成顺序是这条链上最容易静默错的一处**：math.js 的 mat4Translate/mat4Scale
- * 都是右乘（M·T / M·S），所以「先缩放 1/f、再平移 −0.5」必须写成 scale(translate(I))
- * —— 写反成 translate(scale(I)) 会把平移量一起缩放掉，u_Model 的平移变成层原点附近，
- * 片元世界坐标整体偏半个层宽/高（2890473419 实测：灯距离被高估 ~1.5 倍，人物只亮了
- * 一点点，一眼看不出是矩阵错）。判据见 verify-props 第 12 节：局部四角必须映射到
- * 「层世界矩形」的四角。
- */
-export function litBaseLocalToWorld(worldModel, fboW, fboH) {
-  const toUnit = mat4Scale(mat4Translate(mat4Identity(), -0.5, -0.5, 0), 1 / fboW, 1 / fboH, 1)
-  return mat4Multiply(worldModel, toUnit)
-}
-
-/**
- * 收集本帧喂给着色器的灯（按通道装箱，语义照官方两个 packer）：
- * 只收 `lane` 这条通道的灯（'v1' = 带 `l` 前缀；'legacy' = `point`/未知串），
- * 按**场景对象顺序**取前 4 盏，不可见的灯**占槽但留零**（引擎是 `continue`
- * 不压缩下标，槽位零色自然不贡献）—— 与「按可见性过滤后压缩」只在灯多于 4 盏
- * 且有隐藏灯时才有差别，这里照官方保真。
- */
-export function collectSceneLights(layers, cam, lane = 'v1') {
-  const positions = new Float32Array(MAX_SCENE_LIGHTS * 3)
-  const colors = new Float32Array(MAX_SCENE_LIGHTS * 3)
-  // [we-scene patch 2026-10-03] **纯颜色**（不乘 intensity，F39）：同一条老通道的两份
-  // uniform 面向**不同消费公式**，引擎给的量也不同 ——
-  //   · `g_LightsColorRadius.rgb`（generic/generic2 走 `ComputeLight`）
-  //   · `g_LightsColorPremultiplied.rgb`（genericimage2 走 `color×强度×radius²/d²`）
-  // 证据链：① arsenal 官方 `preview.jpg` 的最亮 5% 均值 RGB = (182,158,121)（暖、不饱和），
-  // 而我们（rgb=色×强度=1.87 白灯主导）是 (253,248,235) 且 ≥250 占 3.2% —— 官方那盏白灯
-  // 的贡献明显更小；② 同一份取证里 genericimage2 的 `color×强度×radius²/d²` 是**已被
-  // 2890473419 的官方预览标定过**的，不能动 ⇒ 强度只进预乘那一份。
-  // 影响面（全库 366 包 + 官方 assets 交叉查）：读 `g_LightsColorRadius` 的只有
-  // arsenal 的 `generic` 与 demon_core 的 `core`；`g_LightsColorPremultiplied` 本仓无人读。
-  const plainColors = new Float32Array(MAX_SCENE_LIGHTS * 3)
-  const radii = new Float32Array(MAX_SCENE_LIGHTS)
-  const exponents = new Float32Array(MAX_SCENE_LIGHTS)
-  const used = []
-  let count = 0
-  for (const layer of layers || []) {
-    if (!layer || !layer.isLight) continue
-    if ((layer.lightLane === 'legacy' ? 'legacy' : 'v1') !== lane) continue
-    if (count >= MAX_SCENE_LIGHTS) break
-    const slot = count++
-    used.push(layer.visible === false ? null : layer)
-    if (layer.visible === false) continue
-    const p = lightWorldPosition(layer, cam)
-    const c = lightColorIntensity(layer)
-    const raw = (layer && layer.color) || [1, 1, 1]
-    positions.set(p, slot * 3)
-    colors.set(c, slot * 3)
-    plainColors.set([Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0], slot * 3)
-    radii[slot] = lightRadiusOf(layer)
-    exponents[slot] = lightExponentOf(layer)
-  }
-  return { count, positions, colors, plainColors, radii, exponents, used }
-}
-
-export function bloomPostParams(general) {
-  const g = general || {}
-  const boolOf = (v, dflt) => {
-    const raw = v !== null && typeof v === 'object' ? v.value : v
-    if (raw === true || raw === 1) return true
-    if (raw === false || raw === 0) return false
-    return dflt
-  }
-  const numOf = (v, dflt) => {
-    const raw = v !== null && typeof v === 'object' ? v.value : v
-    return typeof raw === 'number' && Number.isFinite(raw) ? raw : dflt
-  }
-  if (!boolOf(g.bloom, false)) return null
-  const hdrMode = boolOf(g.hdr, false)
-  const strength = hdrMode ? numOf(g.bloomhdrstrength, 1.5) : numOf(g.bloomstrength, 1.5)
-  const tint = parseVec3Local(g.bloomtint || '1 1 1')
-  return {
-    enabled: true,
-    hdr: hdrMode,
-    strength,
-    threshold: hdrMode ? numOf(g.bloomhdrthreshold, 0.1) : numOf(g.bloomthreshold, 0.65),
-    iterations: Math.max(1, Math.round(hdrMode ? numOf(g.bloomhdriterations, 8) : 8)),
-    radius: Math.max(0, hdrMode ? numOf(g.bloomhdrscatter, 3) : 3),
-    damp: hdrMode ? numOf(g.bloomhdrfeather, 0.5) : 0.5,
-    alpha: 1,
-    tint,
-    // 亮度判定口径：HDR 家族 = raw sRGB 亮度 + 软窗口（shader u_Metric=1），
-    // 经典家族 = 引擎 downsample_quarter_bloom 软拐点（u_Metric=0）。见上方注释。
-    metric: hdrMode ? 1 : 0,
-  }
-}
-
-/**
- * xray.frag 把 sprite UV 按 scale 从中心拉开：uv = (d - 0.5) * scale * … + 0.5
- *
- * 两套不能混的「大小」：
- *   - **开窗**（采 halo 贴图的窗口）：scale 越大，UV 拉得越开，采到更多黑边。
- *   - **效果范围**（halo 亮区盖住的层 UV 半径）：∝ 1/scale。
- *
- * 这个函数只服务**新版 varying 形态**：官方 vert 写
- * `v_PointerScale = mix(999, 1/g_PointerScale, step(0.001, g))`，size ∈ [0,1]，
- * frag 乘 v_PointerScale ⇒ scale = 1/size，size 越大范围越大，size=1 是恒等。
- * 旧版形态的 scale 就是 g 本身（官方 exponent 语义，范围 ∝ 1/g），**不要**
- * 拿这个函数去套旧版 —— 方向相反是作者绑定的语义，见 rewriteXrayFragScale。
- *
- * 离线断言用这个纯函数，不要在测试里再抄一份 mix/step。
- */
-export function xrayUvScale(gPointerScale) {
-  const g = Number(gPointerScale)
-  if (!Number.isFinite(g) || g < 0.001) return 999
-  return 1 / g
-}
-
-/**
- * 未收到鼠标时 xray 开窗用的**层 UV**坐标：一整屏在层外。
- * 不要改成 (0.5,0.5)（壁纸圆心一个洞），也不要改全局指针初值（视差/iris
- * 要相对中心为零）。只在本文件 bind 时对 xray 替换。
- *
- * 必须是层 UV（不是屏幕归一化）：层比屏幕高时，「一屏」在层 UV 里不足 1
- * （1586038665 层 2471×3467、画布 1280×720，纵向一屏只有 0.4 层 UV），
- * 屏外开窗会从远处探回屏内。停到 -1 后屏内 d 恒 ≥1、被 saturate 夹平，
- * 开窗与 size 无关地落在 halo 盘外。见 docs/CASEBOOK.md「1586038665 初始加载图层断层 + x-ray 范围异常大」。
- */
-export const XRAY_IDLE_LAYER_UV = -1
-
-/**
- * 还没收到指针事件时，xray 开窗不能停在屏幕中心。只判定 xray（程序里有
- * `g_PointerScale`）；iris / ripple 仍用中心，避免眼球看向屏外、涟漪从角上起。
- */
-export function xrayShouldParkPointer(pointerHas, hasPointerScaleUni) {
-  return !!hasPointerScaleUni && !pointerHas
-}
-
-const XRAY_FRAG_UV_SCALE =
-  'mix(999.0, 1.0 / max(g_PointerScale, 0.001), step(0.001, g_PointerScale))'
-
-/**
- * 只改写**新版**（`*= v_PointerScale`）的取倒数，旧版 `*= g_PointerScale` 保持官方原样。
- *
- * 新版 vert 自己写 `v_PointerScale = mix(999, 1/g, step(0.001, g))`，frag 里把
- * varying 换成等价表达式是为了让「size 调大 → 范围变大」在片元内自洽（size=1 是恒等）。
- * 不要在 JS setConstant 里再倒一次（会双倒：size=1 仍对、调大范围又缩回去）。
- *
- * 旧版不能跟着倒。旧版的 `g_PointerScale` 是 **exponent** 语义（material
- * `ui_editor_particle_element_exponent`，官方注释 range [0.01, 20]，缺省 5），
- * 官方就是 `*= g`：范围 ∝ 1/g。1586038665 的作者滑条（1–10，默认 2）正是按这套
- * 调的——默认 2 对应 0.25 层 UV 的开窗。改成 `*= 1/g` 后默认值变成 0.5 的 UV 放大，
- * 开窗半径 1.0 层 UV ≥ 整层：实测 d′ 全屏只落在 [0.259, 0.741]（halo 亮盘内），
- * 开窗面积 100%，配合 saturate 边界变成整屏洗白 + 直线断层。
- * 「调到 10 只剩小圆点」是旧版滑条的**官方行为**（作者把 size 绑在 exponent 上），
- * 不是 bug —— 详见 docs/CASEBOOK.md「1586038665 初始加载图层断层 + x-ray 范围异常大」。
- */
-export function rewriteXrayFragScale(fragGlsl) {
-  if (typeof fragGlsl !== 'string') return fragGlsl
-  if (/unprojectedUVs\s*\*=\s*mix\(999\.0,\s*1\.0\s*\/\s*max\(\s*g_PointerScale/.test(fragGlsl)) {
-    return fragGlsl
-  }
-  if (!/unprojectedUVs\s*\*=\s*v_PointerScale\s*\*/.test(fragGlsl)) return fragGlsl
-  let out = fragGlsl
-  if (!/uniform\s+float\s+g_PointerScale\b/.test(out)) {
-    out = out.replace(/void\s+main\s*\(/, 'uniform float g_PointerScale;\nvoid main(')
-  }
-  return out.replace(
-    /unprojectedUVs\s*\*=\s*v_PointerScale\s*\*/,
-    'unprojectedUVs *= ' + XRAY_FRAG_UV_SCALE + ' *',
-  )
-}
-
-/**
- * [we-scene patch issue#3] constantshadervalues 键 → matMeta 条目必须**大小写不敏感**。
- *
- * WE 编辑器保存的 scene.json 用首字母大写的属性名，而效果 shader 注释里的
- * material 名是小写 —— WE 官方 shake 预览场景就是活证：
- *   scene.json:  {"constantshadervalues": {"Strength":0.3, "Speed":1, "Power":0.78}}
- *   shake.frag:  uniform float g_Amp; // {"material":"strength", ...}
- * 编辑器是键的唯一写入方，WE 运行时能让这些大写键生效，说明匹配必然不区分
- * 大小写。精确匹配落空时作者设置会被静默丢弃、回落注释 default —— 对 shake
- * 就是 strength=0.1、speed=1、bounds="0 1"（全窗）：作者用 bounds 窗口和低速
- * 调好的轻微缓慢晃动被放大成全窗快速晃动，即 issue #3「晃动效果阈值/幅度参数
- * 映射不当，出现剧烈晃动」的直接成因（本机库的实证形态见下一函数注释）。
- *
- * 两个函数拆开：index 每帧建一次传给 bindConstants 循环复用（每帧每 pass 都要查）。
- * 键冲突（同 shader 声明两个只差大小写的 material 名）取后一个 —— 无此语料，防御即可。
- */
-const matMetaLowerCache = new WeakMap()
-export function indexMatMetaLower(matMeta) {
-  if (!matMeta) return new Map()
-  const hit = matMetaLowerCache.get(matMeta)
-  if (hit) return hit
-  const m = new Map()
-  for (const k of Object.keys(matMeta)) m.set(k.toLowerCase(), k)
-  matMetaLowerCache.set(matMeta, m)
-  return m
-}
-
-/**
- * [we-scene patch 2026-10-03] uniform 声明里的**精度限定符**槽位（F25）。
- *
- * 三处解析 uniform 的正则（parseMaterialMeta / sampler 默认槽 / sampler 默认色）
- * 都必须吃掉它：`uniform lowp vec3 g_Tint;` 若按「一个词 + 名字」解析，
- * 名字组会捕获到 `vec3`，于是 matMeta 指向一个不存在的 uniform、作者的值与
- * 注释 default 双双静默失效。工坊作者不写限定符、官方内置工程写，
- * 所以症状只在内置官方壁纸上暴露（fantasticcar 全黑）。
- *
- * 三个限定符**各自带尾随空白** —— 与 hlsl2glsl 的 uniform 去重正则同款写法，
- * 那处踩过「只有 lowp 带空白、回溯后把 mediump 当类型」的坑（见 F15）。
- */
-const UNIFORM_QUALIFIER = '(?:(?:lowp|mediump|highp)[ \\t]+)?'
-
-/**
- * [we-scene patch] 解析 sampler 槽注释里的 paintdefaultcolor：
- * `uniform sampler2D g_Texture2; // {"paintdefaultcolor":"0 0 0 1"}`
- * → Map(slot → "r g b a")。WE 编辑器对未绑槽绘制该颜色；纹理关联 combo
- * 也按"槽位有纹理"启用。blur_precise 未绑 mask 时黑遮罩 = 不模糊
- * （3476557017 日期/时钟发虚：旧路径槽空落白纹理且 MASK combo 未开启）。
- */
-export function parseSamplerPaintDefaultColor(src) {
-  const out = new Map()
-  // 精度限定符同样要吃掉（见 parseMaterialMeta 的注释）
-  const re = new RegExp('uniform\\s+' + UNIFORM_QUALIFIER + 'sampler2D\\s+g_Texture(\\d+)\\s*;\\s*\\/\\/([^\\n]*)', 'g')
-  let m
-  while ((m = re.exec(src))) {
-    const pc = /"paintdefaultcolor"\s*:\s*"([^"]+)"/.exec(m[2])
-    if (pc && pc[1]) out.set(Number(m[1]), pc[1])
-  }
-  return out
-}
-
-/** 先精确后小写；再退「ui_editor_properties_ 前缀名 → 短名」（本机库 23 处
- * strength / 17 speed / 11 friction / 10 bounds 用这种键 —— 粒子侧的
- * `ui_editor_properties_overbright` 是同一写入方的同款行为，overbright 当年
- * 也是靠显式识别这个前缀才接上的）。能精确命中就不走归一化（零开销路径）。 */
-export function lookupMatMeta(matMeta, lowerIndex, matKey) {
-  if (!matMeta) return undefined
-  if (matMeta[matKey]) return matMeta[matKey]
-  let k = lowerIndex && lowerIndex.get(String(matKey).toLowerCase())
-  if (k === undefined) {
-    const short = String(matKey).replace(/^ui_editor_properties_/, '')
-    if (short !== matKey) k = lowerIndex && lowerIndex.get(short.toLowerCase())
-  }
-  return k !== undefined ? matMeta[k] : undefined
-}
-
-/**
- * [we-scene patch 3448845950] 跨层合成源层的 quad 尺寸覆盖。
- *
- * `_rt_imageLayerComposite_<id>_a` 的 FBO 按「源层内容矩形 size×scale」钳制而来，
- * 但真正画进这块 FBO 的 `compositeLayer` 用的是
- * `mat4Scale(size[0]*scale[0], size[1]*scale[1])` —— 某个轴上 <1px 时 quad 退化，
- * **一个像素都写不进去**，引用方永远采到全 0 纹理（本墙音频条恒停在最小高度）。
- * 源层在这条路径上只是「生成器」（几何无意义）时把 quad 撑到 FBO 全域
- * （size = FBO 尺寸 / k，故 quad 尺寸 size*k == FBO）。
- *
- * 抽成纯函数：离线判据直接跑它 + 真实语料（3448845950 的 64×0 音频缓冲区层），
- * 不在这里再抄一份分支。
- *
- * @returns {number[]|null} 需要覆盖的 [w, h]；非退化源层返回 null（一个字节都不动）。
- */
-export function compositeSourceQuadSize(srcSize, srcScale, sw, sh, k) {
-  const sx = (srcScale && srcScale[0]) || 1
-  const sy = (srcScale && srcScale[1]) || 1
-  const degenerate = Math.abs((srcSize && srcSize[0]) * sx) < 1 || Math.abs((srcSize && srcSize[1]) * sy) < 1
-  if (!degenerate) return null
-  const kk = k || 1
-  return [sw / kk, sh / kk]
-}
-
-/**
- * [we-scene patch 2026-09-21] 跨层合成源层预渲染时的 size / scale 摆放。
- *
- * 不变量：**quad 的世界尺寸必须等于合成 FBO 尺寸**（FBO 就是按 `size × scale`
- * 钳制出来的），否则源层内容会缩到 FBO 正中、四周留透明，引用方采到一张
- * 只有中央一小块有内容的图。
- *
- * 旧实现把 `scale` 写成 `sign(scale) * k`（丢掉模长），只有 scale=1 的源层恰好
- * 等价；`scale ≠ 1` 的源层全部缩水（2464842912 的 Beam 32×32×19.97 → 只剩
- * 32×32 的一小块，车身上的「流光」因此既不动也没内容）。
- *
- * 退化源层（某轴 <1px）由 `compositeSourceQuadSize` 把 quad 撑满 FBO，此时
- * `scale` 取单位模长 × k —— 不能乘原 scale，那个轴是 0，乘出来还是退化。
- *
- * @returns {{size: number[], scale: number[]}} 预渲染期要写进源层的 size / scale。
- */
-export function compositeSourcePlacement(srcSize, srcScale, sw, sh, k) {
-  const size = Array.isArray(srcSize) && srcSize.length >= 2 ? srcSize : [1, 1]
-  const scale = Array.isArray(srcScale) && srcScale.length >= 2 ? srcScale : [1, 1, 1]
-  const kk = k || 1
-  const quad = compositeSourceQuadSize(size, scale, sw, sh, kk)
-  if (quad) {
-    return {
-      size: quad,
-      scale: [(Math.sign(scale[0]) || 1) * kk, (Math.sign(scale[1]) || 1) * kk, scale[2]],
-    }
-  }
-  return { size, scale: [scale[0] * kk, scale[1] * kk, scale[2]] }
+export {
+  chainAlphaMeaningful, layerWantsPreserveBackdrop, layerWantsComposeBackdrop, collectGroupDescendantIds,
+  colorBlendPlan, layerCompositeBlendMode, effectPassNeedsClear, needsShaderBlend, applyColorBlendCPU,
+  effectFboSize, clampCompositeFboSize, bloomPostParams, layerColorAmbient,
+  lightWorldPosition, lightColorIntensity, lightRadiusOf, lightExponentOf, MAX_SCENE_LIGHTS,
+  lightModelForShader, lightLaneForModel, litBaseLocalToWorld, collectSceneLights,
+  puppetAnimMargin, layerCullBoundsOf, layerBoundsOutsideRoi,
+  xrayUvScale, XRAY_IDLE_LAYER_UV, xrayShouldParkPointer, rewriteXrayFragScale, indexMatMetaLower,
+  parseSamplerPaintDefaultColor, lookupMatMeta, compositeSourceQuadSize, compositeSourcePlacement,
+  SHADOW_QUALITY, SHADOW_TYPE, SHADOW_TEX_UNIT, SHADOW_ATLAS_SIZE, SHADOW_PCF_OFFSETS, POINT_CUBE_FACES,
+  normalizeShadowQuality, lightForwardVector, computePointShadowFace, projectPointShadowJS, isShadowCasterLayer,
+  buildDirectionalLightVP, buildSpotLightVP, buildPointFaceVPs, allocateShadowSlots,
 }
 
 export function createRenderer(canvas, opts = {}) {
@@ -1010,440 +190,10 @@ export function createRenderer(canvas, opts = {}) {
   // [we-scene patch] MSAA 离屏目标。架构上全帧都画「最终目标」（默认帧缓冲），
   // MSAA 开启时把它换成多重采样 renderbuffer FBO，帧末 blit resolve 回画布。
   // 结构：{ fbo, rbo, width, height, samples }；null = 未建/关闭。
-  let msaaTarget = null
-  let msaaDiagDone = false
-  // [we-scene patch] HDR 场景目标（general.hdr=true）。场景/粒子/效果先画进
-  // RGBA16F（加法叠加可 >1.0），bloom 在其上跑，帧末 tonemap 回 SDR 画布。
-  // 帧作用域：每帧 renderScene 开头按 hdr 旗标激活，SDR 场景恒为 null（零路径差）。
-  let hdrSceneFbo = null
   let hdrActive = false
   let hdrDiagDone = false
-  let fsrInputs = null
-  let fsrCompositeInputs = null
-  let fsrTarget = null
-  let fsrUpscaler = null
-  let fsrSizeKey = ''
-  let fsrFailureKey = ''
-  let fsrHistory = null
-  let fsrState = { mode: 'off' }
-  let fsrMipBias = 0
-
-  function disposeFsrResources() {
-    for (const resource of [fsrInputs, fsrCompositeInputs, fsrUpscaler]) {
-      try { resource?.dispose() } catch { /* 上下文丢失后清理是尽力而为 */ }
-    }
-    fsrInputs = null
-    fsrCompositeInputs = null
-    fsrTarget = null
-    fsrUpscaler = null
-    fsrSizeKey = ''
-    fsrHistory = null
-  }
-
-  function declineFsr(reason) {
-    fsrHistory = null
-    fsrState = { mode: 'off', reason }
-    return null
-  }
-
-  // 普通图层可用真实的逐层运动矢量。遇到复杂图层后改用完整合成路径，仍然提交 FSR。
-  function fsrMotionLayers(scene, textures) {
-    const layers = []
-    for (const layer of scene.layers) {
-      if (!layer.visible || layer.destroyed) continue
-      const hasEffects = (layer.effects || []).some((effect) => effect.visible)
-      if (layer.isPostProcess && (!effectsEnabled || !hasEffects)) continue
-      if (layer.isContainer && !hasEffects) continue
-      if (layer.isLight && !layer.image && !layer.isText && !layer.particle && !layer.isComponent) continue
-      if (layer.particle || layer.puppet || layer.model || layer.modelSrc || layer.perspective) return null
-      if ((effectsEnabled && hasEffects) || layer.groupTex || layer.isContainer || layer.passthrough || layer.copybackground) return null
-      if (!layer.solid && !layer.textureName) continue
-      if (layer.isText || layer.isComponent || layer.lightingEnabled || layer.spriteSheet) return null
-      const blend = layerCompositeBlendMode(layer.colorBlendMode, layer.materialBlending)
-      if (blend !== 0 && blend !== 1) return null
-      const entry = textures.get(layer.textureName)
-      if ((!entry?.glTex && !layer.solid) || entry?.video || entry?.animatedImage || String(layer.textureName).startsWith('$')) {
-        return null
-      }
-      layers.push({ layer, texture: entry?.glTex || whiteTex })
-    }
-    return layers.length ? layers : null
-  }
-
-  // Text drawn on the jittered grid loses glyph coverage. Draw it and the
-  // following 2D layers at output resolution, preserving their z order.
-  // If a text's group is already drawn by the prefix, or later objects need
-  // its low-resolution depth, a single native pass preserves the composition.
-  function fsrTextBoundary(scene) {
-    const { layers } = scene
-    const index = layers.findIndex((layer) => layer.visible && !layer.destroyed && layer.isText)
-    if (index < 0) return undefined
-    if (isPerspectiveScene(scene)) return null
-    const byId = new Map(layers.map((layer, order) => [layer.id, { layer, order }]))
-    const hasEffects = (layer) => (layer.effects || []).some((effect) => effect.visible)
-    for (let i = index; i < layers.length; i++) {
-      const layer = layers[i]
-      if (!layer.visible || layer.destroyed) continue
-      if (layer.depthMesh || layer.perspective || layer.reflected) return null
-      for (let parent = byId.get(layer.parentId), remaining = layers.length;
-        parent && remaining > 0; parent = byId.get(parent.layer.parentId), remaining--) {
-        if (parent.order < index && parent.layer.isContainer && hasEffects(parent.layer)) return null
-      }
-    }
-    // With no drawable prefix, output-sized rendering is sufficient.
-    return layers.slice(0, index).some((layer) => layer.visible && !layer.destroyed &&
-      (layer.textureName || layer.solid || layer.particle || layer.puppet || hasEffects(layer)))
-      ? layers[index] : null
-  }
-
-  function prepareFsrFrame(scene, textures, width, height, roiRects, frameOptions) {
-    if (frameOptions?.bypassUpscaling) {
-      // 导出只绕过当前帧，保留预览资源，恢复时重新积累历史。
-      fsrHistory = null
-      return null
-    }
-    const mode = frameOptions?.upscaling
-    const size = fsr31RenderSize(mode, width, height)
-    if (!size) {
-      if (fsrUpscaler) disposeFsrResources()
-      fsrFailureKey = ''
-      if (fsrState.mode !== 'off' || fsrState.reason) fsrState = { mode: 'off' }
-      return null
-    }
-    if (size.width < 2 || size.height < 2) return declineFsr('输入分辨率过小')
-    const textBoundary = fsrTextBoundary(scene)
-    if (textBoundary === null || (!hdrActive && msaaSampleCount())) {
-      if (fsrUpscaler) disposeFsrResources()
-      return declineFsr(textBoundary === null ? '保留文字的原生合成' : '保留已选择的 MSAA 抗锯齿')
-    }
-
-    const layers = fsrCompositeInputs || hdrActive || roiRects || textBoundary || isPerspectiveScene(scene)
-      ? null
-      : fsrMotionLayers(scene, textures)
-    const pipeline = layers ? 'layers' : hdrActive ? 'hdr' : 'scene'
-    const key = `${mode}:${size.width}x${size.height}:${width}x${height}:${pipeline}`
-    if (key === fsrFailureKey) return null
-    try {
-      if (key !== fsrSizeKey) {
-        if (layers) {
-          fsrInputs ??= createFsr31SceneInputs(gl, glReg)
-          fsrInputs.prepare(size.width, size.height)
-        } else {
-          fsrInputs?.dispose()
-          fsrInputs = null
-          fsrCompositeInputs ??= createFsr31CompositeInputs(gl, glReg)
-        }
-        fsrUpscaler ??= createFsr31Upscaler(gl, glReg)
-        fsrUpscaler.prepare(size.width, size.height, width, height)
-        fsrSizeKey = key
-        fsrFailureKey = ''
-        fsrHistory = null
-      }
-      if (!layers) fsrTarget = fsrCompositeInputs.prepare(size.width, size.height, hdrActive)
-    } catch (error) {
-      fsrFailureKey = key
-      disposeFsrResources()
-      return declineFsr(String(error?.message || error))
-    }
-    return { key, mode, size, layers, textBoundary, resetHistory: frameOptions.resetHistory === true }
-  }
-
-  function presentFsrTexture(texture, width, height, tonemap = false, framebuffer = null) {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
-    gl.viewport(0, 0, width, height)
-    gl.disable(gl.BLEND)
-    gl.disable(gl.DEPTH_TEST)
-    gl.disable(gl.SCISSOR_TEST)
-    gl.disable(gl.CULL_FACE)
-    gl.colorMask(true, true, true, true)
-    gl.useProgram(tonemap ? tonemapProg : copyProg)
-    gl.bindVertexArray(vao)
-    uploadQuad('pass', PASS_QUAD)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, texture)
-    if (tonemap) {
-      gl.uniform1i(tonemapUni.tex, 0)
-      if (tonemapUni.mvp) gl.uniformMatrix4fv(tonemapUni.mvp, false, IDENT_M4)
-    } else {
-      gl.uniform1i(copyUni.tex, 0)
-      gl.uniform4f(copyUni.color, 1, 1, 1, 1)
-      setFrameBasis(copyUni, null)
-      gl.uniform1i(copyUni.blendPrep, 0)
-      gl.uniformMatrix4fv(copyUni.mvp, false, IDENT_M4)
-    }
-    gl.drawArrays(gl.TRIANGLES, 0, 6)
-  }
-
-  function markFsrPresented(frame, width, height) {
-    fsrState = { mode: frame.mode, inputWidth: frame.size.width, inputHeight: frame.size.height, outputWidth: width, outputHeight: height }
-  }
-
-  function fsrCompositeHistory(frame, viewProj, time, fit, hasRoi) {
-    const previous = fsrHistory
-    const elapsed = previous ? time - previous.time : 0
-    const reset = frame.resetHistory || !previous || elapsed < 0 || elapsed > 0.25 ||
-      previous.fit !== fit || previous.hasRoi !== hasRoi || previous.textBoundary !== frame.textBoundary
-    const sample = reset ? 0 : previous.sample + 1
-    return {
-      reset, sample, viewProj, time, fit, hasRoi, elapsed, textBoundary: frame.textBoundary,
-      previousViewProj: reset ? viewProj : previous.viewProj,
-    }
-  }
-
-  function presentCompositeFsr(frame, history, jitteredViewProj, jitter, phaseCount, cam, width, height, overlayFramebuffer = null) {
-    const target = fsrTarget
-    try {
-      const { reset, viewProj, previousViewProj, elapsed } = history
-      const inputs = fsrCompositeInputs.resolve({
-        inverseViewProjection: mat4Invert(jitteredViewProj),
-        previousViewProjection: previousViewProj,
-        jitter, perspective: cam.perspective, reset,
-      })
-      const projection = cam.perspective ? cam.projection : null
-      const output = fsrUpscaler.dispatch({
-        ...inputs,
-        jitter, jitterPhaseCount: phaseCount,
-        deltaTimeMs: elapsed > 0 ? Math.min(elapsed * 1000, 250) : 1000 / 60,
-        reset, hdr: hdrActive, inputSrgb: !hdrActive,
-        depthToView: fsr31DepthToView(target.width, target.height, projection),
-        verticalFov: projection ? 2 * Math.atan(1 / projection[5]) : FSR31_SCENE_FOV,
-        stationary: viewProj.every((value, index) => value === previousViewProj[index]),
-      })
-      presentFsrTexture(output, width, height, hdrActive && !overlayFramebuffer, overlayFramebuffer)
-      fsrHistory = history
-      markFsrPresented(frame, width, height)
-      return true
-    } catch (error) {
-      // 复杂场景已经推进过脚本/粒子。先呈现本帧颜色，下一帧恢复原生，避免重复推进。
-      presentFsrTexture(target.color, width, height, hdrActive && !overlayFramebuffer, overlayFramebuffer)
-      fsrFailureKey = frame.key
-      disposeFsrResources()
-      declineFsr(String(error?.message || error))
-      return false
-    }
-  }
-
-  function renderFsrFrame(frame, cam, viewProj, width, height, time, fit) {
-    const { layers, size } = frame
-    const previous = fsrHistory
-    const clearColor = frameClearColor
-    const elapsed = previous ? time - previous.time : 0
-    const reset = frame.resetHistory || !previous || elapsed < 0 || elapsed > 0.25 || previous.fit !== fit ||
-      clearColor.some((value, index) => value !== previous.clearColor[index]) ||
-      layers.length !== previous.layers.length || layers.some(({ layer, texture }, index) => {
-        const priorLayer = previous.layers[index]
-        return priorLayer.layer !== layer || priorLayer.texture !== texture
-      })
-    const sample = reset ? 0 : previous.sample + 1
-    const { phaseCount, offset } = fsr31Jitter(sample, size.width, width)
-    const draws = []
-    let stationary = true
-    for (let index = 0; index < layers.length; index++) {
-      const entry = layers[index]
-      const { layer, texture } = entry
-      const mvp = mat4Multiply(viewProj, layerWorldModelMatrix(layer, cam))
-      entry.mvp = mvp
-      // 将裁掉的图层也保存在本帧历史中，图层由屏外进入时仍有真实的上一帧变换。
-      if (isLayerOffscreen(layer, cam)) continue
-      const prevMvp = reset ? mvp : previous.layers[index].mvp
-      if (stationary && prevMvp !== mvp && mvp.some((value, i) => value !== prevMvp[i])) stationary = false
-      draws.push({
-        texture,
-        mvp,
-        prevMvp,
-        color: [layer.color[0] * layer.brightness, layer.color[1] * layer.brightness, layer.color[2] * layer.brightness, layer.alpha],
-        depth: fsr31LayerDepth(index, layers.length),
-      })
-    }
-    try {
-      gl.bindVertexArray(vao)
-      const [quadKey, vertices] = localQuadForCam(cam)
-      uploadQuad(quadKey, vertices)
-      const { color, depth, motion, reactive } = fsrInputs.draw(clearColor, offset, draws, Math.log2(size.width / width))
-      const output = fsrUpscaler.dispatch({
-        color, depth, motion, reactive,
-        jitter: offset,
-        jitterPhaseCount: phaseCount,
-        deltaTimeMs: elapsed > 0 ? Math.min(elapsed * 1000, 250) : 1000 / 60,
-        reset,
-        depthToView: fsr31DepthToView(size.width, size.height),
-        verticalFov: FSR31_SCENE_FOV,
-        hdr: false,
-        inputSrgb: true,
-        stationary,
-      })
-      if (!output) throw new Error('FSR 3.1 放大阶段没有输出纹理')
-      presentFsrTexture(output, width, height)
-      fsrHistory = { layers, sample, fit, time, clearColor }
-      markFsrPresented(frame, width, height)
-      return true
-    } catch (error) {
-      fsrFailureKey = frame.key
-      disposeFsrResources()
-      declineFsr(String(error?.message || error))
-      return false
-    }
-  }
-
-  function msaaSampleCount() {
-    if (aaMode === 'msaa2') return 2
-    if (aaMode === 'msaa4') return 4
-    return 0
-  }
-  // 当前帧的「最终绘制目标」：MSAA 开 = 多重采样 FBO，关 = 默认帧缓冲（null）。
-  // 帧内所有「画到画布」的位置一律走 bindFinal()，不能写死 null —— 否则 MSAA
-  // 开启时那部分绘制会绕过多重采样直接上屏（resolve 后又盖掉，表现为闪烁/丢失）。
-  function bindFinal() {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, frameTarget())
-  }
-  function frameTarget() {
-    return fsrTarget?.fbo ?? (hdrActive ? hdrSceneFbo?.fbo : msaaTarget?.fbo) ?? null
-  }
-  // 取得/复用 HDR 场景 FBO（RGBA16F，CLAMP 边缘、LINEAR）。
-  function ensureHdrTarget(width, height) {
-    if (hdrSceneFbo && hdrSceneFbo.width === width && hdrSceneFbo.height === height) return hdrSceneFbo
-    if (hdrSceneFbo) {
-      gl.deleteFramebuffer(hdrSceneFbo.fbo)
-      gl.deleteTexture(hdrSceneFbo.tex)
-      if (hdrSceneFbo.depthRbo) gl.deleteRenderbuffer(hdrSceneFbo.depthRbo)
-      // 销账：这三件已显式删除，dispose 时不该再删一遍（重复 delete 无害，但计数会失真）
-      glReg.release(hdrSceneFbo.fbo)
-      glReg.release(hdrSceneFbo.tex)
-      if (hdrSceneFbo.depthRbo) glReg.release(hdrSceneFbo.depthRbo)
-    }
-    const fbo = glReg.framebuffer(gl.createFramebuffer())
-    const tex = glReg.texture(gl.createTexture())
-    gl.bindTexture(gl.TEXTURE_2D, tex)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-    // [we-scene patch 2026-09-28] HDR 目标必须带**深度附件**。
-    //
-    // 没有深度缓冲时，`gl.enable(DEPTH_TEST)` 是**空转**（GL 规定：帧缓冲没有深度
-    // 附件时深度测试恒通过），而 hdr:true 的场景整帧都画进这张 FBO（见 bindFinal）。
-    // 后果是真 3D 网格之间的前后关系完全失效：3281559867 的舞台 15 个子网格里，
-    // 后画的草地（mesh5/mesh12）把几何上更近的棋盘地坪（mesh8，深度差 1e-5）整片盖住，
-    // 作者 preview 里那块棋盘地坪看不见。
-    // 定界手法（一分钟出结论）：把 depthFunc 临时改成 `NEVER` —— 画面纹丝不动
-    // 就说明深度测试根本没参与（若真生效，3D 网格应当整块消失）。同一手法也验过
-    // `GREATER` 反号，那时画面有变化只是因为它改的是默认帧缓冲那条路径。
-    const depthRbo = glReg.renderbuffer(gl.createRenderbuffer())
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRbo)
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    hdrSceneFbo = { fbo, tex, depthRbo, width, height }
-    return hdrSceneFbo
-  }
-  // 粒子系统（particles.js）绘制自己绑帧缓冲，经返回对象的 getFrameTarget 取同一目标。
-  function ensureMsaaTarget(width, height) {
-    const want = msaaSampleCount()
-    if (!want || !(width > 0) || !(height > 0)) {
-      if (msaaTarget) { destroyMsaaTarget() }
-      return
-    }
-    if (msaaTarget && msaaTarget.width === width && msaaTarget.height === height && msaaTarget.samples === want) return
-    destroyMsaaTarget()
-    // 钳位到驱动实际支持的采样数；完全不支持时回退 off（diag 一次性上报）。
-    // 取数组最大值而不是 [0]：返回顺序依赖驱动，不能假设降序。
-    let samples = want
-    try {
-      const supported = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA8, gl.SAMPLES)
-      let max = 0
-      if (supported && supported.length) for (const s of supported) if (s > max) max = s
-      if (!(max >= want)) samples = 0
-    } catch (e) { samples = 0 }
-    if (!samples) {
-      if (!msaaDiagDone) { msaaDiagDone = true; diag(`msaa: 驱动不支持 ${want}x 多重采样，回退 off`) }
-      aaMode = 'off'
-      return
-    }
-    const fbo = glReg.framebuffer(gl.createFramebuffer())
-    const rbo = glReg.renderbuffer(gl.createRenderbuffer())
-    gl.bindRenderbuffer(gl.RENDERBUFFER, rbo)
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, width, height)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rbo)
-    // [we-scene patch 2026-09-28] MSAA 目标同样要深度附件（理由见 ensureHdrTarget）：
-    // 缺了它时 `aa=msaa*` 的场景里 3D 网格深度测试静默失效。分辨率/采样数必须与
-    // 颜色附件完全一致，否则 FBO 不完整（下面那条 checkFramebufferStatus 会兜住）。
-    const depthRbo = glReg.renderbuffer(gl.createRenderbuffer())
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRbo)
-    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, width, height)
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo)
-    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    if (!ok) {
-      gl.deleteFramebuffer(fbo)
-      gl.deleteRenderbuffer(rbo)
-      gl.deleteRenderbuffer(depthRbo)
-      glReg.release(fbo)
-      glReg.release(rbo)
-      glReg.release(depthRbo)
-      if (!msaaDiagDone) { msaaDiagDone = true; diag(`msaa: FBO 不完整（${want}x ${width}x${height}），回退 off`) }
-      aaMode = 'off'
-      return
-    }
-    msaaTarget = { fbo, rbo, depthRbo, width, height, samples }
-    if (!msaaDiagDone) { msaaDiagDone = true; diag(`msaa: on ${samples}x ${width}x${height}`) }
-  }
-  function destroyMsaaTarget() {
-    if (!msaaTarget) return
-    gl.deleteFramebuffer(msaaTarget.fbo)
-    gl.deleteRenderbuffer(msaaTarget.rbo)
-    if (msaaTarget.depthRbo) gl.deleteRenderbuffer(msaaTarget.depthRbo)
-    glReg.release(msaaTarget.fbo)
-    glReg.release(msaaTarget.rbo)
-    if (msaaTarget.depthRbo) glReg.release(msaaTarget.depthRbo)
-    msaaTarget = null
-  }
-  // MSAA → 默认帧缓冲 resolve（多重采样缓冲不能被采样，只能 blit 解析）。
-  // **不能直接 blit 到默认帧缓冲**：WebKit（WKWebView/ANGLE Metal）对
-  // 「多重采样 RGBA8 → 默认 FB」的 blit 一律报 INVALID_OPERATION 静默失败
-  // （alpha:true/false 都试过），表现是画面冻结在切换 MSAA 前的最后一帧
-  // （preserveDrawingBuffer 留着旧帧，rAF 照跑、fps 照计，极具迷惑性）。
-  // 合法路径：blit 到同格式 RGBA8 纹理 FBO（实测 err=0），再把该纹理全屏
-  // 合成回画布 —— 多一趟直通 copy，代价可忽略。
-  let msaaResolveDiagDone = false
-  function resolveMsaa(width, height) {
-    if (!msaaTarget) return
-    const dst = getFBO(width, height, 'msaaResolve')
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaaTarget.fbo)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, dst.fbo)
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST)
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null)
-    gl.useProgram(copyProg)
-    gl.disable(gl.BLEND)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    gl.viewport(0, 0, width, height)
-    gl.bindVertexArray(vao)
-    uploadQuad('pass', PASS_QUAD)
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, dst.tex)
-    gl.uniform1i(copyUni.tex, 0)
-    gl.uniform4f(copyUni.color, 1, 1, 1, 1)
-    // 直通合成：复位帧基与 Screen/Multiply 预处理，防上一层残留
-    setFrameBasis(copyUni, null)
-    if (copyUni.blendPrep !== null && copyUni.blendPrep !== undefined) {
-      gl.uniform1i(copyUni.blendPrep, 0)
-    }
-    gl.uniformMatrix4fv(copyUni.mvp, false, IDENT_M4)
-    gl.drawArrays(gl.TRIANGLES, 0, 6)
-    // 一次性错误探针：别的驱动若也有 resolve 怪癖，diag 里要能看见
-    if (!msaaResolveDiagDone) {
-      msaaResolveDiagDone = true
-      const err = gl.getError()
-      if (err !== gl.NO_ERROR) diag(`msaa resolve: glErr=${err}`)
-    }
-  }
-  // [we-scene patch] 粒子每帧推进（由宿主注入，见 setParticleRenderer）
+  let frameClearColor = [0, 0, 0, 1]
+  let frameLayers = []
   let particleAdvanceFn = null
   // [we-scene patch] 粒子按图层渲染回调：fn(layerId, cam, viewProj, w, h)
   // 在 renderScene 的图层迭代中遇到 particle 层时调用，把粒子渲染到正确的 z 序位置。
@@ -1463,58 +213,13 @@ export function createRenderer(canvas, opts = {}) {
   // [we-scene patch] 效果常量脚本的运行时依赖，由宿主注入（见 setConstantScriptRuntime）。
   // 不在本文件直接 import text.js：renderer.js 是纯渲染层，text.js 带字体/画布依赖，
   // 硬引入会让离线校验脚本（无 DOM）连渲染器都加载不起来。
-  let evalObjectScriptFn = null
-  let userProps = null
-  let scriptAudioViews = null
-  let scriptShared = null
-  let scriptInputView = null
-  // [we-scene patch] engine.setTimeout/setInterval（SCENESCRIPT-PLAN P1-1）：效果常量
-  // 是定时器的挂点之一（全库 8 处），由宿主注入统一的一份 createEngineTimers 实例。
-  let scriptTimers = null
-  // [we-scene patch] 按壁纸共享的 localStorage（宿主注入，见 setConstantScriptRuntime）
-  let scriptStorage = null
-  // [we-scene patch] 效果常量沙箱是**惰性创建**的（首次渲染到该 pass 才建），
-  // 宿主没法一次性扫出来，所以留一个回调：新建带媒体钩子的沙箱时反向登记给宿主。
-  // 效果常量是媒体回调的最大挂载点（全库 101/308），不接这个口子它们一处都收不到。
-  let constScriptSink = null
-  const constScriptCache = new Map()
-  const constAnimCache = new Map()
-  // 联动组接线是一次性的（悬空 parent 的诊断不能每帧重报）
-  const constAnimLinkedCache = new Set()
-  // [we-scene patch] 常量动画的帧事件共享队列：常量动画在 render 内（bindConstants
-  // 里）推进，事件由此推入，宿主帧循环在 render 后统一做图层级广播
-  //（官方 AnimationEvent：同层全部脚本的 animationEvent(event, value)）。
-  let constAnimEventQueue = null
-  const constScriptDiag = { total: 0, ok: 0, failed: 0, updateFails: 0 }
-  // 脚本失败的一次性上报表（docs/ENGINE-REVIEW-2026-10.md §3.5）：
-  // 两条静默路径原先只有计数没有文案 —— 求值失败只 `failed++`，update 抛错连计数都没有。
-  // 现象都是「脚本没跑/停更，画面不动但一切看起来正常」，排查时不知道是哪个脚本、为什么。
-  // 这里按 sk（含图层+常量名）去重，每条只报一次，避免逐帧刷屏。
   const oneShotDiag = new Set()
-  function setConstantScriptRuntime(evalFn, opts) {
-    evalObjectScriptFn = typeof evalFn === 'function' ? evalFn : null
-    userProps = (opts && opts.userProperties) || null
-    scriptAudioViews = (opts && opts.audioViews) || null
-    scriptShared = (opts && opts.shared) || null
-    scriptInputView = (opts && opts.inputView) || null
-    scriptTimers = (opts && opts.timers) || null
-    // [we-scene patch] SceneScript localStorage（P1-2）：常量沙箱与其余四个
-    // eval 点共用同一份按壁纸共享的 storage；宿主注入，渲染层只透传。
-    scriptStorage = (opts && opts.storage) || null
-    constScriptSink = (opts && typeof opts.onSandbox === 'function') ? opts.onSandbox : null
-    constAnimEventQueue = (opts && Array.isArray(opts.animEventQueue)) ? opts.animEventQueue : null
-    constScriptCache.clear()
-    constAnimCache.clear()
-    constAnimLinkedCache.clear()
-  }
   // [we-scene patch] 容器效果画布的首帧诊断开关
   let containerDiagDone = false
   // [we-scene patch] 内置 Bloom 门控的一次性诊断（HDR 开关无效果时的定位入口）
   let bloomDiagDone = false
   // 稳态采样点（挂载后第 1/120/600 帧 → reportDiag，HDR 无效果/过曝定位入口；
   // 可用 opts.bloomDebugFrames = 0 关闭）
-  let bloomFrameCount = 0
-  let bloomDebugFrames = typeof opts.bloomDebugFrames === 'number' ? opts.bloomDebugFrames : 3
 
   const copyProg = glReg.program(linkProgram(gl, COPY_VERT, COPY_FRAG))
   // [we-scene patch] 材质 LIGHTING combo 的直射光变体（见 renderer-glsl.js 的
@@ -1545,329 +250,9 @@ export function createRenderer(canvas, opts = {}) {
   gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12)
   gl.bindVertexArray(null)
 
-  // FBO 缓存（tag 区分用途：乒乓 A/B 必须是两个独立实例；同一 tag+尺寸复用）
-  const fboCache = new Map()
-  let fboStamp = 1
-  /**
-   * FBO 颜色附件格式表（fluidsimulation 的 GPU 速度/压力场需要半浮点）。
-   * 键 = effect.json `fbos[].format`。RGBA8888 / rgba_backbuffer 走经典 RGBA8
-   * （backbuffer 是命名约定，附件本身就是 RGBA）。
-   */
-  const FBO_FORMATS = {
-    rgba8888: { ifmt: gl.RGBA8, fmt: gl.RGBA, type: gl.UNSIGNED_BYTE },
-    rgba_backbuffer: { ifmt: gl.RGBA8, fmt: gl.RGBA, type: gl.UNSIGNED_BYTE },
-    rgba161616f: { ifmt: gl.RGBA16F, fmt: gl.RGBA, type: gl.HALF_FLOAT },
-    r16f: { ifmt: gl.R16F, fmt: gl.RED, type: gl.HALF_FLOAT },
-    rg1616f: { ifmt: gl.RG16F, fmt: gl.RG, type: gl.HALF_FLOAT },
-  }
-  function getFBO(w, h, tag, formatName) {
-    const fkey = formatName && FBO_FORMATS[formatName] ? formatName : 'rgba8888'
-    const fm = FBO_FORMATS[fkey]
-    const key = (tag || '') + '|' + w + 'x' + h + '|' + fkey
-    if (fboCache.has(key)) {
-      const hit = fboCache.get(key)
-      hit.stamp = fboStamp
-      return hit
-    }
-    const fbo = glReg.framebuffer(gl.createFramebuffer())
-    const tex = glReg.texture(gl.createTexture())
-    gl.bindTexture(gl.TEXTURE_2D, tex)
-    gl.texImage2D(gl.TEXTURE_2D, 0, fm.ifmt, w, h, 0, fm.fmt, fm.type, null)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-    // 新建附件内容未定义。效果的中间 target FBO（_rt_*）可能因其写入 pass 编译失败而
-    // 始终没被写过，后续 pass 采样到未定义内容会得到整屏白/花屏，故先清零。
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    const entry = { fbo, tex, width: w, height: h, stamp: fboStamp, format: fkey }
-    fboCache.set(key, entry)
-    return entry
-  }
-  function pruneUnusedFbos() {
-    for (const [key, entry] of fboCache) {
-      if (entry.stamp === fboStamp) continue
-      if (entry.fbo) gl.deleteFramebuffer(entry.fbo)
-      if (entry.tex) gl.deleteTexture(entry.tex)
-      glReg.release(entry.fbo)
-      glReg.release(entry.tex)
-      fboCache.delete(key)
-    }
-  }
-
-  // 效果 shader 缓存：key = effectComboKey(shaderName, combos)
-  const progCache = new Map()
-  // [P1-2] 在途程序表：key → 编译中的 Promise。prewarmPrograms（装配末尾预建）与首帧
-  // 渲染、prepareMeshMaterial 并发请求同一 (shader, combos) 时共享同一次编译 —— 不重复
-  // 链接，也不会出现「首帧抢跑 → null 永久哨兵」的 F17 竞态（哨兵只在真编译失败后写）。
-  const progInflight = new Map()
-  const includeCache = new Map()
-  const shaderSrcCache = new Map()
-  // 解析 material 元数据：uniform 声明行注释里的 {"material":"speedx","default":1} → { speedx: { uniform, default } }
-  //
-  // [we-scene patch 2026-10-03] **精度限定符必须吃掉**（F25）。此前模式串只有
-  // `uniform\s+<一个词>\s+<名字>`，遇到 `uniform lowp vec3 g_Tint;` 时那「一个词」吃掉
-  // `lowp`、**名字组捕获到 `vec3`** —— 于是 matMeta 里 `tint` 指向一个不存在的 uniform
-  // `vec3`，`setConstant` 查不到就静默返回：作者的值与注释 default 双双失效，
-  // 该 uniform 停在 GL 默认的 (0,0,0)。
-  // 实测口径（全库 6020 个 shader / 23804 条带 material 注释的声明）：只有 21 条带
-  // 精度限定符，集中在**官方内置 6 个工程**（fantasticcar `g_Tint`/`g_PaintColor` 一族、
-  // demon_core、audiophile、retro…）—— 工坊作者不写限定符，所以症状此前只在
-  // 「内置官方壁纸」这条线上暴露：fantasticcar 的穹顶/车漆/网格全黑（mean=6）而
-  // 官方出图是蓝天+红车+反光地板。
-  // 三个限定符各自带尾随空白（与 hlsl2glsl 的 uniform 去重正则同款写法，那处踩过
-  // 「只有 lowp 带空白」的坑：分组失配后回溯，把 mediump 当类型、名字组吃到 float）。
-  function parseMaterialMeta(src) {
-    const meta = {}
-    const re = new RegExp('uniform\\s+' + UNIFORM_QUALIFIER + '[A-Za-z0-9_]+\\s+([A-Za-z_][A-Za-z0-9_]*)[^;]*;\\s*\\/\\/([^\\n]*)', 'g')
-    let m
-    while ((m = re.exec(src)) !== null) {
-      const uniformName = m[1]
-      const comment = m[2]
-      const mat = /"material"\s*:\s*"([^"]+)"/.exec(comment)
-      if (!mat) continue
-      const def = /"default"\s*:\s*("(?:[^"]*)"|-?\d+(?:\.\d+)?)/.exec(comment)
-      meta[mat[1]] = { uniform: uniformName, default: def ? parseDefaultValue(def[1]) : undefined }
-    }
-    return meta
-  }
-
-  // [we-scene patch] sampler 槽的默认贴图：`uniform sampler2D g_Texture2; //
-  // {"material":"sprite","default":"particle/halo_6"}` —— scene.json 里该槽为 null 时
-  // 应回退到这个声明值，而不是白纹理。
-  // 为什么单独解析：parseMaterialMeta 按 **material 名**建索引（供 bindConstants 用），
-  // 而纹理是按 **sampler 序号**绑定的，两者对不上，于是纹理槽的 default 一直无人消费。
-  // 实测影响 4 个 xray 壁纸（textures[2]=null）：sprite 落白纹理后开窗形状完全消失、
-  // 画面对鼠标零响应。这个缺口对所有带 "default":"贴图名" 的 sampler 槽通用，不止 xray。
-  function parseSamplerDefaults(src) {
-    const out = new Map()
-    const re = new RegExp('uniform\\s+' + UNIFORM_QUALIFIER + 'sampler2D\\s+g_Texture(\\d+)\\s*;\\s*\\/\\/([^\\n]*)', 'g')
-    let m
-    while ((m = re.exec(src)) !== null) {
-      const slot = Number(m[1])
-      const def = /"default"\s*:\s*"([^"]+)"/.exec(m[2])
-      // 只取贴图路径形态的 default（util/white 之类也算，渲染器已有该内置纹理）
-      if (def && def[1]) out.set(slot, def[1])
-    }
-    return out
-  }
-  // [we-scene patch] sampler 槽未绑贴图时的「绘制默认色」：`//
-  // {"paintdefaultcolor":"0 0 0 1"}`。WE 编辑器对未绑槽画这个颜色，不是白。
-  // 典型：blur_precise_gaussian 的 mask 槽（"paintdefaultcolor":"0 0 0 1"）——
-  // 作者不绑遮罩时遮罩恒黑，mix 权重 0 = 不模糊；落白纹理会满强度模糊，
-  // 3476557017 的日期/时钟因此字体发虚。
-  function parseSamplerPaintDefaults(src) {
-    return parseSamplerPaintDefaultColor(src)
-  }
-  // 纹理关联 combo：sampler uniform 注释声明 combo，且该槽提供了纹理 → combo = 1（ShaderUnit.cpp:545-617）
-  function parseTextureCombos(src) {
-    const out = []
-    const re = new RegExp('uniform\\s+' + UNIFORM_QUALIFIER + 'sampler2D\\s+(g_Texture(\\d+))[^;]*;\\s*\\/\\/([^\\n]*)', 'g')
-    let m
-    while ((m = re.exec(src)) !== null) {
-      const combo = /"combo"\s*:\s*"([^"]+)"/.exec(m[3])
-      if (combo) out.push({ slot: Number(m[2]), name: m[1], combo: combo[1] })
-    }
-    return out
-  }
-  function parseDefaultValue(s) {
-    if (s.startsWith('"')) return s.slice(1, -1)
-    const n = Number(s)
-    return Number.isFinite(n) ? n : undefined
-  }
-  // 效果程序缓存键。插入序拼接，和 JSON.stringify 一样稳定，但不走序列化。
-  function effectComboKey(shaderName, combos) {
-    if (!combos) return shaderName || ''
-    const keys = Object.keys(combos)
-    if (keys.length === 0) return shaderName || ''
-    let s = shaderName || ''
-    for (let i = 0; i < keys.length; i++) s += '\0' + keys[i] + '=' + combos[keys[i]]
-    return s
-  }
-  async function getEffectProgram(shaderName, combos, providedTextures) {
-    // shader 源与纹理 combo 按名缓存：避免每帧每 pass 重新 fetch/正则
-    let src = shaderSrcCache.get(shaderName)
-    if (src === undefined) {
-      const fragSrc = (await shaderResolver('shaders/' + shaderName + '.frag')) || ''
-      const vertSrc = (await shaderResolver('shaders/' + shaderName + '.vert')) || ''
-      // [we-scene patch issue #10] **缺 stage 必须出声**。效果 shader 一律 .frag + .vert
-      // 成对提供（官方效果、全库语料都是），这里少一半时旧代码把源当空串继续走：
-      // 链接必然失败 → 上层 catch 只 console.warn → 图层退回内置材质画出纯色块。
-      // 作者看到的只是「效果没生效」，会先去怀疑 effects/*.json、材质字段、贴图名，
-      // 其实只差一个 .vert。这条诊断指名到具体缺哪个文件，且天然一次性
-      // （shaderSrcCache 已缓存该名字，不会每帧重报）。
-      if (!fragSrc.length || !vertSrc.length) {
-        const missing = []
-        if (!fragSrc.length) missing.push('shaders/' + shaderName + '.frag')
-        if (!vertSrc.length) missing.push('shaders/' + shaderName + '.vert')
-        diag(
-          'effect shader ' + shaderName + ': 缺少 ' + missing.join(' + ') +
-            '（效果 shader 必须 .frag/.vert 成对），该 pass 无法编译、已跳过 —— 图层会退回内置材质',
-        )
-      }
-      src = {
-        frag: fragSrc,
-        vert: vertSrc,
-        texCombos: parseTextureCombos(fragSrc),
-        // [issue #23] 顶点位移检测（对**转译前**的 HLSL 源，与 ndcDirect 同一时机）：
-        // `position.x +=` / `position.y +=` / `position.xy =`（skew/transform/foliagesway
-        // 家族）。声明行 `vec3 position = a_Position;` 不匹配。效果目标 = 图层纹理
-        // 尺寸，位移超出画布的部分会被裁掉 —— pass 循环据此发一次性诊断（见下方
-        // vertexClipDiag），不再让「文字边缘被吃掉」无迹可寻。
-        vertexDisplace: /position\s*\.\s*x[y]?\s*(\+=|-=|=)/.test(vertSrc) || /position\s*\.\s*y\s*(\+=|-=)/.test(vertSrc),
-      }
-      shaderSrcCache.set(shaderName, src)
-    }
-    // 纹理关联 combo 只随**真实绑定的纹理**开启（ShaderUnit.cpp 按槽位是否有纹理决定）。
-    // paintdefaultcolor 只是 WE 编辑器视口对未绑槽的绘制色，运行时既不生成那张纹理、
-    // 也不开 combo：未绑槽的 shader 走自身默认路径（tint 的 mask → g_BlendAlpha 权重；
-    // blur_precise 的 mask → 全屏模糊）。曾按「painted 也算已提供」处理，导致 tint
-    // 壁纸被白遮罩按 mask=1 全屏刷成纯色、blur 未绑遮罩时反而不模糊。
-    const effectiveCombos = { ...combos }
-    for (const tc of src.texCombos) {
-      if (providedTextures && providedTextures[tc.slot] && effectiveCombos[tc.combo] === undefined) {
-        effectiveCombos[tc.combo] = 1
-      }
-    }
-    const key = effectComboKey(shaderName, effectiveCombos)
-    if (progCache.has(key)) {
-      const hit = progCache.get(key)
-      // null = 编译失败哨兵：避免每帧每层重试同一坏 shader（2902406982 的
-      // clipping_mask 编不过时曾把 FPS 打到个位数并刷爆 console）。
-      if (hit === null) throw new Error('shader=' + shaderName + ' 编译失败（已缓存）')
-      return hit
-    }
-    // [P1-2] 在途去重：并发调用共享同一次编译（见 progInflight 注释）
-    const inflight = progInflight.get(key)
-    if (inflight) return inflight
-    const build = (async () => {
-    // include 同步缓存：miss 时记录并补拉，重试转译
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const missing = new Set()
-      const resolver = (file) => {
-        if (includeCache.has(file)) return includeCache.get(file)
-        missing.add(file)
-        return null
-      }
-      // [we-scene patch] 互传配对 stage 的源码：WE 常只在一个 stage 声明 [COMBO]
-      // 而另一个 stage 直接 #if 它（godrays_gaussian / shine_gaussian 的 KERNEL
-      // 只声明在 .vert）。不互传时两侧默认值不同 → varying 数组长度不一致 → 链接失败。
-      const fragGlsl = rewriteXrayFragScale(hlsl2glsl(src.frag, 'frag', effectiveCombos, resolver, src.vert))
-      const vertGlsl = hlsl2glsl(src.vert, 'vert', effectiveCombos, resolver, src.frag)
-      if (missing.size === 0) {
-        let prog
-        try {
-          if (khrAsync) {
-            // [P1-3] 并行提交 + 后台轮询；注册与 uniform 枚举都在 waitReady 之后
-            //（未链接完的程序不能 useProgram/枚举 uniform）。
-            prog = glReg.program(await linkProgramParallel(gl, vertGlsl, fragGlsl, {}, khrAsync).waitReady())
-          } else {
-            prog = glReg.program(linkProgram(gl, vertGlsl, fragGlsl))
-          }
-        } catch (e) {
-          progCache.set(key, null)
-          // [we-scene patch 2026-10-03] 把**出错那一行转译产物**带进错误信息：
-          // GL 的 info log 只给行号（`ERROR: 0:87: …`），而这一行在多级改写之后
-          // 早已不是作者写的样子 —— 没有这段，排查只能在「离线复现」里盲猜参数差异
-          // （backgroundsphere 的 opaque 赋值就是这么耗掉的）。上限 160 字符。
-          //
-          // [we-scene patch 2026-10-03 续] 两个 stage 都要查：GL 的错误行号只在**它正在
-          // 编译的那个 stage** 里成立，而这里先编译 vert。此前只查 fragGlsl 的行 ——
-          // vert 出错时按同一行号去 frag 里取，取到的是无关行或空串（arsenal 的
-          // `generic` 报 `ERROR: 0:123` 时就是这样，诊断尾巴是空的，白瞎一次排查）。
-          const msg = String((e && e.message) || e)
-          const mline = /ERROR:\s*\d+:(\d+):/.exec(msg)
-          let bad = ''
-          if (mline) {
-            const ln = Number(mline[1])
-            const vLine = vertGlsl.split('\n')[ln - 1]
-            const fLine = fragGlsl.split('\n')[ln - 1]
-            const pick = vLine && vLine.trim() ? { stage: 'vert', line: vLine } : fLine && fLine.trim() ? { stage: 'frag', line: fLine } : null
-            if (pick) bad = pick.stage + ': ' + pick.line.trim().slice(0, 150)
-          }
-          const sizes = '[vert ' + vertGlsl.split('\n').length + ' / frag ' + fragGlsl.split('\n').length + ' 行]'
-          throw new Error('shader=' + shaderName + ' ' + msg + ' ' + sizes + (bad ? '  ← ' + bad : ''))
-        }
-        const uni = new Map()
-        const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS)
-        for (let i = 0; i < n; i++) {
-          const info = gl.getActiveUniform(prog, i)
-          const base = info.name.replace(/\[0\]$/, '')
-          // size > 1 = uniform 数组（如 float g_AudioSpectrum16Left[16]）；数组元素
-          // 连续排布，用首元素 location + uniform1fv 一次设完
-          uni.set(base, { loc: gl.getUniformLocation(prog, info.name), type: GL_TYPES[info.type] || 'unknown', size: info.size })
-        }
-        // 公共头也声明带 material/default 的 uniform（common_composite.h 的
-        // g_CompositeColor 默认 "1 1 1"）：不解析就停在 GL 的 0，结果被乘成黑。
-        // 作者 shader 自身的声明优先。
-        const includeMeta = {}
-        const seenInc = new Set()
-        const walkIncludes = (text) => {
-          for (const m of String(text).matchAll(/#include[ \t]+"([^"]+)"/g)) {
-            if (seenInc.has(m[1])) continue
-            seenInc.add(m[1])
-            const inc = includeCache.get(m[1])
-            if (!inc) continue
-            Object.assign(includeMeta, parseMaterialMeta(inc))
-            walkIncludes(inc)
-          }
-        }
-        walkIncludes(src.vert)
-        walkIncludes(src.frag)
-        const matMeta = { ...includeMeta, ...parseMaterialMeta(src.vert), ...parseMaterialMeta(src.frag) }
-        // [we-scene patch] 效果 vert 有两种顶点约定（全库并存）：
-        //   A. `mul(vec4(a_Position,1), g_ModelViewProjectionMatrix)` —— 像素空间
-        //      quad(0..w) + 转置像素正交 MVP（skew 等顶点位移 shader，3470764447）。
-        //   B. `gl_Position = vec4(a_Position, 1.0)` 直通不乘 MVP（D3D pretransformed
-        //      风格；motionblur_accumulation 等）—— 顶点必须是 NDC±1，像素 quad 会
-        //      整块裁掉、历史缓冲断链 → 白块（1444077782 回归）。
-        // 编译期扫 vert 源判定，渲染期按标志选 quad/MVP。
-        const ndcDirect = /gl_Position\s*=\s*vec4\s*\(\s*a_Position/.test(src.vert) &&
-          !/[aA]_Position[\s\S]{0,40}mul\s*\(/.test(src.vert)
-        // sampler 槽的默认贴图名（scene.json 该槽为 null 时回退用）
-        const samplerDefaults = new Map([...parseSamplerDefaults(src.vert), ...parseSamplerDefaults(src.frag)])
-        // sampler 槽未绑贴图时的绘制默认色（vert/frag 都声明时 frag 优先）
-        const samplerPaintDefaults = new Map([...parseSamplerPaintDefaults(src.vert), ...parseSamplerPaintDefaults(src.frag)])
-        const entry = { prog, uni, matMeta, samplerDefaults, samplerPaintDefaults, fragGlsl, vertGlsl, ndcDirect }
-        progCache.set(key, entry)
-        return entry
-      }
-      await Promise.all(Array.from(missing).map(async (f) => {
-        includeCache.set(f, (await shaderResolver('shaders/' + f)) || '')
-      }))
-    }
-    throw new Error('include 解析失败: ' + shaderName)
-    })()
-    progInflight.set(key, build)
-    return build.finally(() => {
-      progInflight.delete(key)
-    })
-  }
-
   const whiteTex = glReg.texture(makeTexture(gl, new Uint8Array([255, 255, 255, 255]), 1, 1))
   // 无纹理的非 solid 层（纯效果层/文字对象层）：WE 语义为空层内容透明（白会导致纯白方块）
   const transparentTex = glReg.texture(makeTexture(gl, new Uint8Array([0, 0, 0, 0]), 1, 1))
-  // shader 声明 paintdefaultcolor 的未绑槽：按色缓存 1×1 纹理（见 getPaintDefaultEntry）
-  const paintDefaultTexCache = new Map()
-  function getPaintDefaultEntry(colorStr) {
-    let entry = paintDefaultTexCache.get(colorStr)
-    if (entry) return entry
-    const parts = String(colorStr).trim().split(/\s+/).map(Number)
-    const c = (i) => {
-      const v = parts[i]
-      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : (i < 3 ? 0 : 1)
-    }
-    const rgba = new Uint8Array([
-      Math.round(c(0) * 255), Math.round(c(1) * 255), Math.round(c(2) * 255), Math.round(c(3) * 255),
-    ])
-    entry = { glTex: glReg.texture(makeTexture(gl, rgba, 1, 1)), width: 1, height: 1 }
-    paintDefaultTexCache.set(colorStr, entry)
-    return entry
-  }
 
   // ---- 视差（cameraparallax + 对象 parallaxDepth）----
   // [we-scene patch] 指针不再由本文件自挂监听器，改由宿主注入的统一指针源提供
@@ -1956,87 +341,9 @@ export function createRenderer(canvas, opts = {}) {
   // 幅度：amp·min(viewW,viewH)·0.01（amp=1 → ±1% 短边；16:9 下 ≈ ±0.56% 视宽，
   // 与 issue#3 的 ±0.5% 同量级，标定不回退）。返回值直接是世界像素 ——
   // 旧版返回归一化值再由调用点乘比例，两处拆写让 verify 与实现漂移过，收敛到一处。
-  const SHAKE_DIRS = [
-    [-1, 1], [1, -1], [-1, 1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, -1],
-  ]
-  const SHAKE_BASE = [0.8, 1.0, 0.45, 0.6, 0.8, 1.0, 0.45, 0.6]
-  const SHAKE_ROUGH = [6.0, 8.0, 1.0, 1.0, 6.0, 8.0, 1.0, 1.0]
-  function cameraShakeOffset(general, time, viewW, viewH) {
-    if (!boolProp(general.camerashake, false)) return null
-    const amp = numProp2(general.camerashakeamplitude, 0)
-    if (amp === 0) return null
-    const speed = numProp2(general.camerashakespeed, 1)
-    // roughness ∈ [0,2]：≤1 基准档（grow=0），>1 才按平方放大抖动系数
-    const rough = Math.max(0, Math.min(2, numProp2(general.camerashakeroughness, 0)))
-    const growSq = Math.max(0, rough - 1) ** 2
-    // 节拍：每 (π/2)/(2·speed) 秒一拍（speed=1 → ~0.785s；3463520581 → ~1.23s）
-    const beatPos = Math.max(0, time * speed * 2) / (Math.PI * 0.5)
-    const beat = Math.floor(beatPos)
-    const local = beatPos - beat
-    // 奇数拍停在中心（速度过零），偶数拍按 (拍号/2)%8 取方向
-    const sample = (i) => {
-      if (i & 1) return [0, 0]
-      const d = (i >> 1) % 8
-      const f = SHAKE_BASE[d] * (1 + (SHAKE_ROUGH[d] - 1) * growSq)
-      return [SHAKE_DIRS[d][0] * f, SHAKE_DIRS[d][1] * f]
-    }
-    const [ax, ay] = sample(beat)
-    const [bx, by] = sample(beat + 1)
-    const dx = bx - ax
-    const dy = by - ay
-    const len = Math.hypot(dx, dy) || 1
-    const amount = local * local * (3 - 2 * local) // smoothstep：拍内缓入缓出
-    // 旁弯：沿节拍位移的垂直方向叠一点正弦弧线，往返不是直线（官方观感）
-    const bend = Math.sin(local * Math.PI) * (0.09 + growSq * 0.04) * len
-    const scale = amp * Math.min(viewW, viewH) * 0.01
-    return {
-      x: (ax * (1 - amount) + bx * amount + (-dy / len) * bend) * scale,
-      y: (ay * (1 - amount) + by * amount + (dx / len) * bend) * scale,
-    }
-  }
-  // [we-scene patch] g_Daytime：WE 语义是「一天中的时刻」，取 [0,1)（0=午夜）。
-  // 全库 14 处脚本读 engine.timeOfDay，shader 侧的 g_Daytime 同源。
-  // 改动前硬编码 0（恒为午夜），依赖它做昼夜变化的场景永远停在夜里。
-  // g_Daytime 的分辨率本来就是整秒。同一秒内复用，避免每个 uniform 都 new Date()。
-  let dayVal = 0
-  let dayUntil = -1
-  function daytimeFraction() {
-    const now = Date.now()
-    if (now >= dayUntil) {
-      const d = new Date(now)
-      const k = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()
-      dayVal = k / 86400
-      dayUntil = now + (1000 - d.getMilliseconds())
-    }
-    return dayVal
-  }
-
   function setVal(uni, name, setter) {
     const u = uni.get(name)
     if (u && u.loc !== null) setter(u.loc, u.type, u.size)
-  }
-  function parseVecValue(v) {
-    if (typeof v === 'number') return [v, v, v, v]
-    // WE 默认值和工坊效果常用 `"0.0, 1.0"`（逗号）；只按空白切会把 `"0.05,"` 读成 NaN。
-    const p = String(v).trim().split(/[\s,]+/).map(Number)
-    return [p[0] || 0, p[1] || 0, p[2] || 0, p[3] || 0]
-  }
-  function setConstant(uni, name, value) {
-    const u = uni.get(name)
-    if (!u || u.loc === null) return
-    const raw = value && value.value !== undefined ? value.value : value
-    const arr = parseVecValue(raw)
-    switch (u.type) {
-      case 'float': gl.uniform1f(u.loc, arr[0]); break
-      case 'int':
-      case 'bool': gl.uniform1i(u.loc, raw === true || raw === 1 ? 1 : Math.round(arr[0])); break
-      case 'vec2': gl.uniform2f(u.loc, arr[0], arr[1]); break
-      case 'vec3': gl.uniform3f(u.loc, arr[0], arr[1], arr[2]); break
-      case 'vec4': gl.uniform4f(u.loc, arr[0], arr[1], arr[2], arr[3]); break
-      case 'mat4': gl.uniformMatrix4fv(u.loc, false, IDENT_M4); break
-      case 'mat3': gl.uniformMatrix3fv(u.loc, false, IDENT_M3); break
-      default: break
-    }
   }
   const mat3Identity = () => new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1])
 
@@ -2045,25 +352,6 @@ export function createRenderer(canvas, opts = {}) {
   // xray 的开窗中心才落在指针处。按尺寸缓存，避免每帧每 pass 新建矩阵。
   // 老通道灯的派生数组（vec4 = color×intensity + radius；预乘 = rgb × radius²）。
   // 每次 bindSystemUniforms 重算：只有 4 盏灯 × 数个乘加，比缓存失效管理便宜。
-  const legacyLightColorRadius = new Float32Array(MAX_SCENE_LIGHTS * 4)
-  const legacyLightPremultiplied = new Float32Array(MAX_SCENE_LIGHTS * 3)
-  function refreshLegacyLightArrays() {
-    const L = sceneLights.legacy
-    for (let i = 0; i < MAX_SCENE_LIGHTS; i++) {
-      const r = L.radii[i] || 0
-      const cr = r * r
-      for (let k = 0; k < 3; k++) {
-        const c = L.colors[i * 3 + k] || 0            // color × intensity（预乘那份用）
-        const plain = (L.plainColors && L.plainColors[i * 3 + k]) || 0
-        // `g_LightsColorRadius.rgb` = 纯颜色（见 collectSceneLights 的 F39 注释：官方
-        // generic.frag 这条通道不含 intensity —— arsenal 官方预览的暖色池子是判据）
-        legacyLightColorRadius[i * 4 + k] = plain
-        legacyLightPremultiplied[i * 3 + k] = c * cr
-      }
-      legacyLightColorRadius[i * 4 + 3] = r
-    }
-    return legacyLightColorRadius
-  }
 
   function bindSystemUniforms(uni, layer, time, projW, projH, mvp, modelM, viewProjM, resolutions, passProj, cam, effectScreenMVP) {
     setVal(uni, 'g_Time', (l) => gl.uniform1f(l, time))
@@ -2095,10 +383,10 @@ export function createRenderer(canvas, opts = {}) {
     // 此前这两个 uniform 全仓没有绑定点 —— 材质路径下的场景点光等于不存在，
     // 模型只剩 albedo × 环境项（arsenal 的桌面/手枪没有明暗就是这个原因）。
     // `g_LightsColorPremultiplied` 是同一份数据的预乘版（rgb × radius²，genericimage2 用）。
-    refreshLegacyLightArrays()
-    setVal(uni, 'g_LightsPosition', (l) => gl.uniform3fv(l, sceneLights.legacy.positions))
-    setVal(uni, 'g_LightsColorRadius', (l) => gl.uniform4fv(l, legacyLightColorRadius))
-    setVal(uni, 'g_LightsColorPremultiplied', (l) => gl.uniform3fv(l, legacyLightPremultiplied))
+    lightCtrl.refreshLegacyLightArrays()
+    setVal(uni, 'g_LightsPosition', (l) => gl.uniform3fv(l, lightCtrl.getLegacyPositions()))
+    setVal(uni, 'g_LightsColorRadius', (l) => gl.uniform4fv(l, lightCtrl.getLegacyColorRadius()))
+    setVal(uni, 'g_LightsColorPremultiplied', (l) => gl.uniform3fv(l, lightCtrl.getLegacyPremultiplied()))
     setVal(uni, 'g_LightSkylightColor', (l) => {
       gl.uniform3f(l, sceneSkylight[0] || 0, sceneSkylight[1] || 0, sceneSkylight[2] || 0)
     })
@@ -2264,55 +552,6 @@ export function createRenderer(canvas, opts = {}) {
   // constantshadervalues 的键是 material 名 → 经 matMeta 映射到 uniform 名并设值；缺省用注释 default
   // [we-scene patch issue#3] 键匹配大小写不敏感（编辑器写 "Strength"、注释是
   // "strength"；见 lookupMatMeta 注释）。
-  function bindConstants(uni, constants, matMeta) {
-    const lowerIndex = indexMatMetaLower(matMeta)
-    for (const [matKey, value] of Object.entries(constants || {})) {
-      const entry = lookupMatMeta(matMeta, lowerIndex, matKey)
-      if (!entry) continue
-      setConstant(uni, entry.uniform, value)
-    }
-    // 未提供的常数用 shader 注释里的 default。xray 的 `g_PointerScale` 不再例外：
-    // 官方对「material 没写值」就是用声明里的 default（旧版声明 5 = exponent、
-    // 新版声明 0.2 经 1/g 也是 5），两者等价且都是小开窗。曾经按「1 = 恒等」
-    // 给这个 uniform 单独塞过一个缺省常量，那是给改写后的 1/g 语义配的锚；
-    // 换成官方 ×g 后 1 反而把开窗放到最大（1368497013 的 csv 里本来就没有 size，
-    // 它会吃到这个错缺省）。判据见 verify-pointer「缺省统一用声明 default」。
-    // 「已提供」的判断同样大小写不敏感 —— 否则同一名义键会先按大写设一次值、
-    // 再在这里被 default 二次覆盖，作者设置等于没设。
-    const providedLower = new Set(Object.keys(constants || {}).map((k) => k.toLowerCase()))
-    for (const [matKey, entry] of Object.entries(matMeta || {})) {
-      if (providedLower.has(matKey.toLowerCase())) continue
-      if (entry.default !== undefined) setConstant(uni, entry.uniform, entry.default)
-    }
-  }
-
-  // 这里曾有一个 `parkXrayUntilPointer`（idle 时把 g_PointerScale 打到 0 藏窗），
-  // 已在 2026-09-24 删除。idle 的藏窗现在只靠 bindSystemUniforms 把开窗中心停到
-  // **层 UV** (-1,-1)（见上面 g_PointerPosition 的换算）：屏内每个像素的 d 都 ≥1，
-  // saturate 夹平 ⇒ d′ 落在 halo 盘外，任何 size（官方语义 s=g≥1 或 1/size≥1）都不显形。
-  // **不要**再改 g_PointerScale：官方 ×g 语义下 g=0 会让 uv 缩放系数塌成 0、
-  // `d′` 全屏落到 halo 圆心 = 整屏全亮 —— 与 1/g 时代「打 0 藏窗」的意图正好相反。
-  // 见 docs/CASEBOOK.md「1586038665 初始加载图层断层 + x-ray 范围异常大」。
-
-  // ---- 效果常量脚本（constantshadervalues 里的 {script, value}）----
-  // [we-scene patch] 这类脚本此前**完全没有实现**：setConstant 只读 `.value`，
-  // 即那份写死在 scene.json 里的初始快照。全库 194 个效果常量带 script，
-  // 其中 63 个是颜色 —— WE 官方「颜色循环」模板正是靠
-  // `update(value){ return WEColor.hsv2rgb({x: engine.runtime * speed, …}) }`
-  // 逐帧改写颜色。不跑脚本 ⇒ 颜色永远是初值 ⇒ 表现为**整块固定色**，
-  // 而作者要的是随时间/音频动态变化的色彩。
-  // 复用 text.js 的 evalObjectScript（同族语义：update(value) 返回新值，
-  // vec3 字段传可变 {x,y,z}），沙箱、熔断、scriptProperties 全部沿用。
-  // [we-scene patch] 常量脚本的反馈链只收与字段形状一致的值：标量键要有限数字、
-  // 向量键要带有限 x/y 的对象（Vec2 允许、z 可缺）。脏值保留上一态 ——
-  // 把 NaN 喂回下一帧会让输出永久 NaN。
-  function constShapeOk(val, isScalar) {
-    if (isScalar) return typeof val === 'number' && Number.isFinite(val)
-    return !!val && typeof val === 'object' && Number.isFinite(Number(val.x)) && Number.isFinite(Number(val.y))
-  }
-
-  // [we-scene patch] 当前帧场景环境光颜色（g_LightAmbientColor），renderScene
-  // 每帧更新；LIGHTING combo 开启的图层基色乘它（见 renderLayer color4）。
   let sceneAmbient = [1, 1, 1]
   // [we-scene patch 2026-10-03] `general.skylightcolor`（F34）：官方 generic.vert 的
   // `v_LightAmbientColor = mix(g_LightSkylightColor, g_LightAmbientColor, dot(normal, up)*0.5+0.5)`
@@ -2337,249 +576,6 @@ export function createRenderer(canvas, opts = {}) {
   // 到达 ROI 闸门的图层数（过了视锥裁剪、粒子/容器/合成源分支之后的普通图层）：
   // 作为剔除数的分母，"本帧 42 层里剔了 5 层"才可读 —— 测试台 HUD 与 perf-bench 都读它
   let roiGateLastFrame = 0
-  function scriptedConstants(constants, cacheKey, time, layer) {
-    if (!constants) return constants
-    let hasScript = false
-    for (const v of Object.values(constants)) {
-      if (v !== null && typeof v === 'object' && typeof v.script === 'string') { hasScript = true; break }
-    }
-    if (!hasScript) return constants
-    if (!evalObjectScriptFn) return constants
-    const out = { ...constants }
-    for (const [key, v] of Object.entries(constants)) {
-      if (v === null || typeof v !== 'object' || typeof v.script !== 'string') continue
-      const sk = cacheKey + '|' + key
-      let sb = constScriptCache.get(sk)
-      if (sb === undefined) {
-        constScriptDiag.total++
-        try {
-          sb = evalObjectScriptFn(v.script, v.scriptproperties || v.scriptProperties || null, {
-            userProperties: userProps || {},
-            // init 里立刻读 engine.screenResolution 的 resize 模板（3396722575）
-            // 需要创建时就是当前画布尺寸；timeOfDay 同理（昼夜脚本 init 就读）。
-            screenResolution: { x: renderWidth, y: renderHeight },
-            timeOfDay: daytimeFraction(),
-            audioViews: scriptAudioViews || undefined,
-            // [we-scene patch] 必须传 layer：媒体回调里 `thisObject.visible = e.hasThumbnail`
-            // 与 `thisObject.getAnimation().play()` 都要写回真图层。此前没传，
-            // thisObject 是个哑层代理，这 101 处脚本的写入全进了空气。
-            layer: layer || null,
-            // [we-scene patch] 与文字/对象脚本共用同一份 shared。3396722575 的
-            // geometric_transform.Strength 写 `value = shared.textz1`，由隐藏层
-            // object 86 每帧写入；不注入则读到 undefined，退回快照 0.5，圆环不呼吸。
-            shared: scriptShared || {},
-            // 3791967416 聚光灯 delayedPointer 读 input.cursorScreenPosition。
-            // 常量沙箱此前不传 inputView，光标恒为 0，灯钉在左上角。
-            inputView: scriptInputView || undefined,
-            // [we-scene patch] 延时逻辑（全库常量挂点 8 处）。此前拿 no-op stub，
-            // 定时回调从不触发。
-            setTimeout: scriptTimers ? scriptTimers.setTimeout : undefined,
-            clearTimeout: scriptTimers ? scriptTimers.clearTimeout : undefined,
-            setInterval: scriptTimers ? scriptTimers.setInterval : undefined,
-            clearInterval: scriptTimers ? scriptTimers.clearInterval : undefined,
-            // 五 eval 点共享同一份 localStorage（P1-2）
-            storage: scriptStorage || undefined,
-            // [we-scene patch] 官方语义：无参 getAnimation() = **本常量自己的**
-            // 动画（constAnimCache 里那份）。此前 thisObject 是图层代理，拿到的是
-            // 同层对象字段动画或中性对象 —— 3163060610 的 21 个常量 leader 全部
-            // 够不到（CAniClass 包错对象，折叠/展开交互不可能工作）。
-            getAnimationForProperty: () => {
-              const rec = constAnimCache.get(cacheKey + '|anim|' + key)
-              return rec ? rec.ctrl : null
-            },
-          })
-        } catch (e) {
-          sb = null
-          // 一次性上报：不带文案时这个 catch 完全不可见（只有 failed 计数）
-          if (!oneShotDiag.has(sk)) {
-            oneShotDiag.add(sk)
-            diag(`脚本求值失败（该常量退回 scene.json 快照值）：${sk} — ${String((e && e.message) || e).slice(0, 160)}`)
-          }
-        }
-        if (sb) constScriptDiag.ok++
-        else constScriptDiag.failed++
-        constScriptCache.set(sk, sb)
-        // [we-scene patch] WE 语义：init(value) 收到字段的**当前值**——向量字段是
-        // 带分量属性的对象、标量字段是数值。此前无参调用，`init(value){ initialValue
-        // = value.x }` 形态的音频缩放脚本（3264246690 的月亮/胶带，全库音频可视化
-        // 模板的标准写法）会在 init 里 TypeError 熔断，动态缩放整体失效。
-        if (sb) {
-          const rawVal = v.value !== undefined ? v.value : v
-          const base0 = parseVecValue(rawVal)
-          const scalar = typeof rawVal === 'number'
-          const initArg = scalar ? base0[0] : { x: base0[0], y: base0[1], z: base0[2] }
-          // [we-scene patch] init 返回值 = 常量新初值（WE 语义），同时是逐帧
-          // 反馈的起点：淡出脚本静音加载时 `return 0`，应从 0 开始而不是快照 1。
-          const ir = sb.init(initArg)
-          sb.__lastConstValue = constShapeOk(ir, scalar) ? ir : initArg
-        }
-        // [we-scene patch] WE 语义：applyUserProperties 在**加载时也要调一次**（初值
-        // 应用），之后才在属性变化时再调。纯属性驱动的常量脚本（2847470774 的
-        // `applyUserProperties(changed){ thisObject.color = shared.accentColor }`，
-        // 没有 update）此前创建后从没收到过属性 —— 脚本色永远不生效。
-        // 与 main.ts 效果可见性脚本的既有 init()+applyUserProperties() 序列一致。
-        if (sb && typeof sb.applyUserProperties === 'function') {
-          try { sb.applyUserProperties(userProps || {}) } catch { /* 初值应用失败不拖垮渲染 */ }
-        }
-        // 带媒体钩子、animationEvent 或 resizeScreen 钩子的新沙箱反向登记给宿主
-        //（惰性创建，宿主扫不到）。animationEvent 登记要带上图层与常量名：官方
-        // 语义是**图层级广播**，宿主要按图层找到这层全部带钩子的沙箱；
-        // resizeScreen 由宿主在画布尺寸变化（含首帧）时统一派发。
-        if (sb && (sb.hasMediaHook || sb.hasAnimEventHook || sb.hasResizeHook) && constScriptSink) {
-          try { constScriptSink(sb, { layer, key }) } catch { /* 登记失败不该拖垮渲染 */ }
-        }
-      }
-      // 没有 update 的沙箱不参与逐帧求值，但**不能在这里丢弃**——
-      // 纯媒体回调脚本正是这种形态，它靠上面的 sink 登记后由宿主派发。
-      if (!sb || sb.disabled || !sb.hasUpdate) continue
-      // engine.runtime 必须逐帧推进：颜色循环脚本整个动画都由它驱动，
-      // 停在 0 等于永远输出同一个色（与「不跑脚本」的症状完全一样）。
-      // [we-scene patch] engine.timeOfDay 同样必须每帧刷新，而且**漏了它会直接毁画面**：
-      // 2134765860 的「夜灯」用 blend 效果把 `day lo` 叠在背景上，叠加强度 g_Multiply
-      // 挂了个昼夜脚本 —— smoothStep 组合出「7 点前与 18 点后为 1，白天为 0」的门。
-      // timeOfDay 恒为沙箱默认的 0（= 午夜）时该门恒为 1，于是夜灯贴图**全天满强度**
-      // 叠加；配合 BLENDMODE=0（Normal，mix 语义）直接把墙面 mix 成一大块纯白。
-      // 全库 14 处脚本读 engine.timeOfDay，与 shader 侧 g_Daytime 同源，统一用
-      // daytimeFraction() 供给。
-      if (sb.engine) {
-        sb.engine.runtime = time
-        sb.engine.frametime = lastFrametime
-        sb.engine.timeOfDay = daytimeFraction()
-        // 聚光灯脚本用 screenResolution 把 cursorScreenPosition 归一化到 [0,1]。
-        const ptr = readPointer()
-        if (ptr && ptr.screenW && ptr.screenH) {
-          sb.engine.screenResolution = { x: ptr.screenW, y: ptr.screenH }
-        }
-      }
-      const isScalar = typeof (v.value !== undefined ? v.value : v) === 'number'
-      // [we-scene patch] WE 语义：update(value) 收到的是属性**当前值** = 脚本
-      // 上一帧的返回值（首轮是 init 返回值）。此前每帧都用 scene.json 快照重建
-      // 入参，`value = WEMath.mix(value, 0, engine.frametime / fadeOutDur)` 这类
-      // 递推每帧都被拉回快照 —— 淡出在数学上不可能完成（3233141951 中音条
-      // alpha 恒 ≈0.97）。对象入参保持同一身份（分量原地更新），init 里捕获
-      // 引用的写法（3264246690 音频缩放模板）不受影响。
-      if (!constShapeOk(sb.__lastConstValue, isScalar)) {
-        const base = parseVecValue(v.value !== undefined ? v.value : v)
-        sb.__lastConstValue = isScalar ? base[0] : { x: base[0], y: base[1], z: base[2] }
-      }
-      const arg = sb.__lastConstValue
-      let ret
-      try {
-        ret = sb.callUpdate(arg)
-      } catch (e) {
-        // 逐帧路径：原先连计数都没有（异常被完全吞掉，脚本从此静默停更、画面「不动」
-        // 而其它一切正常）。按 图层+常量 去重报一次，并累加计数供宿主看总量。
-        ret = undefined
-        constScriptDiag.updateFails++
-        const failKey = 'u:' + (layer && layer.id !== undefined ? layer.id + '|' + key : cacheKey + '|' + key)
-        if (!oneShotDiag.has(failKey)) {
-          oneShotDiag.add(failKey)
-          diag(`脚本 update 抛错（此后每帧静默跳过，该常量不再更新）：${failKey.slice(2)} — ${String((e && e.message) || e).slice(0, 160)}`)
-        }
-      }
-      // WE 语义：脚本可以「原地改写传入对象」或「返回新值」，两种都要支持。
-      const src = ret !== undefined && ret !== null ? ret : arg
-      // 本帧输出回流为下帧输入（形状合法才收，防 NaN 入反馈环）。
-      if (constShapeOk(src, isScalar)) sb.__lastConstValue = src
-      if (typeof src === 'number' && Number.isFinite(src)) out[key] = src
-      else if (src && typeof src === 'object') {
-        const x = Number(src.x), y = Number(src.y)
-        const z = Number(src.z)
-        // Vec2 返回只有 x/y；缺 z 当 0，不能整段丢掉（3791967416 delayedPointer）。
-        if (Number.isFinite(x) && Number.isFinite(y)) {
-          out[key] = Number.isFinite(z) ? `${x} ${y} ${z}` : `${x} ${y} 0`
-        }
-      }
-    }
-    return out
-  }
-
-  // ---- 效果常量关键帧（constantshadervalues 里的 {animation, value}）----
-  // [we-scene patch] 与对象字段动画同一套 createAnimation。此前只跑 {script}，
-  // 带 animation 的常量永远停在 scene.json 快照。3233141951「剑音条01」opacity
-  // 快照是 0、真正淡入在第 18 帧；不采样这条轨 ⇒ 武士刀音频条永远透明。
-  // 全库 55 处效果常量动画（verify-animation 按 animation 键遍历已覆盖求值核）。
-  // [we-scene patch] rec 预建必须先于 scriptedConstants：媒体淡入模板
-  // （3151551777 Media Opacity）的常量沙箱在 scriptedConstants 里创建并**同步
-  // 补发** mediaThumbnailChanged → getAnimation().play()。若此时 rec 还没建
-  //（旧序：animatedConstants 在外层后跑），getAnimationForProperty 落空拿到
-  // 中性哑对象，play() 静默丢失，startpaused 的淡入永远停在 alpha 0 ——
-  // 歌名/歌手/专辑整行不显示，且无任何报错。
-  // [we-scene patch 2026-09-28] 动画定义对象 → 控制器。脚本 API
-  // `getEffect(i).getMaterial(j).getAnimation("fade")` 要拿到**同一个**控制器
-  //（自己 new 一个只是另一个播放头，play() 影响不到渲染那一份）。
-  const constAnimByDef = new WeakMap()
-  function ensureConstAnimRecs(constants, cacheKey, time) {
-    if (!constants) return
-    for (const [key, v] of Object.entries(constants)) {
-      if (!v || typeof v !== 'object' || !v.animation || !v.animation.options) continue
-      const sk = cacheKey + '|anim|' + key
-      let rec = constAnimCache.get(sk)
-      if (!rec) {
-        const ctrl = createAnimation(v.animation)
-        const raw = v.value !== undefined ? v.value : 0
-        ctrl.baseNumeric = Array.isArray(raw) ? raw.slice() : raw
-        rec = { ctrl, prevTime: time }
-        constAnimCache.set(sk, rec)
-        if (v.animation && typeof v.animation === 'object') constAnimByDef.set(v.animation, ctrl)
-      }
-    }
-  }
-
-  function animatedConstants(constants, cacheKey, time, layer) {
-    if (!constants) return constants
-    let hasAnim = false
-    for (const v of Object.values(constants)) {
-      if (v && typeof v === 'object' && v.animation && v.animation.options) { hasAnim = true; break }
-    }
-    if (!hasAnim) return constants
-    const out = { ...constants }
-    // [we-scene patch] 先建齐本映射内全部控制器，再按 key 接一次联动组
-    //（children 不自播、播放头从属于 leader——3163060610 的折叠/展开全靠它，
-    // 此前 children 加载即自播完）。rec 可能已被 ensureConstAnimRecs 预建。
-    const siblings = new Map()
-    for (const [key, v] of Object.entries(constants)) {
-      if (!v || typeof v !== 'object' || !v.animation || !v.animation.options) continue
-      const sk = cacheKey + '|anim|' + key
-      let rec = constAnimCache.get(sk)
-      if (!rec) {
-        const ctrl = createAnimation(v.animation)
-        const raw = v.value !== undefined ? v.value : 0
-        ctrl.baseNumeric = Array.isArray(raw) ? raw.slice() : raw
-        rec = { ctrl, prevTime: time }
-        constAnimCache.set(sk, rec)
-        if (v.animation && typeof v.animation === 'object') constAnimByDef.set(v.animation, ctrl)
-      }
-      siblings.set(key, rec.ctrl)
-    }
-    if (!constAnimLinkedCache.has(cacheKey)) {
-      constAnimLinkedCache.add(cacheKey)
-      linkAnimations(siblings, (msg) => diag(`${cacheKey}: ${msg}`))
-    }
-    for (const [key, v] of Object.entries(constants)) {
-      if (!v || typeof v !== 'object' || !v.animation || !v.animation.options) continue
-      const sk = cacheKey + '|anim|' + key
-      const rec = constAnimCache.get(sk)
-      // [we-scene patch] advance 语义取代场景时间钉：autoplay（rate=1）时两者
-      // 等价，且层被裁/晚出现时 prevTime 追平照样补上一整段 intro；但脚本驱动
-      //（play/rate/setFrame——3163060610 的 CAniClass 全这么干）时钉时间会每帧
-      // 把播放头拉回场景时钟，脚本播放永远跑不起来。
-      // startpaused 停帧 0（playing=false 不推进），与钉时间行为一致。
-      const dt = time - rec.prevTime
-      rec.prevTime = time
-      if (rec.ctrl.playing) rec.ctrl.advance(Math.max(0, dt))
-      // [we-scene patch] 帧事件入共享队列，宿主帧循环 render 后图层级广播
-      //（事件在 render 内产生，当帧派发）。
-      if (constAnimEventQueue) {
-        const evs = rec.ctrl.takeEvents()
-        if (evs.length) constAnimEventQueue.push({ layer, events: evs })
-      } else {
-        rec.ctrl.takeEvents() // 无队列也要清，防积压
-      }
-      out[key] = rec.ctrl.applyTo(rec.ctrl.baseNumeric)
-    }
-    return out
-  }
 
   function resolveTextureName(name, inputFBO, effectFBOs, textures) {
     if (name === null || name === undefined || name === '') return null
@@ -2602,7 +598,7 @@ export function createRenderer(canvas, opts = {}) {
         const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING)
         const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D)
         ffbEntry = {
-          glTex: captureBackdrop(sceneCanvasW || 1, sceneCanvasH || 1),
+          glTex: fboSys.captureBackdrop(sceneCanvasW || 1, sceneCanvasH || 1),
           width: sceneCanvasW || 1,
           height: sceneCanvasH || 1,
           stamp: ffbStamp,
@@ -2731,42 +727,21 @@ export function createRenderer(canvas, opts = {}) {
     lightRoughness: gl.getUniformLocation(copyLitProg, 'u_LightRoughness'),
     lightMetallic: gl.getUniformLocation(copyLitProg, 'u_LightMetallic'),
     lightHdr: gl.getUniformLocation(copyLitProg, 'u_LightHdr'),
+    shadowAtlas: gl.getUniformLocation(copyLitProg, 'u_ShadowAtlas'),
+    shadowQuality: gl.getUniformLocation(copyLitProg, 'u_ShadowQuality'),
+    shadowTexel: gl.getUniformLocation(copyLitProg, 'u_ShadowTexel'),
+    shadowType: gl.getUniformLocation(copyLitProg, 'u_ShadowType'),
+    shadowVP: gl.getUniformLocation(copyLitProg, 'u_ShadowVP'),
+    shadowAtlasRect: gl.getUniformLocation(copyLitProg, 'u_ShadowAtlasRect'),
+    shadowPointProj: gl.getUniformLocation(copyLitProg, 'u_ShadowPointProj'),
+    shadowBias: gl.getUniformLocation(copyLitProg, 'u_ShadowBias'),
   }
   // 本帧灯光状态（renderScene 每帧刷新，见 collectSceneLights 的通道语义注释）：
   // 两条通道各存一份，绘制时按层的模型取对应那份。
-  const emptyLights = () => ({
-    count: 0,
-    positions: new Float32Array(MAX_SCENE_LIGHTS * 3),
-    colors: new Float32Array(MAX_SCENE_LIGHTS * 3),
-    radii: new Float32Array(MAX_SCENE_LIGHTS),
-    exponents: new Float32Array(MAX_SCENE_LIGHTS),
-  })
-  let sceneLights = { v1: emptyLights(), legacy: emptyLights() }
-  // [we-scene patch] 给 LIGHTING 直射光那一趟绑灯：modelM = 本趟局部空间 → 世界
-  // （必须与 u_LightPos 同空间 —— 两类层的局部空间不同：图片层是 [0,fboW]×[0,fboH]
-  // 或 [-0.5,0.5]，真 3D 网格是网格局部坐标）。
-  function bindLitUniforms(modelM, layer) {
-    const u = copyLitUni
+
     // 模型分派与通道取灯必须同源：'lit2d'（genericimage2）吃老通道的 `point` 灯，
     // 其余（V1 那代）吃 `l*` 灯。装配侧没记 lightShader（旧装配/离线夹具）时按
     // genericimage2 走，与改动前「全部灯 + d²」的老行为在单通道语料上一致。
-    const model = lightModelForShader((layer && layer.lightShader) || 'genericimage2')
-    const pack = sceneLights[lightLaneForModel(model)] || emptyLights()
-    gl.uniformMatrix4fv(u.model, false, modelM)
-    gl.uniform1i(u.lightCount, pack.count)
-    gl.uniform3fv(u.lightPos, pack.positions)
-    gl.uniform3fv(u.lightColor, pack.colors)
-    gl.uniform1fv(u.lightRadius, pack.radii)
-    gl.uniform1fv(u.lightExponent, pack.exponents)
-    gl.uniform1i(u.lightModel, model === 'v1' ? 0 : 1)
-    const amb = layerColorAmbient(true, sceneAmbient)
-    gl.uniform3f(u.lightAmbient, amb[0], amb[1], amb[2])
-    const rough = Number((layer && layer.lightRoughness))
-    const metal = Number((layer && layer.lightMetallic))
-    gl.uniform1f(u.lightRoughness, Number.isFinite(rough) ? rough : 0.5)
-    gl.uniform1f(u.lightMetallic, Number.isFinite(metal) ? metal : 0.5)
-    gl.uniform1i(u.lightHdr, hdrActive ? 1 : 0)
-  }
   const backdropUni = {
     mvp: gl.getUniformLocation(backdropProg, 'u_MVP'),
     tex: gl.getUniformLocation(backdropProg, 'u_Tex'),
@@ -2816,6 +791,47 @@ export function createRenderer(canvas, opts = {}) {
   }
   const IDENT_M4 = mat4Identity()
   const IDENT_M3 = mat3Identity()
+  const fboSys = createFboSystem(gl, glReg, {
+    diag, copyProg, copyUni, setFrameBasis, uploadQuad, PASS_QUAD, IDENT_M4, vao,
+    bloomLightProg, bloomLightUni, bloomBlurProg, bloomBlurUni, bloomApplyProg, bloomApplyUni,
+    getAaMode: () => aaMode, setAaMode: (m) => { aaMode = m },
+    getHdrActive: () => hdrActive, getGroupTarget: () => groupTarget,
+    getFsrTarget: () => fsrCtrl.getTarget(), bindFinal: () => bindFinal(),
+  })
+  const camCtrl = createCameraTransformController(parallaxCtx)
+  const shadowSys = createShadowSystem(gl, glReg, {
+    diag,
+    whiteTex,
+    getMeshProvider: () => meshProvider,
+    getMaxTextureSize: () => maxTextureSize || 2048,
+    puppetModelMatrix: camCtrl.puppetModelMatrix,
+    layerWorldModelMatrix: camCtrl.layerWorldModelMatrix,
+    bindFinal: () => bindFinal(),
+    invalidateQuadCache: () => { currentQuadKey = null },
+  })
+  const lightCtrl = createLightController(gl, copyLitUni, {
+    bindShadowUniforms: shadowSys.bindLitUniforms,
+  })
+  const fsrCtrl = createFsrController(gl, glReg, {
+    diag, isEffectsEnabled: () => effectsEnabled, getWhiteTex: () => whiteTex,
+    msaaSampleCount: () => fboSys.msaaSampleCount(), getHdrActive: () => hdrActive,
+    getFrameClearColor: () => frameClearColor,
+    layerWorldModelMatrix: camCtrl.layerWorldModelMatrix,
+    isLayerOffscreen: camCtrl.isLayerOffscreen,
+    vao, localQuadForCam, uploadQuad, PASS_QUAD, IDENT_M4,
+    tonemapProg, tonemapUni, copyProg, copyUni, setFrameBasis,
+  })
+  const matRuntime = createMaterialRuntime(gl, glReg, {
+    khrAsync, shaderResolver, diag, readPointer,
+    getRenderWidth: () => renderWidth, getRenderHeight: () => renderHeight,
+    getLastFrametime: () => lastFrametime, daytimeFraction, IDENT_M4, IDENT_M3,
+  })
+  function frameTarget() {
+    return fsrCtrl.getTarget()?.fbo ?? (hdrActive ? fboSys.getHdrSceneFbo()?.fbo : fboSys.getMsaaTarget()?.fbo) ?? null
+  }
+  function bindFinal() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, frameTarget())
+  }
   function setBlend(mode) {
     if (mode === 'translucent') {
       gl.enable(gl.BLEND)
@@ -2858,258 +874,9 @@ export function createRenderer(canvas, opts = {}) {
   // 几何本体已提到模块级 layerCullBoundsOf（纯函数，供 verify 直接调用做行为断言）；
   // 这里只把闭包态 parallaxCtx 传进去 —— 视锥裁剪与 ROI 图层裁剪（V5 方案 E）必须用
   // **逐字相同**的 AABB/余量口径，两处各写一份迟早漂移（见模块级函数的注释）。
-  function layerCullBounds(layer, cam) {
-    return layerCullBoundsOf(layer, cam, parallaxCtx)
-  }
-
-  // 图层的世界空间 AABB 与可见窗口是否完全不相交。
-  // 世界坐标同 layerModelMatrix：y 已翻成 cam.projH - origin.y，可见窗口是
-  // [offX, offX+viewW] × [offY, offY+viewH]（见 buildCamera 的 fitWindow）。
-  function isLayerOffscreen(layer, cam) {
-    const b = layerCullBounds(layer, cam)
-    if (!b) return false
-    return (
-      b.cx + b.halfW + b.marginX < cam.offX ||
-      b.cx - b.halfW - b.marginX > cam.offX + cam.viewW ||
-      b.cy + b.halfH + b.marginY < cam.offY ||
-      b.cy - b.halfH - b.marginY > cam.offY + cam.viewH
-    )
-  }
-
-  // [we-scene patch] ROI 图层裁剪（V5 方案 E）：图层的 AABB（含与视锥裁剪同源的
-  // 余量）与**全部** ROI 世界矩形都不相交才跳过。世界矩形由宿主把遮挡可见区
-  // 经 fitWindow 逆映射得到（相机不动，ROI 只是第二个裁剪查询窗口），随
-  // renderScene 逐次调用传入（局部态，帧重叠安全）。
-  // 多矩形天然支持：任一相交就画。只做**纯渲染期跳过** —— 绝不写 visible/
-  // visibleSelf（否则触发 recomputeVisibility 抖动、遮挡区图层收不到
-  // cursorLeave）；renderCompositeSources 的合成源预渲染不经这里（那是要
-  // 「绕开 visible/offscreen 两道门」的既有约定，动了引用方吃白块）。
-  function isLayerOutsideRoi(layer, cam, roiRects) {
-    return layerBoundsOutsideRoi(layerCullBounds(layer, cam), roiRects)
-  }
-
-  // [we-scene patch] 序列帧动画：算出当前该采样 sprite sheet 的哪一格。
-  // WE 的做法是给图层 material 打 `combos: { spritesheet: 1 }`（大小写两种写法
-  // 全库都有），贴图本身在 TEXS 段带一张帧表（每帧一组仿射 UV 基 + duration）。
-  // 图层的 size 是**单帧尺寸**（如 3250755486 的猫是 220x220），而贴图是
-  // 1320x1540 的整张 sheet。
-  // 不实现的后果：整张 sheet 被铺满 quad —— 那只猫显示成 6x7 的贴图网格。
-  // 全库 52 个图层 / 7 个壁纸用它（其中 37 层由脚本钉帧，15 层自动播放）。
-  // 帧的选择有两条来源，脚本优先：
-  //   1) `thisLayer.getTextureAnimation().setFrame(n)` —— 37 层这么用，语义是
-  //      **把这一格钉住**（3299228616 的 AM/PM 按当前小时选 0/1；3292361861 的
-  //      开关按钮按状态选 0..3）。这类层往往还先调 stop()/pause()。
-  //      若把它们按时间自动播，AM/PM 会每秒闪一次 —— 明显错误。
-  //   2) 无脚本时按时间自动播：各帧 duration 累加取模。时间基准用场景时间
-  //      （自挂载起算），故限帧/暂停时播放进度与画面一致，不会因丢帧跳格。
-  //      duration ≤ 0 的帧按 1/30s 兜底（避免除零卡死在第 0 帧）。
-  // 返回 [originU, originV, uU, uV, vU, vV]（都已归一化到图集尺寸），
-  // 供 COPY_FRAG 做 `origin + u·uDir + v·vDir` 仿射采样 —— 矩形表达不了
-  // Raiden Friends 末 3 帧的 90° 旋转打包。
-  function spriteFrameBasis(layer, texObj, time) {
-    if (!layer.spriteSheet) return null
-    const frames = texObj && texObj.frames
-    const list = Array.isArray(frames) ? frames : frames && frames.list
-    if (!list || list.length === 0) return null
-    // 归一化分母必须是**图集真实像素尺寸**。texObj.width/height 是解码后的
-    // mip0 尺寸，与 TEXS 校验用的 atlasWidth/Height 同源；头部的 textureWidth
-    // 在 1444077782 上是单帧尺寸（316x214），拿它当分母会整表错位。
-    const texW = (frames && frames.atlasWidth) || texObj.width || 0
-    const texH = (frames && frames.atlasHeight) || texObj.height || 0
-    if (texW <= 0 || texH <= 0) return null
-    // 让脚本能读到真实帧数（thisLayer.getTextureAnimation().frameCount）
-    layer.spriteFrameCount = list.length
-
-    let idx = 0
-    const anim = layer.textureAnimation
-    let durRec = spriteDurCache.get(list)
-    if (!durRec || durRec.n !== list.length) {
-      let sum = 0
-      for (const f of list) sum += f.duration > 0 ? f.duration : 1 / 30
-      durRec = { n: list.length, total: sum }
-      spriteDurCache.set(list, durRec)
-    }
-    const total = durRec.total
-    layer.spriteDuration = total
-    if (anim && anim.frame !== null && anim.frame !== undefined) {
-      // 脚本钉帧：取整并夹到合法区间（语料里有 `setFrame(bool*1)`、
-      // `setFrame((n+1)%3)` 这类写法，值可能是布尔或越界数）
-      idx = Math.floor(Number(anim.frame)) || 0
-      if (!(idx >= 0)) idx = 0
-      if (idx >= list.length) idx = list.length - 1
-    } else if (list.length > 1) {
-      // 自动播放。有脚本控制器时按相位推进：每帧加 dt × rate（rate 可被脚本改，
-      // 2847470774 等 `getTextureAnimation().rate = 9`）；pause() 冻结在当前帧，
-      // stop() 回第 0 帧（restart），再 play() 从头播。
-      let phase = time
-      if (anim) {
-        const dt = anim.lastTime === undefined ? 0 : Math.max(0, time - anim.lastTime)
-        anim.lastTime = time
-        if (anim.restart) anim.phase = 0
-        if (anim.restart && anim.playing !== false) anim.restart = false
-        if (anim.playing !== false) {
-          const r = Number(anim.rate)
-          anim.phase = (anim.phase || 0) + dt * (Number.isFinite(r) ? r : 1)
-        }
-        phase = anim.phase || 0
-      }
-      if (total > 0) {
-        let t = phase % total
-        if (t < 0) t += total
-        for (let i = 0; i < list.length; i++) {
-          const d = list[i].duration > 0 ? list[i].duration : 1 / 30
-          if (t < d) { idx = i; break }
-          t -= d
-          idx = i
-        }
-      }
-    }
-    layer.spriteFrameIndex = idx
-
-    const f = list[idx]
-    // TEXS 的 y 是**从贴图顶部**量的，而层 FBO 的 copy pass 已经把内容上下倒置
-    // （见 layerQuadVerts 注释：FBO 顶 ← 纹理 v=1 ← 图像底行）。基向量作用在
-    // 采样坐标上，故这里按「图像行」直接给，不再翻 y。
-    // 旧帧表（粒子端产出的纯矩形，无 uDir/vDir）退化成轴对齐基。
-    const uX = f.uDir ? f.uDir[0] : f.width
-    const uY = f.uDir ? f.uDir[1] : 0
-    const vX = f.vDir ? f.vDir[0] : 0
-    const vY = f.vDir ? f.vDir[1] : f.height
-    return [f.x / texW, f.y / texH, uX / texW, uY / texH, vX / texW, vY / texH]
-  }
-
-  const modelMatrixCache = new WeakMap()
-  const spriteDurCache = new WeakMap()
-  // 图层局部变换（不含投影）：把 [-0.5,0.5] 的 local quad 映射到世界空间。
-  // 同一层在一帧里会被合成、光照、puppet 多次取矩阵。输入没变就复用上一份
-  // （调用方只读 m，mat4Translate/Scale 都写出新数组）。
-  function layerModelMatrix(layer, cam) {
-    const o = layer.origin || [0, 0, 0]
-    const sc = layer.scale || [1, 1, 1]
-    const ang = layer.angles || [0, 0, 0]
-    const sz = layer.size || [0, 0]
-    const depth = layer.parallaxDepth
-    const anchor = layer.parallaxAnchor
-    const eye = cam && cam.eye
-    const persp = !!(cam && cam.perspective)
-    const sky = !!(persp && layer.isSkybox && eye)
-    const rec = modelMatrixCache.get(layer)
-    if (rec &&
-      rec.ox === o[0] && rec.oy === o[1] && rec.oz === o[2] &&
-      rec.sx === sz[0] && rec.sy === sz[1] &&
-      rec.scx === sc[0] && rec.scy === sc[1] && rec.scz === sc[2] &&
-      rec.ax === ang[0] && rec.ay === ang[1] && rec.az === ang[2] &&
-      rec.align === (layer.alignment || '') &&
-      rec.layerPersp === !!layer.perspective &&
-      rec.camPersp === persp &&
-      rec.projH === (cam ? cam.projH : 0) &&
-      rec.sky === sky &&
-      (!sky || (rec.ex === eye[0] && rec.ey === eye[1] && rec.ez === eye[2])) &&
-      rec.pActive === parallaxCtx.active &&
-      rec.pMx === parallaxCtx.mx && rec.pMy === parallaxCtx.my &&
-      rec.pAmt === parallaxCtx.amount &&
-      rec.pCx === parallaxCtx.cx && rec.pCy === parallaxCtx.cy &&
-      rec.pLx === parallaxCtx.lx && rec.pLy === parallaxCtx.ly &&
-      rec.pMode === parallaxCtx.mode &&
-      rec.d0 === (depth ? depth[0] : 0) && rec.d1 === (depth ? depth[1] : 0) &&
-      rec.anx === (anchor ? anchor[0] : 0) && rec.any === (anchor ? anchor[1] : 0)
-    ) return rec.out
-    const w = layer.size[0] * layer.scale[0]
-    const h = layer.size[1] * layer.scale[1]
-    let m = mat4Identity()
-    if (cam && cam.perspective) {
-      // 3D Y-up：origin 原样用，不再做 projH - y（那是 2D 像素场景的 Y 翻转）。
-      // 天空盒锁到 cam.eye，否则相机在盒外只看得到一块球面（3509243656）。
-      const o = layerWorldOrigin(layer, cam)
-      m = mat4Translate(m, o[0], o[1], o[2])
-      const ax = layer.angles[0] || 0
-      const ay = layer.angles[1] || 0
-      if (ay) m = mat4RotateY(m, ay)
-      if (ax) m = mat4RotateX(m, ax)
-      m = mat4RotateZ(m, -layer.angles[2])
-    } else {
-    m = mat4Translate(m, layer.origin[0], cam.projH - layer.origin[1], layer.origin[2])
-    // 对象级视差（parallaxDepth）：相机不动，各层按自身深度平移。
-    // 放在旋转之前 = 沿世界轴平移。公式路径见 math.js layerParallaxOffset
-    // （legacy = d/2×parOff+60px 封顶；mirage = Mirage 原样含静态项）。
-    if (layer.parallaxDepth && parallaxCtx.active) {
-      const off = layerParallaxOffset(layer, parallaxCtx)
-      if (off[0] !== 0 || off[1] !== 0) m = mat4Translate(m, off[0], off[1], 0)
-    }
-    // 旋转：参考实现 y-up 空间 rotate(-angle)，等效 y-down 屏幕 rotate(-angle)（正角度=屏幕逆时针）
-    m = mat4RotateZ(m, -layer.angles[2])
-    // [we-scene patch] perspective 图层（脚本 thisLayer.perspective=true）再叠
-    // X/Y 轴 3D 旋转，顺序与 WE 重实现（open-wallpaper-engine SceneNode）一致：
-    // M = T·Rz·Ry·Rx。该层由主循环改用 buildLayerPerspectiveVP 的透视 VP 绘制，
-    // 旋转在 z=0 正交对齐的相机下产生透视形变；脚本写 angles 的单位是**角度**，
-    // 沙箱代理（makeScriptAngleVec）已转成弧度。
-    // 符号（渲染世界 y 向下）经投影数值验证，判据 = 卡片朝向指针：
-    //   指针右下 → 脚本 rotation=(+11°,+9°,…) → 右/下边缘必须放大。
-    //   X 保持 +（下边放大=朝下 ✓），**Y 要取负**（+θ 会让左边放大=朝左 ✗）。
-    //   Z 沿用 2D 既有的 -angles[2]（y 翻转约定，全库标定）。
-    if (layer.perspective) {
-      if (layer.angles[1]) m = mat4RotateY(m, -layer.angles[1])
-      if (layer.angles[0]) m = mat4RotateX(m, layer.angles[0])
-    }
-    }
-    // [we-scene patch] WE alignment：origin 锚在图层 quad 的对应边/角（bottom=底边中点、
-    // topleft=左上角…）。这是音频条「底部对齐、随频谱向上伸缩」的基准
-    // （全库 112 处 / 18 壁纸）。
-    // 锚点偏移的单位是**像素**（w/h），不是局部 quad。矩阵列主序、右乘施加，
-    // 后面那句 mat4Scale(w,h) 只作用于它**右侧**的顶点，不会把这里的平移量放大。
-    // 早先写成 (ax-0.5, 0.5-ay) 相当于只偏了「不到 1 个像素」，非 center 层
-    // 等于仍然绕中心对齐 —— 3148125112 的「柱子/柱子布料」（bottom，应上移
-    // 526px）整根柱子沉到画面外，只剩顶端露在人物左脚下方，看着像被裁掉。
-    // x 分量还得取反：origin 要落在锚点上，quad 就得往**反方向**长。
-    // left(ax=0) 期望 x∈[0,w]，需要 +w/2，即 (0.5-ax)*w；写成 (ax-0.5)*w 会
-    // 朝反方向偏一整个层宽（3148125112「指针」topright 横向差 1634px）。
-    // y 分量两种写法在 y-down 下同号，取 (0.5-ay)*h 保持对称。
-    const a = ALIGN[layer.alignment] || [0.5, 0.5]
-    if (a[0] !== 0.5 || a[1] !== 0.5) {
-      m = mat4Translate(m, (0.5 - a[0]) * w, (0.5 - a[1]) * h, 0)
-    }
-    const out = { m, w, h }
-    const next = rec || {}
-    next.ox = o[0]; next.oy = o[1]; next.oz = o[2]
-    next.sx = sz[0]; next.sy = sz[1]
-    next.scx = sc[0]; next.scy = sc[1]; next.scz = sc[2]
-    next.ax = ang[0]; next.ay = ang[1]; next.az = ang[2]
-    next.align = layer.alignment || ''
-    next.layerPersp = !!layer.perspective
-    next.camPersp = persp
-    next.projH = cam ? cam.projH : 0
-    next.sky = sky
-    if (sky) { next.ex = eye[0]; next.ey = eye[1]; next.ez = eye[2] }
-    next.pActive = parallaxCtx.active
-    next.pMx = parallaxCtx.mx; next.pMy = parallaxCtx.my
-    next.pAmt = parallaxCtx.amount
-    next.pCx = parallaxCtx.cx; next.pCy = parallaxCtx.cy
-    next.pLx = parallaxCtx.lx; next.pLy = parallaxCtx.ly
-    next.pMode = parallaxCtx.mode
-    next.d0 = depth ? depth[0] : 0; next.d1 = depth ? depth[1] : 0
-    next.anx = anchor ? anchor[0] : 0; next.any = anchor ? anchor[1] : 0
-    next.out = out
-    if (!rec) modelMatrixCache.set(layer, next)
-    return out
-  }
-
-  /**
-   * [we-scene patch] 「local [-0.5,0.5]² → 世界」的模型矩阵，供合成 quad 与
-   * LIGHTING 直射光共用同一份（两处必须逐字同源：光照的 L 向量用 worldPos 算，
-   * 一旦和实际绘制的落点差一点，光斑就整体偏移）。
-   */
-  function layerWorldModelMatrix(layer, cam, contentRect = null) {
-    const base = layerModelMatrix(layer, cam)
-    if (!contentRect) return mat4Scale(base.m, base.w, base.h, 1)
-    const cx = (contentRect[0] + contentRect[2] / 2) * layer.scale[0]
-    const cy = (contentRect[1] + contentRect[3] / 2) * layer.scale[1]
-    let m = mat4Translate(base.m, cx, -cy, 0)
-    m = mat4Scale(m, contentRect[2] * layer.scale[0], contentRect[3] * layer.scale[1], 1)
-    return m
-  }
 
   function compositeLayer(prog, inputTex, color4, layer, cam, viewProj, width, height, premultiplied = false, frameBasis = null, contentRect = null, chainScale = null, mipBias = 0) {
-    const base = layerModelMatrix(layer, cam)
+    const base = camCtrl.layerModelMatrix(layer, cam)
     // [we-scene patch] contentRect（puppet 网格超出层矩形时）：层 FBO 覆盖的是
     // 「层矩形 ∪ 网格包围盒」，比 layer.size 大且中心可能偏移，合成 quad 必须按
     // 同一个矩形来放，否则放大的内容会被当成层矩形缩放贴回去（人物整体变大/错位）。
@@ -3142,7 +909,7 @@ export function createRenderer(canvas, opts = {}) {
     const useShaderBlend =
       !premultiplied && !groupTarget && needsShaderBlend(layer.colorBlendMode)
     if (useShaderBlend) {
-      const backdrop = backdropForDraw(width, height)
+      const backdrop = fboSys.backdropForDraw(width, height)
       gl.useProgram(compBlendProg)
       // 结果由 shader 直接算出，GL 混合必须关掉（再叠一次等于混两遍）
       gl.disable(gl.BLEND)
@@ -3175,7 +942,7 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] LIGHTING 层：直射光要在**这一趟**算（本地 quad 的空间位置
     // 经 m 映到世界，再和灯的世界位置求 L）。m 就是本函数下面用的模型矩阵，
     // 即「local [-0.5,0.5] → 世界」；灯位置与它同空间（见 collectSceneLights）。
-    if (prog === copyLitProg) bindLitUniforms(m, layer)
+    if (prog === copyLitProg) lightCtrl.bindLitUniforms(m, layer, sceneAmbient, hdrActive)
     // [we-scene patch] 容器效果画布（空容器 + 音频可视化等）的合成方式。
     // 两类容器效果的输出约定**正好相反**，必须分流，一刀切必然牺牲一类：
     //  [A] 形状在 alpha（Simple_Audio_Bars，TRANSPARENCY=REPLACE 为声明默认 1）：
@@ -3269,453 +1036,7 @@ export function createRenderer(canvas, opts = {}) {
   // 材质路径总开关：宿主注入（scene-mount 按 debugHooks + __noMeshMaterial 决定）。
   // 关闭时全部模型退回通用网格程序 —— 排查回归 / 线上兜底用，见 drawMeshMaterial 注释。
   let meshMaterialEnabled = true
-  const meshMatProgCache = new Map() // shader|combos → entry | null（编译中/失败）
-  const meshMatVaoCache = new Map() // 程序键|网格号 → VAO | null（不支持的属性组合）
-  const meshIdOf = (() => {
-    const ids = new WeakMap()
-    let n = 0
-    return (m) => {
-      let id = ids.get(m)
-      if (id === undefined) {
-        id = ++n
-        ids.set(m, id)
-      }
-      return id
-    }
-  })()
-  // 材质程序声明了、但网格数据里**没有**对应属性的名字。
-  // [we-scene patch 2026-10-03] `a_Tangent4` 从这张表里移出（F22）：源码族的网格
-  // 现在会解析切线（mdl-parse 按 TANGENT 位读 vec4、mdl.js 交错到 VBO 尾部），
-  // car 的材质路径因此可以真正接管。**声明了却拿到 null 数据**时仍要回落 ——
-  // 属性数组未启用会让该 attribute 读常量 (0,0,0,0)（法线归零即整片黑），
-  // 所以判定从「名字黑名单」改成「名字 + 数据可用性」（见 meshMatVao/drawMeshMaterialInner）。
-  const MESH_MAT_UNSUPPORTED_ATTRS = ['a_Color', 'a_TexCoordVec4C1', 'a_TexCoordC2']
-  // [we-scene patch 2026-10-03] **贴着相机的壳**（F41）：`gl_Position = M * (a_Position + g_EyePosition)`
-  // 这类顶点把几何整体挂在相机上（天空壳/大气/光环），它的 z 是「离相机多远」而不是场景深度 ——
-  // 半径常常只有 2~4 个单位，比场景里任何还在写深度的东西都近，写进深度就会把后面的模型
-  // 整片拒掉（ricepod 的 orbit FX：飞船只剩前半截，官方 preview 是完整的一条船）。
-  // 判据：只认 **gl_Position 表达式里出现 `+ g_EyePosition`**；全库（366 包 + 官方内置）
-  // 只有 ricepod 的 3 个 vert 命中，改这条对别的壁纸是恒等变换。
-  const meshMatCameraAnchored = new Map() // progKey → bool
-  /**
-   * 程序声明了某属性、但网格没有对应数据 → 不能走材质路径。
-   *
-   * 只对**新增能力**（a_Tangent4）做这条要求：它此前恒在名字黑名单里、任何模型材质
-   * 都会回落，所以「有数据才放行」是**纯增量**（不会让任何既有壁纸改走别的路径）。
-   * a_Normal 的旧行为保持不变（有数据才绑、没数据就不绑）—— 把它也纳入要求会改动
-   * 工坊语料的既有行为（打包族单网格模型本来就没有法线），不是本次的目标。
-   */
-  function meshMatAttrUnavailable(prog, info) {
-    if (gl.getAttribLocation(prog, 'a_Tangent4') >= 0 && !info.hasTangents) return true
-    // a_TexCoordVec4 = [uv, uv2] 一条连续 vec4（官方 generic.vert 的 LIGHTMAP 分支用它
-    // 取光照图 UV）。网格没有第二套 UV 时不能绑，否则 zw 会读到越界/别的属性数据。
-    if (gl.getAttribLocation(prog, 'a_TexCoordVec4') >= 0 && !info.hasUv2) return true
-    return false
-  }
 
-  /**
-   * 按程序声明的 attribute 位置，把 mdl 的交错 VBO 绑成一套 VAO（按程序+网格缓存）。
-   *
-   * [we-scene patch 2026-10-03] **不要求程序有 a_Position**（F29）。WE 的 shader 里有一类
-   * **NDC 直通**顶点：`bg.vert`（dna_fragment 与 retro 的全屏背景层）声明了 a_Position
-   * 却一次没用，位置由 `gl_Position = vec4(a_TexCoord * 2 - 1, 0.5, 1)` 直接从 UV 算 ——
-   * GL 会把未使用的属性**优化掉**，`getAttribLocation('a_Position')` 返回 -1。
-   * 旧实现在 locPos < 0 时整层放弃（返回 null）→ 自愈闸门判「一个网格都没画出来」→
-   * 该层永久回落通用网格程序（作者的云层/图案混合整条丢失）。
-   * 现在改为「程序要的属性里**至少有一条**能从交错 VBO 供给就建 VAO」：位置由着色器
-   * 自己算的这类 shader 只需要 a_TexCoord。
-   */
-  function meshMatVao(progKey, entry, info) {
-    const key = progKey + '|' + meshIdOf(info)
-    if (meshMatVaoCache.has(key)) return meshMatVaoCache.get(key)
-    const locPos = gl.getAttribLocation(entry.prog, 'a_Position')
-    const locUv = gl.getAttribLocation(entry.prog, 'a_TexCoord')
-    const locNrm = gl.getAttribLocation(entry.prog, 'a_Normal')
-    const locTan = gl.getAttribLocation(entry.prog, 'a_Tangent4')
-    const locUv4 = gl.getAttribLocation(entry.prog, 'a_TexCoordVec4')
-    const bindNrm = locNrm >= 0 && info.hasNormals
-    const bindTan = locTan >= 0 && info.hasTangents
-    const bindUv4 = locUv4 >= 0 && info.hasUv2
-    let vao = null
-    if (locPos >= 0 || locUv >= 0 || bindNrm || bindTan || bindUv4) {
-      const stride = info.floatStride * 4
-      vao = glReg.vertexArray(gl.createVertexArray()) // 登记表：上下文丢失/卸载时可确定性释放
-      gl.bindVertexArray(vao)
-      gl.bindBuffer(gl.ARRAY_BUFFER, info.vbuf)
-      if (locPos >= 0) {
-        gl.enableVertexAttribArray(locPos)
-        gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, stride, 0)
-      }
-      if (locUv >= 0) {
-        gl.enableVertexAttribArray(locUv)
-        gl.vertexAttribPointer(locUv, 2, gl.FLOAT, false, stride, 12)
-      }
-      // a_TexCoordVec4 = uv(2) + uv2(2) 连续四个 float，起点就是 uv 的偏移（见 mdl.js 的交错布局）
-      if (bindUv4) {
-        gl.enableVertexAttribArray(locUv4)
-        gl.vertexAttribPointer(locUv4, 4, gl.FLOAT, false, stride, 12)
-      }
-      if (bindNrm) {
-        gl.enableVertexAttribArray(locNrm)
-        gl.vertexAttribPointer(locNrm, 3, gl.FLOAT, false, stride, info.normalOffset >= 0 ? info.normalOffset : 52)
-      }
-      // 切线（vec4：xyz + handedness），交错布局的末段（见 mdl.js ensureMesh）
-      if (bindTan) {
-        gl.enableVertexAttribArray(locTan)
-        gl.vertexAttribPointer(locTan, 4, gl.FLOAT, false, stride, info.tangentOffset >= 0 ? info.tangentOffset : 64)
-      }
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, info.ibuf)
-      gl.bindVertexArray(null)
-    }
-    meshMatVaoCache.set(key, vao)
-    return vao
-  }
-
-  /**
-   * [we-scene patch 2026-10-03] **`_rt_Reflection`（镜像反射渲染目标）**。
-   *
-   * 谁需要它：官方内置 fantasticcar 的地板 `grid.frag` 采样 `g_Texture1`（材质里
-   * 写的是 `"_rt_Reflection"`）当反照率 —— 反射目标缺失时该槽落白纹理，整块地板
-   * 变成一团纯白高光（实测 mean 里地板占掉半个画面），既没有条纹也没有倒影。
-   * 全库用到它的场景只有 2 个（fantasticcar 的 grid、arsenal 的 planks，后者走
-   * 引擎内置 generic 程序、不在材质路径上）。
-   *
-   * WE 的语义（由 grid.frag 的采样方式反推，判据唯一）：地板按**屏幕 UV** 采样
-   * （`screenUV = (v_ScreenPos.xy / v_ScreenPos.z) * 0.5 + 0.5`），所以 RT 必须与
-   * 主画面同尺寸、同相机、同投影 —— 于是「把 mirrored 几何用同一台相机画进 RT」
-   * 就是正确解：地板像素 F 与它反射出的物点 M·P 在**同一条从眼点出发的射线**上，
-   * 屏幕坐标必然相同，按 screenUV 取回即得镜像。
-   *
-   * 实现：只在**本帧第一次有层需要它**时画一趟（`reflected: true` 的模型层，
-   * 模型矩阵左乘 scale(1,-1,1) = 关于 y=0 平面的镜像），画完恢复帧缓冲与视口。
-   * 深度/混合沿用材质路径自己的处理（那一路本来就在画前清深度）。
-   */
-  let reflectionRT = null // { tex, fbo, w, h }
-  let reflectionStamp = -1 // 本帧是否已画过（对齐 ffbStamp）
-  // 反射通道进行中：此时**不能**再采样 `_rt_Reflection` 自己（采样同时是渲染目标 =
-  // 反馈环 ⇒ drawArrays 抛 INVALID_OPERATION、整次绘制被丢弃）。反射面自身的
-  // 材质在反射通道里按「无反射贴图」处理（白纹理），物理上镜面也不该映出自己。
-  let reflectionPassActive = false
-  let frameClearColor = [0, 0, 0, 1] // 帧首 clearColor（反射 RT 清完要还原）
-  /** 本帧参与绘制的层（renderScene 每帧填；`_rt_Reflection` 要用它找回 reflected 层） */
-  let frameLayers = []
-  function ensureReflectionRT(w, h) {
-    if (reflectionRT && reflectionRT.w === w && reflectionRT.h === h) return reflectionRT
-    if (reflectionRT) {
-      try {
-        gl.deleteTexture(reflectionRT.tex)
-        gl.deleteFramebuffer(reflectionRT.fbo)
-        glReg.release(reflectionRT.tex)
-        glReg.release(reflectionRT.fbo)
-      } catch {
-        /* 上下文可能已丢失 */
-      }
-      reflectionRT = null
-    }
-    const tex = glReg.texture(gl.createTexture())
-    gl.bindTexture(gl.TEXTURE_2D, tex)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    const fbo = glReg.framebuffer(gl.createFramebuffer())
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
-    reflectionRT = { tex, fbo, w, h }
-    return reflectionRT
-  }
-
-  /** 关于 y=0 平面的镜像（世界坐标；WE 的地板就是 y=0 平面） */
-  const MIRROR_Y = mat4Scale(mat4Identity(), 1, -1, 1)
-
-  /** 画一趟反射（每个需要 `_rt_Reflection` 的帧只画一次）；返回是否可用 */
-  function renderReflectionPass(layers, cam, viewProj, width, height, time) {
-    const rt = ensureReflectionRT(width, height)
-    reflectionPassActive = true
-    // [we-scene patch 2026-10-03] **没有显式反射清单时，整场都要进反射缓冲**（F38）。
-    //
-    // `reflected: true` 是「这个对象也画进 `_rt_Reflection`」的清单（fantasticcar
-    // 的 Dome/Car、audiophile 的 bars），但**清单可以不存在**：arsenal 三个对象
-    // 一个都没标，而它的桌面材质照样 `textures: [planks, planks_normal,
-    // planks_lightmap, "_rt_Reflection"]` + `reflection: 1` —— 官方那面桌子是有倒影的
-    // （作者做的是「整桌木地板 + 灯下高光」的景，桌面本就该映出枪/刀）。
-    // 语义取舍：**场里有任何 `reflected: true` 就只画那些（作者显式挑过）；
-    // 一个都没有时按「整场」处理** —— 否则这类工程永远拿不到反射（用户实测：
-    // 「感觉还缺反射效果」）。
-    const hasExplicit = layers.some((l) => l && l.reflected)
-    const targets = layers.filter((l) => l && l.meshMaterial && (hasExplicit ? l.reflected : true))
-    const prevFbo = groupTarget ? groupTarget.fbo.fbo : null
-    gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fbo)
-    gl.viewport(0, 0, width, height)
-    gl.disable(gl.BLEND)
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
-    let drew = false
-    for (const l of targets) {
-      const modelM = puppetModelMatrix(l, cam)
-      const mirrorM = mat4Multiply(MIRROR_Y, modelM)
-      const mvp = mat4Multiply(viewProj, mirrorM)
-      if (drawMeshMaterial(l, cam, viewProj, mvp, mirrorM, width, height, time)) drew = true
-    }
-    reflectionPassActive = false
-    // 还原：帧缓冲回到调用方原本的目标（画布 / 组 FBO），视口与清屏色复位
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo)
-    gl.viewport(0, 0, width, height)
-    gl.clearColor(frameClearColor[0], frameClearColor[1], frameClearColor[2], frameClearColor[3])
-    return drew
-  }
-
-  /**
-   * 用材质 shader 画模型层。返回 true = 已由本路径绘制（调用方跳过通用网格程序）。
-   * 任意一步不满足（程序还在编译 / 声明了不支持的 attribute / 没有几何）都返回 false，
-   * 由通用网格程序兜底 —— 宁可退化成素模，也不能让图层消失。
-   */
-  function drawMeshMaterial(layer, cam, viewProj, mvp, modelM, width, height, time) {
-    try {
-      return drawMeshMaterialInner(layer, cam, viewProj, mvp, modelM, width, height, time)
-    } catch (e) {
-      const mm = layer.meshMaterial
-      if (mm) mm.failed = true
-      diag('模型材质 shader ' + ((mm && mm.shader) || '?') + ': 绘制抛错（' + String((e && e.message) || e).slice(0, 120) + '），该层回退通用网格程序')
-      return false
-    }
-  }
-  function drawMeshMaterialInner(layer, cam, viewProj, mvp, modelM, width, height, time) {
-    const mm = layer.meshMaterial
-    const mdl = layer.puppet
-    if (!mm || !mdl || !meshProvider || !mm.shader) return false
-    // 自愈闸门：本层/本材质一旦失败过（抛错、或一个网格都没画出来）就永久回退通用网格程序。
-    // 判据来自 neon_sunset：把两个模型材质的 frag 染成纯红/纯蓝后画面**依然纯黑** ——
-    // 说明材质路径没把几何画出来，而它又「成功」地接管了这一层（通用程序不再画），
-    // 于是整屏只剩 clearcolor。宁可退化成素模，也绝不能让图层消失。
-    if (mm.failed === true) return false
-    // [we-scene patch 2026-10-03] 逃生开关（与 __shaderPatch/__noMaterialProps 同一套约定）：
-    // `window.__noMeshMaterial = true` 让所有模型退回通用网格程序。
-    // 存在理由：材质路径对个别壁纸仍有回归（neon_sunset 实测 F13 开 mean=0 / 关 mean=143，
-    // 两个模型材质 own shader 画成黑），留一个免改代码的回退口，排查与线上兜底都用它。
-    if (!meshMaterialEnabled) return false
-    // [we-scene patch 2026-10-03] **逐子网格材质**（F35）：多子网格模型里每个网格有自己的
-    // 材质 JSON，**combos 也可能不同**（arsenal：刀 = lightmap+normalmap、桌面 =
-    // +reflection+detailinalpha）—— combos 决定编译哪套 `#if` 分支，所以每个网格各自要
-    // 一个程序、各自的常量与槽位贴图。宿主在 `layer.meshMaterials` 里按 resolveMeshes()
-    // 的顺序给出规格，缺项回落到层级的 `mm`（单材质模型的旧行为一字不变）。
-    const meshSpecs = layer.meshMaterials && layer.meshMaterials.length ? layer.meshMaterials : null
-    const specOf = (i) => (meshSpecs && meshSpecs[i]) || mm
-    const keyOf = (spec) => effectComboKey(spec.shader, spec.combos || {})
-    const primaryKey = keyOf(mm)
-    // 本帧要用到的全部规格先查缓存：任一还在编译就先让通用程序画这一帧
-    // （与旧行为一致：首帧异步编译，下一帧起走材质）。
-    for (let i = 0; i < (meshSpecs ? meshSpecs.length : 1); i++) {
-      const spec = specOf(i)
-      if (!spec || !spec.shader) continue
-      const k = keyOf(spec)
-      const cached = meshMatProgCache.get(k)
-      if (cached === undefined) {
-        meshMatProgCache.set(k, null)
-        getEffectProgram(spec.shader, spec.combos || {}, spec.textures || {})
-          .then((e) => meshMatProgCache.set(k, e))
-          .catch((e) => {
-            diag('模型材质 shader ' + spec.shader + ': 编译失败（' + String((e && e.message) || e).split('\n')[0].slice(0, 140) + '），改用通用网格程序画')
-          })
-        return false
-      }
-      if (!cached) return false
-      if (MESH_MAT_UNSUPPORTED_ATTRS.some((n) => gl.getAttribLocation(cached.prog, n) >= 0)) return false
-    }
-    const entry = meshMatProgCache.get(primaryKey)
-    if (!entry) return false
-    // `_rt_Reflection` 是本帧的反射渲染目标：第一次遇到需要它的层时先把反射画出来
-    // （同帧只画一次；本函数随后就把 RT 当纹理采样）。层列表由 renderScene 每帧填。
-    const needsReflection = mm.needsReflection || (meshSpecs ? meshSpecs.some((sp) => sp && sp.needsReflection) : false)
-    if (needsReflection && reflectionStamp !== ffbStamp && frameLayers.length) {
-      reflectionStamp = ffbStamp
-      renderReflectionPass(frameLayers, cam, viewProj, width, height, time)
-    }
-    const list = meshProvider.resolveMeshes(mdl)
-    if (!list || !list.length) return false
-    // 程序要的顶点属性必须**每个子网格都有数据**（法线/切线，见 meshMatAttrUnavailable）：
-    // 缺一条就整层回落通用网格程序，不在半路画出「一部分网格有光照、一部分全黑」。
-    for (let i = 0; i < list.length; i++) {
-      const info = meshProvider.resolveMesh(list[i])
-      const spec = specOf(i)
-      const ent = spec && spec.shader ? meshMatProgCache.get(keyOf(spec)) : null
-      if (info && ent && meshMatAttrUnavailable(ent.prog, info)) return false
-    }
-    // [we-scene patch 2026-10-03] **深度：帧内不再每层清，交给深度测试做层间遮挡**（F40）。
-    //
-    // 此前每画一个模型层就 `clear(DEPTH_BUFFER_BIT)` —— 于是**后画的层无条件覆盖先画的层**：
-    // fantasticcar 的地板（层序在车之后）整片盖住车身，用户看到的正是「底板穿透了上层车模型」
-    // （网格线还印在车漆上）。深度测试本来就该负责这件事，而帧首已经统一清过一次
-    // （见 renderScene 的「深度缓冲也一起清」）。
-    //
-    // 唯一的例外是**天空盒**：它的几何把整台相机包在里面，「近侧壳」比场景里任何东西都近，
-    // 写进深度后会把后面所有模型全拒掉（实测 ricepod mean 35 → 13）。天空盒本来就是背景，
-    // 按「不写深度」画（standard 做法）——它被 drawLayers 排在最前，先画不会盖任何东西。
-    // 天空盒兜底：材质没声明 depthtest/depthwrite 时（ricepod 的 skybox.json 声明了，
-    // 但工件里存在不声明的），天空盒一律不写深度 —— 它包着相机，写深度会把全场拒掉。
-    const isSkybox = !!layer.isSkybox
-    // [we-scene patch 2026-10-08] 2D 场景里的**真 3D 网格**层（材质显式声明 depthtest:"enabled"，
-    // 宿主标成 layer.depthMesh）也要深度测试：理由见 drawPuppetDirect 的 keepZ 注释。
-    // 判据是「显式 enabled」而不是 F40 的 `!== "disabled"` —— 2D 场景里未声明深度的层很多，
-    // 放宽会让它们按无意义的建模残留 z 重排层间遮挡。天空盒照旧排除。
-    const useDepth = !!(cam && cam.perspective) || (!!layer.depthMesh && !isSkybox)
-    let curProgKey = null
-    let curEntry = null
-    const bindForSpec = (spec, ent) => {
-      if (curProgKey === keyOf(spec)) return
-      curProgKey = keyOf(spec)
-      curEntry = ent
-      gl.useProgram(ent.prog)
-    // [we-scene patch 2026-10-03] **矩阵必须转置上传**（F22）。
-    //
-    // WE 的 shader 是 HLSL 行向量语义（`mul(vec4(p,1), M)`），hlsl2glsl 把每个调用
-    // 改写成 `transpose(M) * v` —— 所以喂进去的矩阵得是 GL 列主元阵的**转置**，
-    // 否则平移项落在最后一行（被当成 0）→ 几何错位/退化。这条路此前没转置：
-    // fantasticcar 的穹顶/车漆/网格全画在错误的位置与大小（实测车占满屏幕上半、
-    // 地平线跑到屏幕中间），而**单帧无害**的假象让它一直在「着色」方向被排查。
-    // 同一约定在既有代码里有两处先例：效果 pass 的 `passMVP`（`mat4Transpose(mat4Ortho…)`）
-    // 与 `g_EffectModelViewProjectionMatrix`（`mat4Transpose(mat4Multiply(viewProj, em))`），
-    // 两处都是为了满足 HLSL 行向量约定。bindSystemUniforms 内部只把这几个矩阵
-    // 原样 uniformMatrix4fv 上传（不参与别的推导），所以在这里转置是唯一改动点。
-      // [we-scene patch 2026-10-03] **逐网格深度状态**（F40）：按材质声明的
-      // `depthtest`/`depthwrite`（缺省都开）设置，配合「帧内不再每层清深度」，
-      // 层间遮挡由深度测试负责 —— 这才是 WE 的行为；此前每层清一次等于「后画的层
-      // 无条件盖住先画的层」（fantasticcar 地板盖车）。
-      if (useDepth) {
-        let anchored = meshMatCameraAnchored.get(curProgKey)
-        if (anchored === undefined) {
-          anchored = /gl_Position\s*=[^;]*\+[^;]*g_EyePosition/s.test(ent.vertGlsl || '')
-          meshMatCameraAnchored.set(curProgKey, anchored)
-          if (anchored) diag('模型材质 shader ' + spec.shader + ': 顶点把几何挂在相机上（gl_Position 含 + g_EyePosition），按背景处理、不参与深度')
-        }
-        const dTest = spec.depthTest !== false && !anchored && !(isSkybox && spec.depthTest === undefined)
-        // [we-scene patch 2026-10-03] **混合 pass 不写深度**（F46）。
-        //
-        // alpha 混合 / 加算的图层里，**alpha≈0 的像素不是遮挡物**：太阳方块的透明边角、
-        // 加算光晕的黑底，它们对画面零贡献，但一旦写进深度就会把**后画的图层整片拒掉**。
-        // 用户实测的 neon_sunset「太阳外围一个黑方块」就是它 —— 层序 太阳(2)→地形(3)，
-        // 太阳方块写深度后，它覆盖区里的地形（远处的山谷/山脊）全被 LEQUAL 拒掉，
-        // 露出 clearcolor 黑块；把该层 `depthWrite` 运行时置 false 即恢复（A/B 实测
-        // 黑块区黑像素占比 25.8% → 12.3%，剩下的是天光本身）。深度**测试**仍按材质
-        // 声明开：先画的近物照样挡得住它，后画的几何也照常按各自的深度叠上去。
-        //
-        // 为什么连显式 `depthwrite: enabled` 也不认：内置语料里混合 pass 显式写
-        // depthwrite 的只有 neon_sunset 这两处（neonsun/neongrid），而作者自己的
-        // 官方预览**没有**这个黑块 —— 说明 WE 的这条 flag 在它手里不会凿洞（WE 要么
-        // 按距离排序后画它、要么同样忽略混合 pass 的深度写）。其余混合 pass 一律是
-        // 显式 disabled 或留空，所以这条规则对别的壁纸是恒等变换。
-        const blended = !!spec.blending && spec.blending !== 'normal'
-        const dWrite = spec.depthWrite !== false && !blended && !anchored && !isSkybox
-        if (dTest) {
-          gl.enable(gl.DEPTH_TEST)
-          gl.depthFunc(gl.LEQUAL)
-        } else {
-          gl.disable(gl.DEPTH_TEST)
-        }
-        gl.depthMask(dWrite)
-      }
-      bindSystemUniforms(
-        ent.uni, layer, time, width, height,
-        mat4Transpose(mvp), mat4Transpose(modelM), mat4Transpose(viewProj),
-        [], null, cam, null,
-      )
-      bindConstants(ent.uni, spec.constants || {}, ent.matMeta)
-      const blending = spec.blending || 'normal'
-      if (blending === 'additive') {
-        gl.enable(gl.BLEND)
-        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE)
-      } else if (blending === 'normal') {
-        gl.disable(gl.BLEND)
-      } else {
-        gl.enable(gl.BLEND)
-        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-      }
-    }
-    // 采样器：槽 0 = 该网格贴图（多子网格各自材质）/ 整层贴图；槽 1+ 取材质声明的
-    // 其余贴图（car 的法线贴图就在 g_Texture1 —— 不绑的话采样全黑、N·L=0，整车全黑）。
-    // 缺槽一律给白纹理：GLSL 采样未绑定 sampler 会得到 (0,0,0,1)，乘进光照即整片黑。
-    const maxSlot = 4
-    let drew = false
-    for (let i = 0; i < list.length; i++) {
-      const info = meshProvider.resolveMesh(list[i])
-      if (!info || !info.vertexCount || !info.indexCount) continue
-      const spec = specOf(i)
-      if (!spec || !spec.shader) continue
-      // 反射通道里**跳过镜面自身的网格**（材质采样 `_rt_Reflection` 的那些，如
-      // arsenal 的桌面 planks、fantasticcar 的 grid）：它们与镜面共面，
-      // 映出来的就是自己 —— 采样即自反馈（丢绘制），即便绕开也只是一层自我涂抹的
-      // 污渍。剔掉之后「桌面映出枪与刀」才是作者要的画面（F38）。
-      if (reflectionPassActive && spec.needsReflection) continue
-      const ent = meshMatProgCache.get(keyOf(spec))
-      if (!ent) continue
-      bindForSpec(spec, ent)
-      const vao = meshMatVao(curProgKey, ent, info)
-      if (!vao) continue
-      // 每网格贴图优先（多子网格各有材质），其次整层贴图，最后白纹理（无贴图材质）
-      const per = layer.meshTextures && layer.meshTextures[i]
-      const pickGl = (t) => (t && t.glTex ? t.glTex : t) || null
-      gl.bindVertexArray(vao)
-      for (let s = 0; s < maxSlot; s++) {
-        const u = gl.getUniformLocation(ent.prog, 'g_Texture' + s)
-        if (!u) continue
-        const decl = spec.textures && spec.textures[s]
-        // `"_rt_*"` 的名字由宿主标成 `{rtName}`（见 scene-mount 的 model 分支）：
-        // 目前只解析 `_rt_Reflection`（本帧的反射目标，见 renderReflectionPass）。
-        // 注意 `{rtName}` **不是纹理对象**，不能走 pickGl（否则 bindTexture 抛
-        // TypeError 并被自愈闸门判成「绘制抛错」→ 整层回落通用程序）。
-        let tx = null
-        let txEntry = null
-        if (s === 0) {
-          txEntry = per || mm.texture || null
-          tx = pickGl(txEntry)
-        } else if (decl && typeof decl === 'object' && decl.rtName) {
-          tx = decl.rtName === '_rt_Reflection' && reflectionRT && !reflectionPassActive ? reflectionRT.tex : null
-        } else {
-          txEntry = decl || null
-          tx = pickGl(txEntry)
-        }
-        gl.activeTexture(gl.TEXTURE0 + s)
-        gl.bindTexture(gl.TEXTURE_2D, tx || whiteTex)
-        // [we-scene patch 2026-10-03] **环绕模式**（F36）：模型的材质贴图按 WE 缺省
-        // REPEAT，`.tex flags bit1`（clampUvs）标了才 CLAMP。材质路径此前完全不设，
-        // 纹理留着上传时的默认 —— 而**模型材质的 uv 常常是平铺的**（arsenal 桌面
-        // uv ∈ [-3.4, 4.7]，8 个瓦片）：CLAMP 采样让整张桌子贴到边缘那一列纹素上
-        // （木头纹理糊成条纹），更要命的是**法线贴图**也采到边缘纹素 → 切线空间法线
-        // 指向侧向 → `lightDot ≤ 0` → 桌子一点光都不吃（实测 light 项恒 0，
-        // 而它的光照图其实是亮的）。效果链那条（槽 1+）早就有这套规则，材质路径漏了。
-        // 渲染目标（`{rtName}` / entry.fbo）保持 CLAMP：它按屏幕 UV 采样，回绕只会串图。
-        if (txEntry && !txEntry.fbo && txEntry.glTex) {
-          const mode = txEntry.clampUvs === true ? gl.CLAMP_TO_EDGE : gl.REPEAT
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, mode)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, mode)
-        }
-        gl.uniform1i(u, s)
-      }
-      gl.activeTexture(gl.TEXTURE0)
-      gl.drawElements(gl.TRIANGLES, info.indexCount, info.indexU32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0)
-      drew = true
-    }
-    gl.bindVertexArray(null)
-    if (!drew) {
-      mm.failed = true
-      diag('模型材质 shader ' + mm.shader + ': 一个网格都没画出来，该层回退通用网格程序')
-      return false
-    }
-    // [we-scene patch 2026-10-03] **收尾必须还原深度状态**（与 mdl.js 内置路径逐字同纪律）：
-    // 开着 DEPTH_TEST + 深度写掩码进入后续图层，会把 z=0 的 2D 四边形按模型的深度值
-    // 拒掉 —— neon_sunset 因此整屏变黑（实测：F13 开 mean=0、关 mean=143）。
-    if (useDepth && !isSkybox) {
-      // 与 mdl.js 内置路径逐字一致（depthMask 收尾置 false，不是 true）——
-      // 二分实验（只画一帧即回退）曾把整帧救回 143，说明破坏是**逐帧累积**的；
-      // 收尾留下的 depthMask 差异是首要嫌疑。
-      gl.depthMask(false)
-      gl.disable(gl.DEPTH_TEST)
-    }
-    return drew
-  }
-  // [we-scene patch] 当前组渲染目标（非 null 时，图层的最终合成写进这个 FBO 而非画布）。
-  // 见 renderContainerGroup：带子层的容器要先把子层合成到组 FBO 再整体跑效果。
   let groupTarget = null
   // [we-scene patch] 跨层合成表：`_rt_imageLayerComposite_<objectId>_a` → 该对象跑完
   // 自己效果链后的 FBO。带模型的源每帧开头由 renderCompositeSources 填充；
@@ -3741,85 +1062,20 @@ export function createRenderer(canvas, opts = {}) {
   let compositeEnabled = true
   // [we-scene patch 2026-10-07] 上一帧的相机与视图投影（编辑器 getModelMvp 用；绘制不读）
   let lastFrameMats = null
-  function puppetModelMatrix(layer, cam) {
-    const base = layerModelMatrix(layer, cam)
-    // 2D：scale(sx, -sy) 网格 y-up → 场景 y-down。透视场景本身 Y-up，不再翻 Y。
-    const sy = cam && cam.perspective ? layer.scale[1] : -layer.scale[1]
-    const sz = cam && cam.perspective ? (layer.scale[2] || 1) : 1
-    return mat4Scale(base.m, layer.scale[0], sy, sz)
-  }
-
-  // 直接绘制到画布。组渲染时改写进组 FBO（见 groupTarget）。
-  // [we-scene patch] overrideTex：puppet 层跑完效果链后，网格要采样**效果链输出**
-  // 而不是原始贴图（见 renderLayer 里「puppet 的效果链在贴图空间」那段注释）。
-  function drawPuppetDirect(layer, cam, viewProj, width, height, time, overrideTex) {
-    if (groupTarget) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, groupTarget.fbo.fbo)
-      gl.viewport(0, 0, groupTarget.w, groupTarget.h)
-    } else {
-      bindFinal()
-      gl.viewport(0, 0, width, height)
-    }
-    // [we-scene patch] 链尾 FBO 每帧重建 mip：效果链 FBO 本是 LINEAR 无 mip 的，
-    // 而 puppet 贴图在画布上通常被大幅缩小（3264246690 人物贴图 3658×2000 →
-    // 屏上 ~840px ≈ 4.4×），无 mip 采样会让细线艺术以满幅对比度显示并带
-    // 反锯齿刻线。MIN_FILTER 必须**每帧**在 generateMipmap 之前重设：结尾会把
-    // 池化 FBO 还原成 LINEAR（防其他层吃到过期 mip），如果只在首帧设一次
-    // trilinear，第 2 帧起就是「生成了 mip 但采样器不用」。
-    if (overrideTex) {
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, overrideTex)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-      gl.generateMipmap(gl.TEXTURE_2D)
-    }
-    const layerModel = puppetModelMatrix(layer, cam)
-    const mvp = mat4Multiply(viewProj, layerModel)
-    // [we-scene patch 2026-10-03] **材质 shader 优先**：带 meshMaterial 的模型层用材质
-    // 自己的 GLSL 画（见 drawMeshMaterial）；编译中就先用通用程序画这一帧。
-    if (layer.meshMaterial && drawMeshMaterial(layer, cam, viewProj, mvp, layerModel, width, height, time)) {
-      currentQuadKey = null
-      return
-    }
-    // [we-scene patch] 真 3D 静态网格（generic4 + LIGHTING，仅 3509243656 的
-    // 球体/天空盒）同样受场景环境光：u_color 乘 max(0.001, ambientcolor)。
-    // 2D puppet（人物）材质是 puppettexturechannels、不开 LIGHTING，乘子为 1。
-    puppetDrawFn(layer, mvp, {
-      time,
-      overrideTex: overrideTex || null,
-      ambient: layerColorAmbient(layer.lightingEnabled, sceneAmbient),
-      // [we-scene patch 2026-09-28] 图层模型矩阵（3D 网格光照要它的旋转部分当法线矩阵）
-      model: layerModel,
-      // [we-scene patch] 顶点 z 只有透视场景该参与投影：2D puppet 的网格 z 是建模残留
-      // （3737267090 人物 z∈[111,435]），放过去会按深度被别的层挡住；而透视场景里的
-      // 真 3D 网格（三体的天空盒/恒星/地球）必须保留 z，否则球体被压平在相机平面上
-      // 退化成一条边（天空盒只剩一条细缝、整屏近黑）。
-      //
-      // [we-scene patch 2026-10-08] **材质显式声明 depthtest:"enabled" 的层例外**：它们不是
-      // 2D 精灵，而是**为 2D 场景准备的真 3D 网格**（宿主解析材质后标 layer.depthMesh，见
-      // scene-mount 的 puppet / model 两条装配分支）。这类网格的局部坐标已经按像素量好摆好，
-      // z 就是真实的模型厚度、不是建模残留；把 z 压平后深度测试整个不参与，自遮挡退化成
-      // 「按三角形顺序画」：导入的 OBJ 会看到头套盖住脸、手臂/黑上衣/鞋被自己朝后的那半边
-      // 糊掉（用户报的「渲染出来和原型有差距」就是这个）。天空盒仍然排除（见上面的兜底）。
-      keepZ: !!(cam && cam.perspective) || (!!layer.depthMesh && !layer.isSkybox),
-      // [we-scene patch 2026-10-05] 世界眼点（场景距离雾按到它的距离算；只有透视场景有意义）
-      eye: cam && cam.perspective && cam.eye ? cam.eye : null,
-      // [we-scene patch 2026-10-04] 天空盒：帧内深度共享后（F49），它的近侧壳会把
-      // 场内所有模型拒掉 —— 交给绘制方按「只测不写」画（与 F40 材质路径同一规则）。
-      skybox: !!layer.isSkybox,
-      // [we-scene patch 2026-10-04] 逐子网格 blending（F50）：多子网格 3D 模型按
-      // 「显式声明不透明的先画、其余后画」排序 —— 树卡片这类 alpha 网格要排在它身后的
-      // 楼房之后，透明像素才不会把楼房写没（3477054430「树图层黑色方块」）。
-      meshBlending: layer.meshBlending || null,
-    })
-    // [we-scene patch] 链尾 FBO 由同尺寸的层共享（getFBO 池）：其他层（图片层
-    // compositeLayer 1:1 或放大采样）不能吃到这里的 trilinear + 本帧 mip ——
-    // 它们的 mip 是过期的，缩小采样会读出残影。画完立刻还原 LINEAR。
-    if (overrideTex) {
-      gl.bindTexture(gl.TEXTURE_2D, overrideTex)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    }
-    currentQuadKey = null // MDL 渲染器换过 VAO/buffer，失效 quad 缓存
-  }
+  const meshDrawer = createMeshDrawer(gl, glReg, {
+    diag, getMeshProvider: () => meshProvider, isMeshMaterialEnabled: () => meshMaterialEnabled,
+    getEffectProgram: matRuntime.getEffectProgram, effectComboKey,
+    getReflectionRT: () => fboSys.getReflectionRT(), ensureReflectionRT: fboSys.ensureReflectionRT,
+    getGroupTarget: () => groupTarget, bindFinal: () => bindFinal(),
+    getFrameClearColor: () => frameClearColor, getFrameLayers: () => frameLayers,
+    getFfbStamp: () => ffbStamp, getPuppetDrawFn: () => puppetDrawFn,
+    getSceneAmbient: () => sceneAmbient, whiteTex, bindSystemUniforms,
+    bindConstants: matRuntime.bindConstants, puppetModelMatrix: camCtrl.puppetModelMatrix,
+    getShadowAtlasTex: () => shadowSys.getAtlasTex(),
+    getMdlShadow: () => shadowSys.getMdlShadowPayload(),
+    getCompositeTex: (rtName) => compositeFBOs.get(rtName)?.tex || null,
+    invalidateQuadCache: () => { currentQuadKey = null },
+  })
 
   // [we-scene patch] puppet 的效果链跑在**贴图空间**，不再有「把网格渲进层 FBO」这一步。
   // 旧实现：先蒙皮渲进 FBO A（几何空间），再把效果盖在形变后的画面上。
@@ -3858,176 +1114,10 @@ export function createRenderer(canvas, opts = {}) {
   // 会得到 `INVALID_OPERATION`(1282) 并**静默留下一张全零纹理**
   // （实测：RGBA8 → err=1282、像素 [0,0,0,0]；RGB8 → err=0、像素 [206,146,95,255]）。
   // 症状是 passthrough 层的背景变成纯黑方块而不是真实画面。
-  let backdropTex = null
-  function captureBackdrop(width, height) {
-    // [we-scene patch] 组渲染目标内回读必须吃组 FBO，不能回退到主画布。
-    // 嵌套空 composelayer（3078285611「音频识别跳动」挂在「音乐父级」下）若从
-    // 主画布 copyTexImage2D（RGB8 → 采样 a≡1），会把角色衣服等身后像素烘成
-    // 不透明底，示波器整块带背景；组 FBO 是 RGBA 且 clear(0,0,0,0)，空区 a=0
-    // 才能与 WRITEALPHA=0 的加法合成拼出透明波形。
-    if (groupTarget) {
-      return groupTarget.fbo.tex
-    }
-    if (fsrTarget && hdrActive) {
-      // 粒子折射和混合着色器会同时写回主场景，用副本避免采样同一附件。
-      const { width: w, height: h, fbo } = fsrTarget
-      const snapshot = getFBO(w, h, 'fsrBackdrop', 'rgba161616f')
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo)
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, snapshot.fbo)
-      gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-      return snapshot.tex
-    }
-    // [we-scene patch] HDR：直接返回 fp16 场景纹理（copyTexImage2D 只吃
-    // 画布、且会把 >1 的高光截断到 8bit）。passthrough/REFRACT/效果链回读
-    // 在 HDR 下都取这张未色调映射的场。
-    if (hdrActive && hdrSceneFbo) {
-      return hdrSceneFbo.tex
-    }
-    // [we-scene patch] MSAA 分支：copyTexImage2D 不能读多重采样缓冲
-    // （INVALID_OPERATION），先把当前内容 blit resolve 到一块普通 FBO 再返回其纹理。
-    // 语义与下方画布回读完全一致（调用方只关心「当前已绘制内容」这张纹理）。
-    // RGBA8 即可：blit 不涉copyTexImage2D 的「目标分量必须在源里存在」限制。
-    if (msaaTarget) {
-      const fbo = getFBO(width, height, 'msaaBackdrop')
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaaTarget.fbo)
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbo.fbo)
-      gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST)
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null)
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null)
-      return fbo.tex
-    }
-    if (backdropTex === null) {
-      backdropTex = glReg.texture(gl.createTexture())
-      gl.bindTexture(gl.TEXTURE_2D, backdropTex)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fsrTarget?.fbo ?? null)
-    gl.bindTexture(gl.TEXTURE_2D, backdropTex)
-    // copyTexImage2D 一次完成「分配 + 拷贝」，画布尺寸变化自动跟随
-    gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 0, 0, width, height, 0)
-    if (fsrTarget) gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-    return backdropTex
-  }
-
-  /**
-   * [we-scene patch 2026-10-03] 给「采样身后画面」的绘制取一张**不会与自己打架**的底图（F32）。
-   *
-   * 为什么需要它：`captureBackdrop` 在 HDR 场景下**故意**返回 fp16 场景纹理本身
-   * （passthrough/REFRACT/效果链读它才不会被 8bit 截断），而 shader-blend 这一趟
-   * 是先 `bindFinal()`（HDR 下就是同一个 FBO）再采样它 —— **采样目标同时是渲染目标**，
-   * WebGL 判为反馈环，`drawArrays` 抛 INVALID_OPERATION（1282）并**丢弃这次绘制**。
-   * 症状：razer_bedroom 的 6 个 cbm=11/12 图层（glow2/3/4、NEON、hue-bulb、一条 wave）
-   * 全部不出现，诊断里只留两条 `bloom glErr=1282`（错误被 bloom 的 getError 顺带读走）。
-   * 修法与 MSAA 分支同款：先把场景纹理 blit 到一块独立 FBO，采样那份拷贝。
-   * 池化 FBO 按 `fboStamp` 在本帧末回收，逐帧复用不会累积。
-   */
-  function backdropForDraw(width, height) {
-    const bd = captureBackdrop(width, height)
-    if (!(hdrActive && hdrSceneFbo && bd === hdrSceneFbo.tex)) return bd
-    const scratch = getFBO(width, height, 'hdrBackdrop')
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, hdrSceneFbo.fbo)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scratch.fbo)
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST)
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null)
-    return scratch.tex
-  }
-
-  // [we-scene patch] 内置 Bloom 后期（general.bloom）。「部分壁纸提供 HDR 属性、
-  // 切换后无任何效果」的根因：hdr 属性绑在 general.bloom 上（2902406982 /
-  // 3287715210 / 3299228616 / 3764725758），而内置 Bloom 此前没有任何消费者。
-  // WE 的运行时实现 = localeffects "Bloom"（2822917890）整屏后期：
-  // light_map → 1/4 分辨率亮部图 → 双向高斯 → Add 合成回场景。effect.json 的
-  // 两个 _rt_buffer 都是 scale:4，这里用 getFBO 同尺寸缓存。
-  // 场景纹理用 captureBackdrop 的画布回读（copyTexImage2D，RGB8）：不动主循环
-  // 的绘制路径，零风险拿到「本帧最终画面」。light_map 4 抽头只偏移 ±1 全分辨率
-  // 纹素，降采样带锯齿是 WE 原样（它的 first pass 也直接吃全分辨率 previous）。
-  function applyBloomPost(p, width, height) {
-    const sceneTex = captureBackdrop(width, height)
-    const bw = Math.max(1, Math.round(width / 4))
-    const bh = Math.max(1, Math.round(height / 4))
-    // HDR：亮部/模糊缓冲也用 fp16（>1 的能量不被 8bit 截断），bloom 在
-    // 色调映射前累加；SDR 仍 RGBA8，行为不变。
-    const bufFmt = hdrActive ? 'rgba161616f' : undefined
-    const bufA = getFBO(bw, bh, 'bloomA', bufFmt)
-    const bufB = getFBO(bw, bh, 'bloomB', bufFmt)
-    gl.bindVertexArray(vao)
-    uploadQuad('pass', PASS_QUAD)
-    gl.activeTexture(gl.TEXTURE0)
-    // 1) light_map：全分辨率场景 → 1/4 亮部图
-    gl.useProgram(bloomLightProg)
-    gl.disable(gl.BLEND)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, bufA.fbo)
-    gl.viewport(0, 0, bw, bh)
-    gl.bindTexture(gl.TEXTURE_2D, sceneTex)
-    gl.uniform1i(bloomLightUni.tex, 0)
-    gl.uniform2f(bloomLightUni.texel, 1 / width, 1 / height)
-    gl.uniform1f(bloomLightUni.damp, p.damp)
-    gl.uniform1f(bloomLightUni.alpha, p.alpha)
-    gl.uniform1f(bloomLightUni.strength, p.strength)
-    gl.uniform1f(bloomLightUni.threshold, p.threshold)
-    gl.uniform1i(bloomLightUni.metric, p.metric)
-    gl.drawArrays(gl.TRIANGLES, 0, 6)
-    // 2) 高斯横/纵各一趟（±iterations 抽头，exp(-|n|*0.1) 权重，Scatter 缩放步长）
-    gl.useProgram(bloomBlurProg)
-    const blurPass = (src, dst, dirX, dirY) => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo)
-      gl.viewport(0, 0, dst.width, dst.height)
-      gl.bindTexture(gl.TEXTURE_2D, src.tex)
-      gl.uniform1i(bloomBlurUni.tex, 0)
-      gl.uniform2f(bloomBlurUni.texel, 1 / src.width, 1 / src.height)
-      gl.uniform2f(bloomBlurUni.res, src.width, src.height)
-      gl.uniform1f(bloomBlurUni.radius, p.radius)
-      gl.uniform2f(bloomBlurUni.dir, dirX, dirY)
-      gl.uniform1f(bloomBlurUni.alpha, p.alpha)
-      gl.uniform1f(bloomBlurUni.strength, p.strength)
-      gl.uniform1f(bloomBlurUni.iterations, p.iterations)
-      gl.drawArrays(gl.TRIANGLES, 0, 6)
-    }
-    blurPass(bufA, bufB, 1, 0)
-    blurPass(bufB, bufA, 0, 1)
-    // 3) apply：Add（ApplyBlending 31）加回场景。ONE/ONE 只加 rgb，alpha +0。
-    // HDR：加进 fp16 场景目标（>1 不截断），帧末再 tonemap；SDR 加回画布。
-    gl.useProgram(bloomApplyProg)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fsrTarget?.fbo ?? (hdrActive && hdrSceneFbo ? hdrSceneFbo.fbo : null))
-    gl.viewport(0, 0, width, height)
-    gl.enable(gl.BLEND)
-    gl.blendFunc(gl.ONE, gl.ONE)
-    gl.bindTexture(gl.TEXTURE_2D, bufA.tex)
-    gl.uniform1i(bloomApplyUni.tex, 0)
-    gl.uniformMatrix4fv(bloomApplyUni.mvp, false, IDENT_M4)
-    gl.uniform1f(bloomApplyUni.alpha, p.alpha)
-    gl.uniform1f(bloomApplyUni.strength, p.strength)
-    gl.uniform3f(bloomApplyUni.tint, p.tint[0], p.tint[1], p.tint[2])
-    gl.drawArrays(gl.TRIANGLES, 0, 6)
-    // 恢复默认混合（后续帧的第一趟 draw 各自会设，这里保守复原）
-    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-    bloomFrameCount++
-    if (bloomFrameCount === 1 || bloomFrameCount === 120 || bloomFrameCount === 600) {
-      // [we-scene patch 2026-10-03] **HDR 回读必须用 FLOAT/32 位**（F31）。
-      // 这里此前写的是 `type = HALF_FLOAT` + `Float32Array` —— 类型与数组位宽不匹配，
-      // readPixels 当场抛 INVALID_OPERATION（1282）、像素一个字节都不写，于是：
-      //   · 诊断本身成了「可疑渲染异常」（razer_bedroom / shimmering_particles 的
-      //     `bloom glErr=1282` 就是它，被记进 DEFAULTPROJECTS-PLAN 的疑似缺陷清单）；
-      //   · 读回来恒是 `[0,0,0,0]`，把「HDR 场景的 bloom 强度」这条观测整个废掉。
-      // WebGL2 对浮点目标的规定组合是 RGBA + FLOAT + Float32Array（HALF_FLOAT 要配
-      // Uint16Array）；RGBA16F 可渲染本身就意味着 EXT_color_buffer_float 在位。
-      const px = hdrActive ? new Float32Array(4) : new Uint8Array(4)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, bufA.fbo)
-      gl.readPixels(bw >> 1, bh >> 1, 1, 1, gl.RGBA, hdrActive ? gl.FLOAT : gl.UNSIGNED_BYTE, px)
-      bindFinal()
-      diag(`bloom frame ${bloomFrameCount}: center=[${[...px].map((x) => +x.toFixed(3))}] glErr=${gl.getError()} threshold=${p.threshold} strength=${p.strength} metric=${p.metric} hdr=${hdrActive}`)
-    }
-  }
-
   // 把画布内容按层矩形的屏幕投影画进层 FBO（passthrough 层的效果链输入）。
   function drawBackdropToFBO(layer, fbo, fboW, fboH, cam, viewProj, width, height) {
-    const src = captureBackdrop(width, height)
-    const base = layerModelMatrix(layer, cam)
+    const src = fboSys.captureBackdrop(width, height)
+    const base = camCtrl.layerModelMatrix(layer, cam)
     let m = base.m
     m = mat4Scale(m, base.w, base.h, 1)
     const mvp = mat4Multiply(viewProj, m)
@@ -4082,14 +1172,14 @@ export function createRenderer(canvas, opts = {}) {
   // 仍是白三角。2902406982 中间那组几何组件就是这样糊成实心白块的。
   // 必须在主循环里、画完排在它前面的层之后、continue 跳过空容器自身之前调用。
   // drawBackdropToFBO 会改 FBO / viewport / program，回来一定要绑回画布。
-  async function captureEmptyComposeAtZOrder(layer, cam, viewProj, width, height, time) {
+  async function captureEmptyComposeAtZOrder(layer, textures, cam, viewProj, width, height, time) {
     if (!compositeEnabled || groupTarget) return
     const names = pendingEmptyCompose.get(layer.id)
     if (!names || names.size === 0) return
     const sw = Math.max(1, Math.round(Math.abs(layer.size[0] * (layer.scale[0] || 1))))
     const sh = Math.max(1, Math.round(Math.abs(layer.size[1] * (layer.scale[1] || 1))))
     if (sw <= 1 && sh <= 1) return
-    const fbo = getFBO(sw, sh, 'lc:' + layer.id)
+    const fbo = fboSys.getFBO(sw, sh, 'lc:' + layer.id)
     // [we-scene patch 2026-09-14] 带可见效果链的 copybackground 源（Beam：copybackground
     // + scroll/transform）：光把身后画面抠进 FBO 不够，还要在**这块内容上跑效果链**。
     // 走 renderLayer + groupTarget —— 与主循环里「可见的 passthrough 层」完全同一条
@@ -4099,7 +1189,7 @@ export function createRenderer(canvas, opts = {}) {
       const savedTarget = groupTarget
       groupTarget = { fbo, w: sw, h: sh }
       try {
-        renderLayer(layer, textures, cam, viewProj, width, height, time)
+        await renderLayer(layer, textures, cam, viewProj, width, height, time)
       } catch (e) {
         diag(`z 序合成源 ${layer.id} 效果链失败: ${e && e.message}`)
       } finally {
@@ -4140,31 +1230,35 @@ export function createRenderer(canvas, opts = {}) {
     roiCullLastFrame = 0
     roiGateLastFrame = 0
     if (roiRectsLocal) roiCullFrames++
-    fboStamp++
+    fboSys.advanceStamp()
     // [we-scene patch] HDR：general.hdr=true 时场景画进 fp16 目标（SDR 路径
     // hdrActive 恒 false，下面所有 bindFinal/captureBackdrop/粒子目标零行为差）。
     // HDR 与 MSAA 不叠加（fp16 多重采样兼容性差，HDR 壁纸一般不开 MSAA）。
     hdrActive = !!(scene.general && (scene.general.hdr === true || (scene.general.hdr && scene.general.hdr.value === true)))
-    const fsrFrame = prepareFsrFrame(scene, textures, width, height, roiRectsLocal, frameOptions)
-    if (fsrTarget) {
-      width = fsrTarget.width
-      height = fsrTarget.height
+    if (frameOptions?.upscaling && frameOptions.upscaling !== 'off' && !frameOptions.bypassUpscaling && !fsrCtrl.getModsCache()) {
+      await loadFsrModules()
+    }
+    const fsrFrame = fsrCtrl.prepareFsrFrame(scene, textures, width, height, roiRectsLocal, frameOptions)
+    const fsrTgt = fsrCtrl.getTarget()
+    if (fsrTgt) {
+      width = fsrTgt.width
+      height = fsrTgt.height
       // Only compensate for the sampling derivatives lost by reducing the
       // scene raster size. Extra sharpening would amplify fine-edge aliasing.
-      fsrMipBias = Math.log2(width / outputWidth)
+      fsrCtrl.setMipBias(Math.log2(width / outputWidth))
     } else if (hdrActive) {
-      ensureHdrTarget(width, height)
+      fboSys.ensureHdrTarget(width, height)
       // [we-scene patch] 这里原来是 `msaaTarget = null` —— 只丢引用、不删 FBO/RBO，
       // 在**活着的上下文里**是真泄漏（docs/ENGINE-REVIEW-2026-10.md §3.1）。
       // 走 destroyMsaaTarget()：删对象 + 销账。语料实测 393 个条目里 `"hdr"` 出现 0 次，
       // 该分支目前不可达，但运行期由脚本/属性把 hdr 打开即会踩到，属隐患清理。
-      destroyMsaaTarget()
+      fboSys.destroyMsaaTarget()
     }
     // [we-scene patch] MSAA：尺寸/档位变化时重建多重采样目标，并把「最终绘制
     // 目标」切到它（aaMode=off 时 bindFinal 就是默认帧缓冲，零行为差）。
     // 必须在 clear 之前绑定 —— 否则清的是画布而画的是 MSAA 缓冲。
-    if (fsrFrame) destroyMsaaTarget()
-    else if (!hdrActive) ensureMsaaTarget(width, height)
+    if (fsrFrame) fboSys.destroyMsaaTarget()
+    else if (!hdrActive) fboSys.ensureMsaaTarget(width, height)
     bindFinal()
     gl.viewport(0, 0, width, height)
     const general = scene.general || {}
@@ -4215,10 +1309,11 @@ export function createRenderer(canvas, opts = {}) {
     // 属性逐帧改：2890473419 的「光源3」强度挂音频响应脚本、三盏灯的颜色与开关
     // 都是用户属性）。相机建好后按通道各算一次，供所有 LIGHTING 层的绘制使用：
     // `l*` 灯（V1 通道）给 genericimage4 那代，`point` 灯（老通道）给 genericimage2。
-    sceneLights = {
+    lightCtrl.setSceneLights({
       v1: collectSceneLights(scene.layers, cam, 'v1'),
       legacy: collectSceneLights(scene.layers, cam, 'legacy'),
-    }
+    })
+    shadowSys.prepareAndRender(scene, textures, cam, lightCtrl.getSceneLights(), width, height, time)
     let viewProj = mat4Multiply(cam.projection, cam.view)
     ffbStamp++
     sceneCanvasW = width
@@ -4334,9 +1429,9 @@ export function createRenderer(canvas, opts = {}) {
     lastFrameMats = { cam, viewProj, viewProjPersp }
     let compositeHistory = null
     let compositeJitter = null
-    if (fsrTarget) {
-      compositeHistory = fsrCompositeHistory(fsrFrame, viewProj, time, fit, !!roiRectsLocal)
-      compositeJitter = fsr31Jitter(compositeHistory.sample, width, outputWidth)
+    if (fsrCtrl.getTarget()) {
+      compositeHistory = fsrCtrl.fsrCompositeHistory(fsrFrame, viewProj, time, fit, !!roiRectsLocal)
+      compositeJitter = fsrCtrl.getModsCache().fsr31Jitter(compositeHistory.sample, width, outputWidth)
       const [dx, dy] = compositeJitter.offset
       const clipOffset = mat4Translate(mat4Identity(), 2 * dx / width, 2 * dy / height, 0)
       viewProj = mat4Multiply(clipOffset, viewProj)
@@ -4399,11 +1494,10 @@ export function createRenderer(canvas, opts = {}) {
     // 供 `_rt_Reflection` 找回 `reflected: true` 的模型层（见 renderReflectionPass）
     frameLayers = drawLayers
     let fsrUsedThisFrame = false
-    const fsrPresented = fsrFrame?.layers && renderFsrFrame(fsrFrame, cam, viewProj, width, height, time, fit)
+    const fsrPresented = fsrFrame?.layers && fsrCtrl.renderFsrFrame(fsrFrame, cam, viewProj, width, height, time, fit)
     if (fsrPresented) fsrUsedThisFrame = true
     if (fsrFrame?.layers && !fsrPresented) {
-      // 运行时分配或执行失败时，当帧直接按原管线补画，避免空白画布或低分辨率残帧。
-      ensureMsaaTarget(width, height)
+      fboSys.ensureMsaaTarget(width, height)
       bindFinal()
       gl.viewport(0, 0, width, height)
       gl.clearColor(...frameClearColor)
@@ -4413,12 +1507,12 @@ export function createRenderer(canvas, opts = {}) {
     }
     if (!fsrPresented) for (const layer of drawLayers) {
       if (compositeHistory && layer === fsrFrame.textBoundary) {
-        const overlay = hdrActive ? ensureHdrTarget(outputWidth, outputHeight) : null
-        fsrUsedThisFrame = presentCompositeFsr(fsrFrame, compositeHistory, viewProj, compositeJitter.offset,
+        const overlay = hdrActive ? fboSys.ensureHdrTarget(outputWidth, outputHeight) : null
+        fsrUsedThisFrame = fsrCtrl.presentCompositeFsr(fsrFrame, compositeHistory, viewProj, compositeJitter.offset,
           compositeJitter.phaseCount, cam, outputWidth, outputHeight, overlay?.fbo)
         compositeHistory = null
-        fsrTarget = null
-        fsrMipBias = 0
+        fsrCtrl.clearTarget()
+        fsrCtrl.setMipBias(0)
         width = sceneCanvasW = outputWidth
         height = sceneCanvasH = outputHeight
         viewProj = lastFrameMats.viewProj
@@ -4444,7 +1538,7 @@ export function createRenderer(canvas, opts = {}) {
       const layerVP = layer.perspective && viewProjPersp ? viewProjPersp : viewProj
       if (!layer.visible) {
         if (pendingEmptyCompose.has(layer.id)) {
-          await captureEmptyComposeAtZOrder(layer, cam, layerVP, width, height, time)
+          await captureEmptyComposeAtZOrder(layer, textures, cam, layerVP, width, height, time)
         }
         continue
       }
@@ -4465,7 +1559,7 @@ export function createRenderer(canvas, opts = {}) {
         const hasVisibleEffects = (layer.effects || []).some((e) => e.visible)
         if (!hasVisibleEffects) {
           // 空 composelayer 被当成合成源时：在这一刻回读身后画面，再跳过自身绘制。
-          await captureEmptyComposeAtZOrder(layer, cam, layerVP, width, height, time)
+          await captureEmptyComposeAtZOrder(layer, textures, cam, layerVP, width, height, time)
           continue
         }
         if (layer.hasChildren) {
@@ -4490,12 +1584,12 @@ export function createRenderer(canvas, opts = {}) {
       // 作者常放超出屏幕的大图供视差平移（3113287126 的背景层 quad 达 8289×1554，
       // 而屏幕只有 3840 宽），这些层的效果链 FBO 会按整层尺寸分配 —— 跳过屏外层
       // 既省显存与逐 pass 开销，也不会改变画面（屏外内容本就被裁掉）。
-      if (isLayerOffscreen(layer, cam)) continue
+      if (camCtrl.isLayerOffscreen(layer, cam)) continue
       roiGateLastFrame++
       // [we-scene patch] ROI 图层裁剪（V5 方案 E）：与全部遮挡可见矩形都不相交的层
       // 跳过。与视锥裁剪同一位置（合成源/容器/粒子分支都在它之前各自处理，
       // 本判定只作用于普通图层渲染 —— 与既有裁剪语义一致，不越界）。
-      if (roiRectsLocal && isLayerOutsideRoi(layer, cam, roiRectsLocal)) {
+      if (roiRectsLocal && camCtrl.isLayerOutsideRoi(layer, cam, roiRectsLocal)) {
         roiCullLastFrame++
         roiCullTotal++
         continue
@@ -4583,7 +1677,7 @@ export function createRenderer(canvas, opts = {}) {
     // 这里解析回默认帧缓冲。之后的 bloom / FXAA 走的都是单采样画布路径，
     // 与 aaMode=off 完全一致（captureBackdrop 的 copyTexImage2D 也要求如此）。
     // HDR 没有 MSAA 目标（场景在 fp16 FBO），跳过；最后由 tonemap 落到画布。
-    if (!hdrActive) resolveMsaa(width, height)
+    if (!hdrActive) fboSys.resolveMsaa(width, height)
     // [we-scene patch] 内置 Bloom 后期（general.bloom）。必须最后跑：它吃的是
     // 「本帧最终画面」（含 camerafade 幕布），与 WE 的整屏后期位置一致。
     // strength ≤ 0.001 时 WE 原 shader 三段全部直通/零输出，等价无 bloom。
@@ -4598,18 +1692,18 @@ export function createRenderer(canvas, opts = {}) {
       )
     }
     if (bloom && bloom.strength > 0.001) {
-      applyBloomPost(bloom, width, height)
+      fboSys.applyBloomPost(bloom, width, height)
     }
     // [we-scene patch] HDR combine/tonemap：把 fp16 场景（含 bloom 的 >1 高光）
     // 映射回 SDR 默认画布。禁混合、全屏覆盖写；[0,1] 恒等，仅高光 rolloff。
     // 必须在 bloom 之后、FXAA 之前（FXAA 吃已色调映射的 SDR 画面）。
     if (compositeHistory) {
-      fsrUsedThisFrame = presentCompositeFsr(fsrFrame, compositeHistory, viewProj,
+      fsrUsedThisFrame = fsrCtrl.presentCompositeFsr(fsrFrame, compositeHistory, viewProj,
         compositeJitter.offset, compositeJitter.phaseCount, cam, outputWidth, outputHeight)
-      fsrTarget = null
+      fsrCtrl.clearTarget()
       width = outputWidth
       height = outputHeight
-    } else if (hdrActive && hdrSceneFbo) {
+    } else if (hdrActive && fboSys.getHdrSceneFbo()) {
       gl.useProgram(tonemapProg)
       gl.disable(gl.BLEND)
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -4617,7 +1711,7 @@ export function createRenderer(canvas, opts = {}) {
       gl.bindVertexArray(vao)
       uploadQuad('pass', PASS_QUAD)
       gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, hdrSceneFbo.tex)
+      gl.bindTexture(gl.TEXTURE_2D, fboSys.getHdrSceneFbo().tex)
       gl.uniform1i(tonemapUni.tex, 0)
       if (tonemapUni.mvp) gl.uniformMatrix4fv(tonemapUni.mvp, false, IDENT_M4)
       gl.drawArrays(gl.TRIANGLES, 0, 6)
@@ -4628,20 +1722,9 @@ export function createRenderer(canvas, opts = {}) {
     if (aaMode === 'fxaa' && !fsrUsedThisFrame) {
       let sceneTex
       if (hdrActive) {
-        if (backdropTex === null) {
-          backdropTex = glReg.texture(gl.createTexture())
-          gl.bindTexture(gl.TEXTURE_2D, backdropTex)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-        }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-        gl.bindTexture(gl.TEXTURE_2D, backdropTex)
-        gl.copyTexImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 0, 0, width, height, 0)
-        sceneTex = backdropTex
+        sceneTex = fboSys.captureHdrCanvasBackdrop(width, height)
       } else {
-        sceneTex = captureBackdrop(width, height)
+        sceneTex = fboSys.captureBackdrop(width, height)
       }
       gl.useProgram(fxaaProg)
       gl.disable(gl.BLEND)
@@ -4657,7 +1740,7 @@ export function createRenderer(canvas, opts = {}) {
       gl.drawArrays(gl.TRIANGLES, 0, 6)
     }
     gl.bindVertexArray(null)
-    pruneUnusedFbos()
+    fboSys.pruneUnusedFbos()
   }
 
   // [we-scene patch] 跨层合成源：把被 `_rt_imageLayerComposite_<id>_a` 引用的对象
@@ -4734,6 +1817,17 @@ export function createRenderer(canvas, opts = {}) {
           for (const t of mp.textures || []) noteName(t)
         }
       }
+      // [we-scene patch] 3D 模型材质 / generic4 网格也允许把 `_rt_imageLayerComposite_*`
+      // 当漫反射/参数贴图（如 3509243656 的天空盒 #331 ← #589、导航盘 #436 ← #433）。
+      noteName(layer.textureName)
+      for (const tn of layer.meshCompositeNames || []) noteName(tn)
+      if (layer.meshMaterial) {
+        for (const t of layer.meshMaterial.textures || []) noteName(t && t.rtName)
+      }
+      for (const sp of layer.meshMaterials || []) {
+        if (!sp) continue
+        for (const t of sp.textures || []) noteName(t && t.rtName)
+      }
     }
     // 清理上一帧遗留、这一帧已没人引用的 z 序成品
     for (const n of [...zOrderComposePersist.keys()]) {
@@ -4786,6 +1880,14 @@ export function createRenderer(canvas, opts = {}) {
               for (const b of mp.binds || []) scan(b && b.name)
               for (const t of mp.textures || []) scan(t)
             }
+          }
+          scan(l.textureName)
+          scan(l.meshCompositeNames)
+          if (l.meshMaterial) {
+            for (const t of l.meshMaterial.textures || []) scan(t && t.rtName)
+          }
+          for (const sp of l.meshMaterials || []) {
+            if (sp) for (const t of sp.textures || []) scan(t && t.rtName)
           }
         }
         deps.set(oid, set)
@@ -4853,8 +1955,17 @@ export function createRenderer(canvas, opts = {}) {
         pendingEmptyCompose.set(oid, names)
         continue
       }
-      const swRaw = Math.max(1, Math.round(Math.abs(src.size[0] * (src.scale[0] || 1))))
-      const shRaw = Math.max(1, Math.round(Math.abs(src.size[1] * (src.scale[1] || 1))))
+      // 3D 透视场景下（如 3509243656 的 #589 4096×2048×0.00066、#433 5×5×0.009），
+      // scale 是米制世界缩小因子而非贴图缩放；按 src.size 原样建合成 FBO 并用单位视图矩阵
+      // 正交渲染，避免被缩成 3×1 或当成 1×1 跳过。
+      const perspPixelScale = !!(cam && cam.perspective) && (
+        Math.abs(src.size[0] * (src.scale[0] || 1)) < Math.max(4, Math.abs(src.size[0]) * 0.1) ||
+        Math.abs(src.size[1] * (src.scale[1] || 1)) < Math.max(4, Math.abs(src.size[1]) * 0.1)
+      )
+      const effScaleX = perspPixelScale ? (Math.sign(src.scale[0]) || 1) : (src.scale[0] || 1)
+      const effScaleY = perspPixelScale ? (Math.sign(src.scale[1]) || 1) : (src.scale[1] || 1)
+      const swRaw = Math.max(1, Math.round(Math.abs(src.size[0] * effScaleX)))
+      const shRaw = Math.max(1, Math.round(Math.abs(src.size[1] * effScaleY)))
       if (swRaw <= 1 && shRaw <= 1) continue
       // [we-scene patch 3448845950] 源层尺寸必须**钳到 GPU 的 MAX_TEXTURE_SIZE**
       // （见 clampCompositeFboSize 的注释：文本素材层会长到 13136px）。
@@ -4864,13 +1975,13 @@ export function createRenderer(canvas, opts = {}) {
       const sw = clamped.width
       const sh = clamped.height
       const k = clamped.k
-      const fbo = getFBO(sw, sh, 'lc:' + oid)
+      const fbo = fboSys.getFBO(sw, sh, 'lc:' + oid)
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.fbo)
       gl.viewport(0, 0, sw, sh)
       gl.clearColor(0, 0, 0, 0)
       gl.clear(gl.COLOR_BUFFER_BIT)
       const srcCam = {
-        view: cam.view,
+        view: perspPixelScale ? mat4Identity() : cam.view,
         projection: mat4Ortho(0, sw, 0, sh, -10000, 10000),
         eye: cam.eye,
         projW: sw,
@@ -4910,8 +2021,10 @@ export function createRenderer(canvas, opts = {}) {
       //   灯光流动」。
       // 退化源层仍走单位模长 × k（savedScale 那一轴是 0，乘原值会把 3448845950 的
       // 音频条修回去）。判据：quad 世界尺寸 == FBO 尺寸（scale=1 的源层逐位不变）。
-      const placed = compositeSourcePlacement(src.size, savedScale, sw, sh, k)
-      src.origin = [sw / 2, srcCam.projH - sh / 2, savedOrigin[2]]
+      const placed = perspPixelScale
+        ? compositeSourcePlacement(src.size, [Math.sign(savedScale[0]) || 1, Math.sign(savedScale[1]) || 1, savedScale[2]], sw, sh, k)
+        : compositeSourcePlacement(src.size, savedScale, sw, sh, k)
+      src.origin = [sw / 2, srcCam.projH - sh / 2, perspPixelScale ? 0 : savedOrigin[2]]
       src.size = placed.size
       src.scale = placed.scale
       src.angles = [0, 0, 0]
@@ -4962,7 +2075,7 @@ export function createRenderer(canvas, opts = {}) {
     const children = scene.layers.filter((l) => idSet.has(l.id) && l.visible)
     if (children.length === 0) return
 
-    const groupFBO = getFBO(gw, gh, 'group')
+    const groupFBO = fboSys.getFBO(gw, gh, 'group')
     gl.bindFramebuffer(gl.FRAMEBUFFER, groupFBO.fbo)
     gl.viewport(0, 0, gw, gh)
     gl.clearColor(0, 0, 0, 0)
@@ -5360,14 +2473,14 @@ export function createRenderer(canvas, opts = {}) {
 
     // 无效果：直接合成
     if (effects.length === 0) {
-      if (isPuppet) drawPuppetDirect(layer, cam, viewProj, width, height, time)
+      if (isPuppet) meshDrawer.drawPuppetDirect(layer, cam, viewProj, width, height, time)
       else {
         compositeLayer(
           // [we-scene patch] LIGHTING 层走直射光变体（color4 里没有 ambient，
           // 由着色器按官方公式把 ambient 与直射项一起算，见 COPY_LIT_FRAG）。
           layer.lightingEnabled ? copyLitProg : copyProg,
           srcTex, color4, layer, cam, viewProj, width, height, false,
-          spriteFrameBasis(layer, texObj, time), null, null, texObj && !groupTarget ? fsrMipBias : 0,
+          camCtrl.spriteFrameBasis(layer, texObj, time), null, null, texObj && !groupTarget ? fsrCtrl.getMipBias() : 0,
         )
       }
       return
@@ -5376,8 +2489,8 @@ export function createRenderer(canvas, opts = {}) {
     // copy pass → FBO A（乒乓 A/B 必须独立实例）。[issue #23] 尺寸 = 内容 + 2×padding，
     // copy 的 MVP 用 ortho(-P, w+P, -P, h+P) 把内容画进内区（FBO 存储倒置约定不变），
     // padding 区保持 copy 前清好的透明。
-    const fboA = getFBO(chainW, chainH, 'ping')
-    const fboB = getFBO(chainW, chainH, 'pong')
+    const fboA = fboSys.getFBO(chainW, chainH, 'ping')
+    const fboB = fboSys.getFBO(chainW, chainH, 'pong')
     const layerOrtho = mat4Ortho(-padPx, fboW + padPx, -padPx, fboH + padPx, -10000, 10000)
     if (isPuppet) {
       // puppet 的效果链在贴图空间：这里走和普通图片层完全相同的 copy pass，
@@ -5436,7 +2549,7 @@ export function createRenderer(canvas, opts = {}) {
       const baseUni = baseProg === copyLitProg ? copyLitUni : copyUni
       gl.useProgram(baseProg)
       if (baseProg === copyLitProg) {
-        bindLitUniforms(litBaseLocalToWorld(layerWorldModelMatrix(layer, cam), fboW, fboH), layer)
+        lightCtrl.bindLitUniforms(litBaseLocalToWorld(camCtrl.layerWorldModelMatrix(layer, cam), fboW, fboH), layer, sceneAmbient, hdrActive)
       }
       gl.uniform1i(baseUni.tex, 0)
       // [we-scene patch] 图层材质 shader（_layerMaterial，如 workshop tint）自己吃
@@ -5448,7 +2561,7 @@ export function createRenderer(canvas, opts = {}) {
         : color4
       gl.uniform4f(baseUni.color, copyColor[0], copyColor[1], copyColor[2], copyColor[3])
       // 序列帧：只采样当前帧那一格（非序列帧层为整图直通）
-      setFrameBasis(baseUni, spriteFrameBasis(layer, texObj, time))
+      setFrameBasis(baseUni, camCtrl.spriteFrameBasis(layer, texObj, time))
       // 层 FBO 初始 copy 是纯直通：写进 FBO 的就是纹理原样，不做 Screen/Multiply
       // 预处理。那些只在最终合成到画布时才用，留在 compositeLayer 里设置。
       if (baseUni.blendPrep !== null && baseUni.blendPrep !== undefined) {
@@ -5486,7 +2599,7 @@ export function createRenderer(canvas, opts = {}) {
           // 同名 `_rt_FullCompoBuffer1` 若走全局缓存会串历史，第二趟读到半块白。
           const tag = f.unique ? layer.id + ':' + f.name : f.name
           // FBO 像素格式（fluidsimulation 需要浮点速度/压力场；缺省 rgba8888）。
-          effectFBOs.set(f.name, getFBO(ew, eh, tag, f.format))
+          effectFBOs.set(f.name, fboSys.getFBO(ew, eh, tag, f.format))
         }
       }
       const passes = eff.materialPasses || []
@@ -5662,7 +2775,7 @@ export function createRenderer(canvas, opts = {}) {
       if (!mp.shader) continue
       let progEntry
       try {
-        progEntry = await getEffectProgram(mp.shader, combos, mergedTex)
+        progEntry = await matRuntime.getEffectProgram(mp.shader, combos, mergedTex)
       } catch (e) {
         const msg = (e && e.message) || String(e)
         // 已缓存的失败每帧每层都会再进这里；只在首次编译失败时打日志，避免刷屏拖垮 FPS 观感。
@@ -5767,7 +2880,7 @@ export function createRenderer(canvas, opts = {}) {
         let paintDefault = null
         if (ti !== 0 && (name === null || name === undefined || name === '') && progEntry.samplerPaintDefaults) {
           const pc = progEntry.samplerPaintDefaults.get(ti)
-          if (pc) paintDefault = getPaintDefaultEntry(pc)
+          if (pc) paintDefault = matRuntime.getPaintDefaultEntry(pc)
         }
         if (ti === 0 && (name === null || name === undefined || name === '')) {
           entry = passInput
@@ -5843,7 +2956,7 @@ export function createRenderer(canvas, opts = {}) {
       // 映射不走这层矩形基准，此处不覆盖（语料暂无 backgroundTexture×puppet）。
       let effectScreenMVP = null
       if (uni.get('g_EffectModelViewProjectionMatrix')) {
-        const base = layerModelMatrix(layer, cam)
+        const base = camCtrl.layerModelMatrix(layer, cam)
         let em = mat4Scale(base.m, base.w, base.h, 1)
         // [issue #22] 像素 quad 换成 y 向上（passQuadYUp + ortho(0,w,h,0)）后，
         // pass 像素 → 层局部的归一化也必须翻 y：pass y=0 在屏幕**下**方 → 局部 +0.5，
@@ -5903,11 +3016,11 @@ export function createRenderer(canvas, opts = {}) {
           }
         }
       }
-      ensureConstAnimRecs(constMerged, constCacheKey, time)
-      bindConstants(
+      matRuntime.ensureConstAnimRecs(constMerged, constCacheKey, time)
+      matRuntime.bindConstants(
         uni,
-        animatedConstants(
-          scriptedConstants(
+        matRuntime.animatedConstants(
+          matRuntime.scriptedConstants(
             constMerged,
             constCacheKey,
             time,
@@ -5953,7 +3066,7 @@ export function createRenderer(canvas, opts = {}) {
     // 在腿上、蒙版已按层矩形生效），现在才让网格采样它做形变。走的仍是无效果那条
     // drawPuppetDirect 路径，只是把采样源换成链尾 FBO。
     if (isPuppet) {
-      drawPuppetDirect(layer, cam, viewProj, width, height, time, curInput.tex)
+      meshDrawer.drawPuppetDirect(layer, cam, viewProj, width, height, time, curInput.tex)
       return
     }
     // 合成。容器效果画布按上面的判定选择混合方式（见 compositeLayer 注释）
@@ -5971,22 +3084,22 @@ export function createRenderer(canvas, opts = {}) {
   return {
     gl,
     async render(...args) {
-      try { await renderScene(...args) } finally { fsrTarget = null; fsrMipBias = 0 }
+      try { await renderScene(...args) } finally { fsrCtrl.clearTarget(); fsrCtrl.setMipBias(0) }
     },
     /**
      * 按实际完成的绘制报告状态，包含关闭时的回退原因。
      * @returns {{mode: 'off'|'fsr31-quality'|'fsr31-balanced'|'fsr31-performance', reason?: string, inputWidth?: number, inputHeight?: number, outputWidth?: number, outputHeight?: number}}
      */
     getUpscalingState: function () {
-      return { ...fsrState }
+      return fsrCtrl.getState()
     },
     /** 上下文是否已丢失（或浏览器已判死）。宿主据此决定重挂载；见 onContextLost 的说明。 */
     contextLost: function () {
       return contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())
     },
-    getFBO,
-    getEffectProgram,
-    progCache,
+    getFBO: fboSys.getFBO,
+    getEffectProgram: matRuntime.getEffectProgram,
+    progCache: matRuntime.progCache,
     shaderResolver,
     whiteTex,
     /**
@@ -6021,17 +3134,7 @@ export function createRenderer(canvas, opts = {}) {
     },
     // 场景切换时清空 shader 相关缓存（避免复用上一个场景的 shader 源/程序）
     resetShaderCaches: function () {
-      // 清 Map 的同时**真的删掉** GL program：原来只 clear Map，程序对象留在上下文里
-      // 直到 GC 或上下文回收（docs/ENGINE-REVIEW-2026-10.md §3.1）。
-      for (const p of progCache.values()) {
-        if (p) {
-          gl.deleteProgram(p)
-          glReg.release(p)
-        }
-      }
-      progCache.clear()
-      includeCache.clear()
-      if (shaderSrcCache) shaderSrcCache.clear()
+      matRuntime.resetShaderCaches()
     },
     // 运行时切换效果降采样系数（性能档位：0=全质量，1=效果链 ≤ 屏幕尺寸）
     setFboCapFactor: function (v) {
@@ -6041,6 +3144,12 @@ export function createRenderer(canvas, opts = {}) {
     // 非法值按 off 处理；MSAA 目标在下一帧 renderScene 开头按新档位重建。
     setAntiAliasing: function (mode) {
       aaMode = (mode === 'fxaa' || mode === 'msaa2' || mode === 'msaa4') ? mode : 'off'
+    },
+    setShadowQuality: function (q) {
+      shadowSys.setQuality(q)
+    },
+    shadowStats: function () {
+      return shadowSys.getStats()
     },
     // [we-scene patch] 后处理总开关热切换（false = 效果链直通 + 跳整屏后期层 + 关 Bloom）
     setEffectsEnabled: function (on) {
@@ -6054,7 +3163,7 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] 「当前已绘制内容」纹理捕获（REFRACT 粒子注入用）。
     // 内部带 MSAA blit 分支；MSAA 关时 = 原 copyTexImage2D 画布回读。
     captureSceneTexture: function (w, h) {
-      return captureBackdrop(w, h)
+      return fboSys.captureBackdrop(w, h)
     },
     // [we-scene patch] 注入粒子推进+按层渲染回调：
     //   advanceFn() — 每帧推进所有粒子系统（由宿主管理 dt 和 audio）
@@ -6066,19 +3175,14 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] 注入效果常量脚本运行时：
     //   setConstantScriptRuntime(evalObjectScript, { userProperties, audioViews, shared })
     // 不注入时带 {script} 的效果常量退化为初始快照（即改动前的行为）。
-    setConstantScriptRuntime: setConstantScriptRuntime,
+    setConstantScriptRuntime: matRuntime.setConstantScriptRuntime,
     /** 已创建的效果常量沙箱收到 applyUserProperties（惰性缓存，挂载时可能还是空的） */
     applyConstUserProperties: function (changed) {
-      if (!changed) return
-      for (const sb of constScriptCache.values()) {
-        if (sb && typeof sb.applyUserProperties === 'function') {
-          try { sb.applyUserProperties(changed) } catch { /* 单沙箱失败不拖垮热更 */ }
-        }
-      }
+      matRuntime.applyConstUserProperties(changed)
     },
     /** [we-scene patch] 效果常量脚本的加载统计（调试出口） */
     constantScriptStats: function () {
-      return { ...constScriptDiag, cached: constScriptCache.size }
+      return matRuntime.constantScriptStats()
     },
     /** [we-scene patch] 跨层合成的 A/B 开关（调试出口） */
     setCompositeEnabled: function (on) {
@@ -6104,7 +3208,7 @@ export function createRenderer(canvas, opts = {}) {
     // 给脚本 API `IMaterial.getAnimation(name)` 用（见 text.js makeEffectHandle）：
     // 返回渲染侧正在推进的那个控制器，play()/setFrame() 才真的作用到画面。
     getConstantAnimation: function (def) {
-      return def && constAnimByDef.get(def) ? constAnimByDef.get(def) : null
+      return matRuntime.getConstantAnimation(def)
     },
     // [we-scene patch] 注入 puppet 网格绘制回调：fn(layer, mvp, { time })
     // 由宿主用 MDL 渲染器实现；puppet 图层按自身 z 序参与图层循环与效果链。
@@ -6121,23 +3225,7 @@ export function createRenderer(canvas, opts = {}) {
      * 一次通过）。装配期 `await` 一次把所有 include 落进缓存，之后每帧都是缓存命中。
      * 失败仍回落通用网格程序（返回 false），不影响挂载。
      */
-    async prepareMeshMaterial(shader, combos, textures) {
-      if (!shader) return false
-      const key = effectComboKey(shader, combos || {})
-      if (meshMatProgCache.get(key)) return true
-      try {
-        const e = await getEffectProgram(shader, combos || {}, textures || {})
-        meshMatProgCache.set(key, e)
-        return !!e
-      } catch (err) {
-        meshMatProgCache.set(key, null)
-        diag(
-          '模型材质 shader ' + shader + ': 预编译失败（' +
-            String((err && err.message) || err).split('\n')[0].slice(0, 400) + '）【stack: ' + String((err && err.stack) || '').split('\n').slice(1, 4).join(' | ').slice(0, 300) + '】，该模型回落通用网格程序',
-        )
-        return false
-      }
-    },
+    prepareMeshMaterial: meshDrawer.prepareMeshMaterial,
     /**
      * [P1-2] 首帧程序预建（PERF-PLAN P1-2）：贴图就绪后、渲染循环开始前，按渲染循环
      * **同一套合并规则**（combos / 场景覆盖 / oscilloscope 特例 / textureFallbacks 回落）
@@ -6195,7 +3283,7 @@ export function createRenderer(canvas, opts = {}) {
           }
         }
       }
-      await Promise.all(specs.map((s) => getEffectProgram(s.shader, s.combos, s.textures).catch(() => {})))
+      await Promise.all(specs.map((s) => matRuntime.getEffectProgram(s.shader, s.combos, s.textures).catch(() => {})))
      } catch (err) {
       console.warn('[we-scene] 程序预建失败（忽略，首帧按旧路径编译）:', (err && err.message) || err)
      }
@@ -6232,7 +3320,7 @@ export function createRenderer(canvas, opts = {}) {
       const f = lastFrameMats
       if (!f || !layer) return null
       const vp = layer.perspective && f.viewProjPersp ? f.viewProjPersp : f.viewProj
-      return mat4Multiply(vp, puppetModelMatrix(layer, f.cam))
+      return mat4Multiply(vp, camCtrl.puppetModelMatrix(layer, f.cam))
     },
     // 释放 WebGL 上下文（loseContext → 浏览器回收全部纹理/FBO/program/buffer）
     dispose: function () {
@@ -6243,7 +3331,7 @@ export function createRenderer(canvas, opts = {}) {
           canvas.removeEventListener('webglcontextlost', onContextLost)
           canvas.removeEventListener('webglcontextrestored', onContextRestored)
         }
-        disposeFsrResources()
+        fsrCtrl.disposeFsrResources()
         // 再全量释放：**必须在 loseContext() 之前** —— 上下文一旦丢失，后续 delete
         // 全是 no-op，等于没释放。这一步把「靠扩展回收」变成「自己回收 + 扩展兜底」，
         // 扩展不可用时也能确定性归还（docs/ENGINE-REVIEW-2026-10.md §3.1）。

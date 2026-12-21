@@ -31,7 +31,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ROOT, itemDir, createChecker } from "./lib/verify-kit.mjs";
+import { ROOT, itemDir, createChecker, readRendererSources } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker({ echo: true });
 
@@ -236,7 +236,7 @@ const names = (calls) => calls.map((c) => c.name);
 
 // ───────────────── ⑥ 接线：宿主把 isSkybox 传下来 ─────────────────
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   check(/skybox:\s*!!layer\.isSkybox/.test(rsrc),
     "宿主未把 layer.isSkybox 传给绘制 opts（天空盒护栏失效，F49）");
   // 帧首统一清：COLOR|DEPTH 一起清，且**先开写掩码再清**（否则清不动，见 pitfalls 掩码陷阱）
@@ -305,18 +305,18 @@ const names = (calls) => calls.map((c) => c.name);
 // 漏一行 = 规则在实机上从未生效（F49 的天空盒护栏就这么被吞掉的，而只断言两侧源码文本的
 // 判据全绿）。所以这里把断言**钉在回调体内**（setPuppetRenderer 到 "puppet: ${mdlItems.length}"）。
 {
-  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/puppets.ts"), "utf8");
   const cbAt = hostSrc.indexOf("renderer.setPuppetRenderer(");
   const cbEnd = hostSrc.indexOf("puppet: ${mdlItems.length}", cbAt);
   const cb = cbAt >= 0 && cbEnd > cbAt ? hostSrc.slice(cbAt, cbEnd) : "";
   check(cb.length > 0, "找得到 setPuppetRenderer 回调体（F49/F50 接线断言的范围）");
-  check(/meshBlending:\s*\(layer as any\)\.meshBlending \|\| null/.test(cb),
+  check(/meshBlending:\s*(?:\(layer as [^)]+\)|layer)\.meshBlending \|\| null/.test(cb),
     "setPuppetRenderer 回调没有转发 meshBlending：F50 排序在实机上不生效（渲染侧收到 undefined）");
   check(/skybox:\s*!!layer\.isSkybox/.test(cb),
     "setPuppetRenderer 回调没有转发 skybox：F49 天空盒护栏在实机上不生效（曾被漏掉一轮）");
-  check(/\(layer as any\)\.meshBlending = meshBlend/.test(hostSrc),
+  check(/(?:\(layer as [^)]+\)|layer)\.meshBlending = meshBlend/.test(hostSrc),
     "宿主没有把逐网格 blending 挂到图层上（meshBlending 表缺来源）");
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   check(/meshBlending:\s*layer\.meshBlending \|\| null/.test(rsrc),
     "renderer 没把 layer.meshBlending 传进 puppetDrawFn opts（F50 断点之一）");
 }
@@ -343,13 +343,13 @@ const names = (calls) => calls.map((c) => c.name);
 
   const msrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/mdl.js"), "utf8");
   check(/if \(u_fogOn > 0\.5\) fragColor = applySceneFog\(fragColor\);/.test(msrc), "片元着色器在最终颜色上应用场景雾");
-  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/puppets.ts"), "utf8");
   const cbAt = hostSrc.indexOf("renderer.setPuppetRenderer(");
   const cb = cbAt >= 0 ? hostSrc.slice(cbAt, hostSrc.indexOf("puppet: ${mdlItems.length}", cbAt)) : "";
   check(/model:\s*o\.model/.test(cb), "setPuppetRenderer 回调没有转发 model：雾拿不到世界坐标");
   check(/\{\s*\.\.\.sceneFog,\s*eye:\s*o\.eye\s*\}/.test(cb), "setPuppetRenderer 回调没有转发 fog（含眼点）：场景雾在实机上不生效");
   check(/\[s,\s*e - s \|\| 1e-4,\s*ds,\s*de - ds\]/.test(hostSrc), "雾参数换算应为 (start, end-start, startDensity, endDensity-startDensity)");
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   check(/eye:\s*cam && cam\.perspective && cam\.eye \? cam\.eye : null/.test(rsrc), "renderer 没把透视相机眼点传进 puppetDrawFn opts");
 }
 
@@ -364,7 +364,7 @@ const names = (calls) => calls.map((c) => c.name);
 // 判据必须是「显式 enabled」，不是 F40 的 `!== "disabled"`：2D 场景里不声明深度的层很多，
 // 放宽会让它们按无意义的建模残留 z 重排层间遮挡。
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   // 去注释再断言（把新分支注释掉是本仓排查时的常见手法），并检查原文（注释里也有同样的表达式）
   const rc = rsrc.replace(/\/\/[^\n]*/g, "");
   check(/keepZ:\s*!!\(cam && cam\.perspective\) \|\| \(!!layer\.depthMesh && !layer\.isSkybox\)/.test(rc),
@@ -374,8 +374,8 @@ const names = (calls) => calls.map((c) => c.name);
   check(/layer\.depthMesh && !layer\.isSkybox/.test(rc) && /!!layer\.depthMesh && !isSkybox/.test(rc),
     "天空盒兜底没跟上新分支：天空盒包着相机，放它写深度会把全场拒掉（F49 的老问题）");
 
-  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-  const rule = /String\((?:pass0|ppass0)\?\.depthtest \?\? ""\)\.toLowerCase\(\) === "enabled"\) \(layer as any\)\.depthMesh = true;/g;
+  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/puppets.ts"), "utf8");
+  const rule = /String\((?:pass0|ppass0)\?\.depthtest \?\? ""\)\.toLowerCase\(\) === "enabled"\)\s*(?:\(layer as [^)]+\)|layer)\.depthMesh = true;/g;
   const hits = [...hostSrc.matchAll(rule)];
   check(hits.length === 2, `宿主标 layer.depthMesh 的装配分支不是 2 处（实测 ${hits.length}：puppet / model 各要一处）`);
   check(/const pmatEntry = await readAsset\(mdlObj\.materialPath\);/.test(hostSrc) && /const pass0 = material\?\.passes\?\.\[0\]/.test(hostSrc),
@@ -385,7 +385,7 @@ const names = (calls) => calls.map((c) => c.name);
 
   // 变异：去掉 renderer 侧的分支、把宿主判据放宽 —— 对应的判据必须变红（新判据不是空断言）
   check(rc.replace(" || (!!layer.depthMesh && !layer.isSkybox)", "") !== rc, "注入点存在（keepZ 的 depthMesh 分支）");
-  check(hostSrc.replace(rule, "(layer as any).depthMesh = true;") !== hostSrc, "注入点存在（宿主 depthMesh 的显式 enabled 判据）");
+  check(hostSrc.replace(rule, "layer.depthMesh = true;") !== hostSrc, "注入点存在（宿主 depthMesh 的显式 enabled 判据）");
 }
 
 // ───────────────── ⑫ 单子网格模型的法线：也要认 meshes[0]（F52） ─────────────────
@@ -448,7 +448,7 @@ const names = (calls) => calls.map((c) => c.name);
   r.draw(MVP, multi, {}, null);
   check(gl.__log.filter((c) => c.name === "drawElements").length === 2, "未标记时两个子网格都画（标记是唯一开关）");
 
-  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/puppets.ts"), "utf8");
   check(/=== "puppettexturechannels"\) \{\s*meshes\[mi\]\.textureChannelOverlay = true;/.test(hostSrc),
     "宿主没按材质 shader 标 textureChannelOverlay");
   const calls = hostSrc.match(/await markTextureChannelOverlays\(layer, mdlObj\);/g) || [];

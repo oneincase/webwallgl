@@ -13,7 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readdirSync } from "node:fs";
-import { ROOT, LIB, createChecker, dec } from "./lib/verify-kit.mjs";
+import { ROOT, LIB, createChecker, dec, hasLibrary } from "./lib/verify-kit.mjs";
 
 const { check, fail, errors } = createChecker({ echo: true });
 
@@ -178,7 +178,7 @@ const { evalObjectScript } = await import(path.join(ROOT, "renderer/vendor/we-sc
 {
   let scenes = 0, layers = 0, mismatches = 0
   const samples = []
-  for (const d of readdirSync(LIB)) {
+  for (const d of (hasLibrary() ? readdirSync(LIB) : [])) {
     if (!/^\d+$/.test(d)) continue
     let sj, project
     try {
@@ -224,7 +224,7 @@ const { evalObjectScript } = await import(path.join(ROOT, "renderer/vendor/we-sc
 // ---- 3. 3786330502 气泡/黑炮：脚本目标就是 local 坐标（作者语义的直接证据）
 {
   const pkgPath = path.join(LIB, "3786330502", "scene.pkg")
-  if (!fs.existsSync(pkgPath)) {
+  if (!hasLibrary() || !fs.existsSync(pkgPath)) {
     console.log("  - 跳过 3786330502 气泡 local 语义（本机无此壁纸）")
   } else {
     const pkg = parsePkg(new Uint8Array(fs.readFileSync(pkgPath)))
@@ -445,7 +445,7 @@ const { evalObjectScript } = await import(path.join(ROOT, "renderer/vendor/we-sc
   let anims = 0
   let broke = 0
   const samples = []
-  for (const d of readdirSync(LIB)) {
+  for (const d of (hasLibrary() ? readdirSync(LIB) : [])) {
     if (!/^\d+$/.test(d)) continue
     let sj, project
     try {

@@ -68,7 +68,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
 const { parseMDL, computeSkinMatrices } = await imp("renderer/vendor/we-scene/render/mdl.js");
 const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
@@ -76,6 +76,9 @@ const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
 const { puppetAnimMargin, applyColorBlendCPU, layerWantsPreserveBackdrop, layerWantsComposeBackdrop, collectGroupDescendantIds, layerCompositeBlendMode } = await imp("renderer/vendor/we-scene/render/renderer.js");
 
 const { check, errors } = createChecker();
+const checkCorpus = (cond, msg) => {
+  if (hasLibrary()) check(cond, msg);
+};
 const readJson = (pkg, name) => {
   try { const e = getEntry(pkg, name); return e ? JSON.parse(dec.decode(e)) : null; }
   catch (e) { return null; }
@@ -103,16 +106,20 @@ const skipMissing = (id) => {
 };
 
 const wallpapers = [];
-for (const id of fs.readdirSync(LIB)) {
-  const p = join(LIB, id, "scene.pkg");
-  if (!fs.existsSync(p)) continue;
-  try {
-    const pkg = parsePkg(new Uint8Array(fs.readFileSync(p)));
-    const scene = JSON.parse(dec.decode(getEntry(pkg, "scene.json")));
-    wallpapers.push({ id, pkg, scene });
-  } catch (e) { /* 非法包跳过 */ }
+if (!hasLibrary()) {
+  skipCorpus("verify-groups 全库壁纸扫描");
+} else {
+  for (const id of fs.readdirSync(LIB)) {
+    const p = join(LIB, id, "scene.pkg");
+    if (!fs.existsSync(p)) continue;
+    try {
+      const pkg = parsePkg(new Uint8Array(fs.readFileSync(p)));
+      const scene = JSON.parse(dec.decode(getEntry(pkg, "scene.json")));
+      wallpapers.push({ id, pkg, scene });
+    } catch (e) { /* 非法包跳过 */ }
+  }
 }
-check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
+checkCorpus(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 
 // ---------- A. puppet 网格包围盒 ----------
 {
@@ -149,8 +156,8 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     console.log(`   ${(w.keep * 100).toFixed(1)}%  ${w.id} ${JSON.stringify(w.name)} eff=${w.nEff}`);
   }
   // 这批样本是本次修复的依据；若归零说明 parseMDL.bounds 失效或库变了
-  check(total >= 100, `puppet 样本数异常: ${total}（预期 ≥100）`);
-  check(clippedWithEffects >= 40, `「网格越界且有效果」样本异常偏低: ${clippedWithEffects}（预期 ≥40）`);
+  checkCorpus(total >= 100, `puppet 样本数异常: ${total}（预期 ≥100）`);
+  checkCorpus(clippedWithEffects >= 40, `「网格越界且有效果」样本异常偏低: ${clippedWithEffects}（预期 ≥40）`);
 
   // A2. 判定「效果链该在贴图空间」的那条硬证据：3148125112 的丝袜贴图与光腿贴图
   // 在**未形变的贴图空间**逐像素对齐。若某天这个比例掉下来，说明素材约定变了，
@@ -198,7 +205,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       errors.push("3264246690「1拆分」puppet 解析失败");
     }
   } else {
-    errors.push("壁纸库缺少样本 3264246690");
+    checkCorpus(false, "壁纸库缺少样本 3264246690");
   }
 }
 
@@ -224,7 +231,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   }
   console.log(`【B. 组渲染目标】带子层且有可见效果的容器 ${nContainer} 个 / ${byWp.size} 个壁纸`);
   for (const s of samples.slice(0, 4)) console.log(`   ${s.id} ${JSON.stringify(s.name)} kids=${s.kids} eff=${s.effs}`);
-  check(nContainer >= 12, `组渲染目标容器数异常偏低: ${nContainer}（预期 ≥12）`);
+  checkCorpus(nContainer >= 12, `组渲染目标容器数异常偏低: ${nContainer}（预期 ≥12）`);
 
   // parse 必须给出 childIds，渲染器才能按容器聚起子层
   const t = wallpapers.find((w) => w.id === "3264246690");
@@ -282,8 +289,8 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 
 // ---------- C. 实现必须真的接线 ----------
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
-  const hostSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const rsrc = readRendererSources();
+  const hostSrc = readSceneSources({ includeEditorControls: false });
 
   // A 的接线：puppet 的效果链跑在**贴图空间**，网格形变留到链尾
   //
@@ -298,7 +305,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     "drawPuppetToFBO 又回来了：puppet 的效果链必须跑在贴图空间，不能先把网格渲进 FBO");
   check(/function drawPuppetDirect\([^)]*overrideTex/.test(rsrc),
     "drawPuppetDirect 未接收 overrideTex（网格采样不到效果链输出，丝袜切换失效）");
-  check(/drawPuppetDirect\(layer, cam, viewProj, width, height, time, curInput\.tex\)/.test(rsrc),
+  check(/(?:meshDrawer\.)?drawPuppetDirect\(layer, cam, viewProj, width, height, time, curInput\.tex\)/.test(rsrc),
     "效果链末尾未把 curInput.tex 交给 drawPuppetDirect（puppet 会被当平面 quad 贴回去）");
 
   // puppet 的 copy pass 必须先失效 quad 缓存：MDL 渲染器换过 VAO/VBO，
@@ -424,7 +431,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     // F32 shader-blend 的底图不得与当前渲染目标同一张纹理（HDR 下 captureBackdrop
     // 返回的就是场景纹理）：采样同时是渲染目标 = 反馈环，drawArrays 被丢弃，
     // razer_bedroom 的 6 个 cbm=11/12 图层（neon glow / hue-bulb / wave）整批不出现。
-    check(/const backdrop = backdropForDraw\(width, height\)/.test(rsrc),
+    check(/const backdrop = (?:fboSys\.)?backdropForDraw\(width, height\)/.test(rsrc),
       "shader-blend 路径未走 backdropForDraw（HDR 下会采样当前渲染目标，反馈环丢绘制）");
     check(/function backdropForDraw\(/.test(rsrc) && /blitFramebuffer/.test(rsrc.slice(rsrc.indexOf("function backdropForDraw("), rsrc.indexOf("function backdropForDraw(") + 900)),
       "backdropForDraw 未把 HDR 场景纹理 blit 到独立 FBO 再采样（反馈环未解）");
@@ -516,9 +523,9 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   for (const s of samples) {
     console.log(`   ${s.ok ? "✓" : "✗"} ${s.id} ${s.name} mip=${s.mipCount} ${s.mw}x${s.mh} (头部 ${s.texW}x${s.texH})`);
   }
-  check(nTex > 1500, `.tex 样本过少: ${nTex}`);
+  checkCorpus(nTex > 1500, `.tex 样本过少: ${nTex}`);
   // 精确数随语料漂移（2026-10 库换血后 3 张），只要求布局断言还有样本可验
-  check(nV4 >= 1, `带 V4 扩展块的贴图样本为 0，下面的布局断言失去意义`);
+  checkCorpus(nV4 >= 1, `带 V4 扩展块的贴图样本为 0，下面的布局断言失去意义`);
   check(layoutBad === 0, `${layoutBad} 张按 V4 布局解析后 mipCount/尺寸与头部不符`);
 
   // 端到端：这 4 张必须真的能解出与头部一致的图像，而不是 1x0
@@ -590,10 +597,10 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   console.log(`【E. passthrough】${nPass} 处 / ${wps.size} 个壁纸，其中容器 ${nCtr}、空容器+效果 ${nEmptyEff}`);
   console.log(`   几何：z 旋转 ${nRot}、负缩放 ${nNegScale}（故必须逐角投影而非轴对齐回读）`);
   console.log(`   TRANSPARENCY=PRESERVE（连 alpha 都不含形状，最致命）：${[...preserve].sort().join(", ")}`);
-  check(nPass >= 100, `passthrough 样本异常偏低: ${nPass}（预期 ≥100）`);
+  checkCorpus(nPass >= 100, `passthrough 样本异常偏低: ${nPass}（预期 ≥100）`);
   check(nCtr === nPass, `passthrough 应全部是容器，实际 ${nCtr}/${nPass}`);
-  check(nEmptyEff >= 110, `「空容器 + 效果」样本异常偏低: ${nEmptyEff}（预期 ≥110）`);
-  check(nRot >= 50 && nNegScale >= 50,
+  checkCorpus(nEmptyEff >= 110, `「空容器 + 效果」样本异常偏低: ${nEmptyEff}（预期 ≥110）`);
+  checkCorpus(nRot >= 50 && nNegScale >= 50,
     `带旋转/负缩放的 passthrough 层过少（${nRot}/${nNegScale}）—— 逐角投影的必要性依据没了`);
   for (const id of ["3789131791", "3789630124", "3790302364"]) {
     if (!wallpapers.some((w) => w.id === id)) { skipMissing(id); continue; }
@@ -605,7 +612,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   check(/passthrough:\s*!!\(o\.config/.test(psrc), "parse.js 未产出 passthrough 字段");
 
   // 渲染端接线
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   check(/function drawBackdropToFBO/.test(rsrc),
     "renderer.js 未实现 drawBackdropToFBO（passthrough 层仍拿到空画布）");
   check(/usePassthrough/.test(rsrc), "renderLayer 未按 passthrough 分流 copy pass");
@@ -668,8 +675,8 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     }
   }
   console.log(`【E2. 空组合层无 passthrough 旗标】${nEmptyNoFlag} 处 / ${emptyNoFlagIds.size} 个壁纸（应走 compose backdrop）`);
-  check(nEmptyNoFlag >= 20, `空组合层无旗标样本异常偏低: ${nEmptyNoFlag}（预期 ≥20）`);
-  check(emptyNoFlagIds.has("3798926489"), "3798926489 应在「空组合层无旗标」集合里");
+  checkCorpus(nEmptyNoFlag >= 20, `空组合层无旗标样本异常偏低: ${nEmptyNoFlag}（预期 ≥20）`);
+  checkCorpus(emptyNoFlagIds.has("3798926489"), "3798926489 应在「空组合层无旗标」集合里");
   const wpGlitch = wallpapers.find((w) => w.id === "3798926489");
   if (wpGlitch) {
     const parsed = parseScene(wpGlitch.scene, {});
@@ -683,7 +690,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
         `${L.name}#${L.id} 应走 compose backdrop（空画布会盖住故障背景）`);
     }
   } else {
-    check(false, "库里应有 3798926489（GlitchGirl 空组合层回读样本）");
+    checkCorpus(false, "库里应有 3798926489（GlitchGirl 空组合层回读样本）");
   }
 
   // E3. 作者显式关掉「复制背景」的空组合层**不能**回读身后画面。
@@ -717,7 +724,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     }
     check(compose.some((L) => L.id === 393), "3351179520 的 393（环文字层）应在 copybackground:false 集合里");
   } else {
-    check(false, "库里应有 3351179520（媒体识别组合层 copybackground:false 样本）");
+    checkCorpus(false, "库里应有 3351179520（媒体识别组合层 copybackground:false 样本）");
   }
 }
 
@@ -754,9 +761,9 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   console.log(`【F. composelayer ≠ solidlayer】${ctrTotal} 个 composelayer，其中带 solid 残留 ${ctrSolid} 个`);
   console.log(`   其中「空容器 + 效果」（会被喂纯白底而糊掉）：${ctrSolidEff} 个 / ${wps.size} 个壁纸`);
   console.log(`   对照：真正的 solidlayer 带 solid 的有 ${solidLayerSolid} 个（这些必须保持 solid）`);
-  check(ctrSolid >= 10, `带 solid 残留的 composelayer 样本异常偏低: ${ctrSolid}（预期 ≥10）`);
-  check(ctrSolidEff >= 10, `「solid composelayer + 效果」样本异常偏低: ${ctrSolidEff}（预期 ≥10）`);
-  check(solidLayerSolid >= 20, `真 solidlayer 样本异常偏低: ${solidLayerSolid}（对照组失效）`);
+  checkCorpus(ctrSolid >= 10, `带 solid 残留的 composelayer 样本异常偏低: ${ctrSolid}（预期 ≥10）`);
+  checkCorpus(ctrSolidEff >= 10, `「solid composelayer + 效果」样本异常偏低: ${ctrSolidEff}（预期 ≥10）`);
+  checkCorpus(solidLayerSolid >= 20, `真 solidlayer 样本异常偏低: ${solidLayerSolid}（对照组失效）`);
 
   // 端到端：这些容器解析后必须 solid=false，而 solidlayer 必须仍是 solid=true
   const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
@@ -796,7 +803,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       if (L.solid) parsedSolidOk++;
     }
   }
-  check(parsedSolidlayer >= 40, `solidlayer 样本异常偏低: ${parsedSolidlayer}`);
+  checkCorpus(parsedSolidlayer >= 40, `solidlayer 样本异常偏低: ${parsedSolidlayer}`);
   check(parsedSolidOk === parsedSolidlayer,
     `所有 solidlayer 解析后必须 solid=true（缺旗标也会被当成透明层），${parsedSolidOk}/${parsedSolidlayer}`);
 
@@ -828,7 +835,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   check(probeSkip.solid === false, "applySolidFromModel 不得把 composelayer 写成 solid");
   applySolidFromModel(probe, { solidlayer: false });
   check(probe.solid === true, "applySolidFromModel 不得在 solidlayer≠true 时清掉已有 solid");
-  const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const msrc = readSceneSources({ includeEditorControls: false });
   check(/applySolidFromModel\s*\(\s*layer\s*,\s*model\s*\)/.test(msrc),
     "scene-mount 加载模型后必须调用 applySolidFromModel（parseScene 看不到实例模型）");
   check(/BUILTIN_MATERIALS\s*\[\s*["']materials\/util\/solidlayer\.json["']\s*\]/.test(msrc),
@@ -870,8 +877,8 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       if (vis) instVis++;
     }
   }
-  check(instLayers >= 40, `solid_instance 样本异常偏低: ${instLayers}（预期 ≥40）`);
-  check(instWp.size >= 10, `带实例纯色层的壁纸过少: ${instWp.size}`);
+  checkCorpus(instLayers >= 40, `solid_instance 样本异常偏低: ${instLayers}（预期 ≥40）`);
+  checkCorpus(instWp.size >= 10, `带实例纯色层的壁纸过少: ${instWp.size}`);
   console.log(`   实例 solidlayer 模型：${instLayers} 层 / ${instWp.size} 张（可见 ${instVis}）`);
 
   const cat = wallpapers.find((w) => w.id === "3444535389");
@@ -915,7 +922,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       const cc = scene.general?.clearcolor;
       if (cc && typeof cc === "object" && cc.user) wrappedCc++;
     }
-    check(wrappedCc >= 1, `库中应有 clearcolor 用户属性包装样本，实得 ${wrappedCc}`);
+    checkCorpus(wrappedCc >= 1, `库中应有 clearcolor 用户属性包装样本，实得 ${wrappedCc}`);
     console.log(`   clearcolor 包装 ${wrappedCc} 张；parseVec3Local 橘色=${orange.map((n) => n.toFixed(3))}`);
   }
 }
@@ -962,9 +969,9 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     }
   }
   console.log("   MDL 版本分布：" + [...byVer].map(([k, v]) => `${k}×${v}`).join(" "));
-  check(v13bad.length === 0, `MDLV0013 解析失败或不自洽：\n      ${v13bad.join("\n      ")}`);
-  check(v13ok >= 14, `MDLV0013 自洽样本过少: ${v13ok}（应 ≥14；lenOff 必须有 4 这一档）`);
-  check(withAnimBound > 100, `animBound 缺失：仅 ${withAnimBound} 个 MDL 带该字段`);
+  checkCorpus(v13bad.length === 0, `MDLV0013 解析失败或不自洽：\n      ${v13bad.join("\n      ")}`);
+  checkCorpus(v13ok >= 14, `MDLV0013 自洽样本过少: ${v13ok}（应 ≥14；lenOff 必须有 4 这一档）`);
+  checkCorpus(withAnimBound > 100, `animBound 缺失：仅 ${withAnimBound} 个 MDL 带该字段`);
   console.log(`   MDLV0013 ${v13ok} 个全部自洽（权重和=1 / UV∈[0,1]）`);
 
   // G2. 2477602742 三节火车：静态判定会把它们裁掉，动画位移必须把它们救回来
@@ -1015,7 +1022,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     check(staticCulled >= 2,
       `应至少有 2 节火车在静态判定下被裁（实际 ${staticCulled}），否则这个用例护不住回归`);
   } else {
-    errors.push("壁纸库缺少样本 2477602742");
+    checkCorpus(false, "壁纸库缺少样本 2477602742");
   }
 
   // G3. 3797270925：新版 MDLV0023 84B puppet 顶点（骨骼槽前多 4B，后续属性整体后移）。
@@ -1217,7 +1224,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     const rin = wallpapers.find((w) => w.id === "3238423642");
     const L = rin ? parseScene(rin.scene).layers.find((l) => l.name === "katanabody" && l.visible === true) : null;
     const mjs = L && L.image && readJson(rin.pkg, L.image);
-    check(!!(L && mjs && mjs.puppet), "3238423642 缺少可见 katanabody puppet 图层");
+    checkCorpus(!!(L && mjs && mjs.puppet), "3238423642 缺少可见 katanabody puppet 图层");
     if (L && mjs && mjs.puppet) {
       let m;
       try {
@@ -1292,7 +1299,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 
   // G4. 接线：isLayerOffscreen 必须真的用上 puppetAnimMargin（G2 直接调的是导出函数，
   // 这里补一刀确保它确实接进了裁剪判据，而不是只导出没人用）
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   // 余量已下沉：isLayerOffscreen → layerCullBounds → layerCullBoundsOf → puppetAnimMargin
   const cullChain = ["isLayerOffscreen", "layerCullBounds", "layerCullBoundsOf"].map((n) => fnBody(rsrc, n));
   const chainLinked = /layerCullBounds\s*\(/.test(cullChain[0]) && /layerCullBoundsOf\s*\(/.test(cullChain[1]);
@@ -1394,7 +1401,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     check(/c\.rgb\s*\*=\s*c\.a/.test(src), `${name} 的 prep=1 必须是 rgb *= a`);
   }
   // setColorBlend / compositeLayer 是闭包内逻辑，仍在 renderer.js
-  const rsrcRenderer = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrcRenderer = readRendererSources();
   const scb = rsrcRenderer.slice(rsrcRenderer.indexOf("function setColorBlend"), rsrcRenderer.indexOf("function setColorBlend") + 900);
   check(/colorBlendPlan\s*\(/.test(scb), "setColorBlend 必须走 colorBlendPlan（保证与 CPU 参考同源）");
   check(/blendPrep\s*=\s*prep/.test(scb), "setColorBlend 必须把 prep 记下来供合成时写入 uniform");
@@ -1427,8 +1434,8 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
     }
     check(/layerCompositeBlendMode\(layer\.colorBlendMode, layer\.materialBlending\)/.test(cl),
       "compositeLayer 必须经 layerCompositeBlendMode 选择混合（additive 材质回退才生效）");
-    const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-    check(/layer as any\)\.materialBlending = typeof pass\?\.blending/.test(mount),
+    const mount = readSceneSources({ includeEditorControls: false });
+    check(/(?:\(layer as [^)]+\)|layer)\.materialBlending = typeof pass\?\.blending/.test(mount),
       "scene-mount 挂载时必须把基色材质 blending 写到 layer.materialBlending");
   }
 
@@ -1470,7 +1477,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       }
     }
   }
-  check(hit.size >= 3, `裸名效果 FBO 的壁纸只有 ${hit.size} 个，用例样本不足`);
+  checkCorpus(hit.size >= 3, `裸名效果 FBO 的壁纸只有 ${hit.size} 个，用例样本不足`);
   console.log(`   裸名效果 FBO：${bare} 个 / ${hit.size} 个壁纸（${[...hit].slice(0, 8).join(", ")}）`);
 }
 
@@ -1532,11 +1539,17 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       }
     }
   }
-  check(models > 50, `puppet 样本过少: ${models}`);
-  const pct = (arr, q) => { const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length * q)]; };
+  checkCorpus(models > 50, `puppet 样本过少: ${models}`);
+  const pct = (arr, q) => {
+    if (!arr.length) return 0;
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length * q)] ?? 0;
+  };
   console.log(`\n[I] MDLA 关键帧槽位 = [T(3), 欧拉角(3), 缩放(3)]`);
-  console.log(`   ${models} 个 puppet / ${errAngle.length} 根骨：欧拉角解释胜出 ${winAngle}，四元数解释胜出 ${winQuat}（多为 rz≈0 的平凡骨）`);
-  console.log(`   全量 frame0 复原误差 p99：欧拉角=${pct(errAngle, 0.99).toFixed(4)} 四元数=${pct(errQuat, 0.99).toFixed(4)}`);
+  if (hasLibrary() && models > 0) {
+    console.log(`   ${models} 个 puppet / ${errAngle.length} 根骨：欧拉角解释胜出 ${winAngle}，四元数解释胜出 ${winQuat}（多为 rz≈0 的平凡骨）`);
+    console.log(`   全量 frame0 复原误差 p99：欧拉角=${pct(errAngle, 0.99).toFixed(4)} 四元数=${pct(errQuat, 0.99).toFixed(4)}`);
+  }
 
   // I1. 在旋转不为零的骨（|rz| > 0.2 rad）上，欧拉角解释必须全部更贴合绑定矩阵。
   //     |rz| 很小的时候两边都在零附近，浮点误差会导致随机胜负，无统计意义
@@ -1581,25 +1594,27 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       }
     }
   }
-  check(bigAngle >= 50 && angleWins > 0 && quatWins === 0,
+  checkCorpus(bigAngle >= 50 && angleWins > 0 && quatWins === 0,
     `大角度骨 ${bigAngle} 根，欧拉角胜 ${angleWins}、四元数胜 ${quatWins}；` +
     `按预期欧拉角解释应在所有大角度骨上都更优`);
-  console.log(`   大角度骨（|rz|>${MIN_ROT}）：${bigAngle} 根，欧拉角胜 ${angleWins}，四元数胜 ${quatWins}（应为 0）`);
-  console.log(`   大角度子集误差 p99：欧拉角=${pct(errBigA, 0.99).toFixed(4)} 四元数=${pct(errBigQ, 0.99).toFixed(4)}`);
+  if (hasLibrary() && slot[3].tot > 0) {
+    console.log(`   大角度骨（|rz|>${MIN_ROT}）：${bigAngle} 根，欧拉角胜 ${angleWins}，四元数胜 ${quatWins}（应为 0）`);
+    console.log(`   大角度子集误差 p99：欧拉角=${pct(errBigA, 0.99).toFixed(4)} 四元数=${pct(errBigQ, 0.99).toFixed(4)}`);
 
-  // I2. 逐槽分布自洽：rx/ry 恒 0（2D）、缩放槽大量恰为 1、rz 取值域远超 ±1
-  const r0 = slot[3].n0 / slot[3].tot, r1 = slot[4].n0 / slot[4].tot;
-  check(r0 > 0.95 && r1 > 0.95,
-    `k[3]/k[4] 不是「2D 场景恒 0 的 rx/ry」：为 0 的占比 ${(r0 * 100).toFixed(1)}% / ${(r1 * 100).toFixed(1)}%`);
-  for (const j of [6, 7, 8]) {
-    const f = slot[j].n1 / slot[j].tot;
-    check(f > 0.9, `k[${j}] 不像缩放槽：恰为 1 的占比只有 ${(f * 100).toFixed(1)}%`);
+    // I2. 逐槽分布自洽：rx/ry 恒 0（2D）、缩放槽大量恰为 1、rz 取值域远超 ±1
+    const r0 = slot[3].n0 / slot[3].tot, r1 = slot[4].n0 / slot[4].tot;
+    checkCorpus(r0 > 0.95 && r1 > 0.95,
+      `k[3]/k[4] 不是「2D 场景恒 0 的 rx/ry」：为 0 的占比 ${(r0 * 100).toFixed(1)}% / ${(r1 * 100).toFixed(1)}%`);
+    for (const j of [6, 7, 8]) {
+      const f = slot[j].n1 / slot[j].tot;
+      checkCorpus(f > 0.9, `k[${j}] 不像缩放槽：恰为 1 的占比只有 ${(f * 100).toFixed(1)}%`);
+    }
+    // rz 超出 ±1 → 它本就不可能是单位四元数的分量，这是最直接的证伪
+    checkCorpus(slot[5].min < -1 || slot[5].max > 1,
+      `k[5] 取值域 [${slot[5].min.toFixed(3)}, ${slot[5].max.toFixed(3)}] 没超出 ±1，无法据此否定四元数解释`);
+    console.log(`   k[3] rx 为0=${(r0 * 100).toFixed(1)}%  k[4] ry 为0=${(r1 * 100).toFixed(1)}%  k[5] rz 域=[${slot[5].min.toFixed(2)}, ${slot[5].max.toFixed(2)}]（超 ±1 ⇒ 非四元数分量）`);
+    console.log(`   k[6] sx 为1=${(slot[6].n1 / slot[6].tot * 100).toFixed(1)}%  k[7] sy 为1=${(slot[7].n1 / slot[7].tot * 100).toFixed(1)}%  k[8] sz 为1=${(slot[8].n1 / slot[8].tot * 100).toFixed(1)}%`);
   }
-  // rz 超出 ±1 → 它本就不可能是单位四元数的分量，这是最直接的证伪
-  check(slot[5].min < -1 || slot[5].max > 1,
-    `k[5] 取值域 [${slot[5].min.toFixed(3)}, ${slot[5].max.toFixed(3)}] 没超出 ±1，无法据此否定四元数解释`);
-  console.log(`   k[3] rx 为0=${(r0 * 100).toFixed(1)}%  k[4] ry 为0=${(r1 * 100).toFixed(1)}%  k[5] rz 域=[${slot[5].min.toFixed(2)}, ${slot[5].max.toFixed(2)}]（超 ±1 ⇒ 非四元数分量）`);
-  console.log(`   k[6] sx 为1=${(slot[6].n1 / slot[6].tot * 100).toFixed(1)}%  k[7] sy 为1=${(slot[7].n1 / slot[7].tot * 100).toFixed(1)}%  k[8] sz 为1=${(slot[8].n1 / slot[8].tot * 100).toFixed(1)}%`);
 
   // I3. mirror 模式必须有独立分支：否则 t 超过一个周期就冻结在末帧
   // sampleTrackTRS 已拆至 mdl-skin.js（enginering/modularization），文本断言随函数走
@@ -1702,7 +1717,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   }
   const flipPer10k = triSum ? (flipSum / triSum) * 1e4 : 0;
   console.log(`   蒙皮三角形法向翻转：${flipSum} / ${triSum}（${flipPer10k.toFixed(2)}/万；参考：绑定姿势串了 ≈15/万）`);
-  check(flipPer10k < 6,
+  checkCorpus(flipPer10k < 6,
     `蒙皮三角形法向翻转 ${flipPer10k.toFixed(2)}/万（≥6）—— invBindWorld 与 bindTRS 可能用了不同的绑定姿势`);
 
   // I5. 图集散件必须按 frame0 拼回脸上；层全关必须回到绑定姿势（3233141951）
@@ -1787,7 +1802,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       check(layerWantsPreserveBackdrop(L),
         `${L.name} TRANSPARENCY=0 应走 preserve 背景（空画布 scene.a=0 时音条不可见）`);
     }
-    const rsrc323 = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc323 = readRendererSources();
     check(/passthrough[\s\S]{0,80}layerWantsPreserveBackdrop\s*\(\s*layer\s*\)/.test(rsrc323),
       "usePassthrough 必须并上 layerWantsPreserveBackdrop（剑音条没打 passthrough 旗标）");
 
@@ -1847,7 +1862,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
         "这个值一旦收敛成常数，说明有人把 cropoffset 当位置补偿加进了 origin");
       // 接线禁令：scene-mount 不得把 cropoffset 加进 origin（2477602742 地面层
       // crop.y=−358 会撕出 clearcolor 灰带）。I5c 数值判据只覆盖 3233141951 语料。
-      const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+      const mountSrc = readSceneSources({ includeEditorControls: false });
       check(!/origin\[\s*[01]\s*\]\s*\+=\s*.*cropoffset/.test(mountSrc),
         "scene-mount 不得 origin += cropoffset（2477602742 回归；CASEBOOK 2341）");
     }
@@ -1870,7 +1885,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 // 这一段守三件事：解析面（引用能对上真实对象）、接线面（渲染器真的按层查表）、
 // 空 composelayer 源必须在主循环 z 序回读而不能预渲染全透明 / 回退白三角自身。
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
 
   // --- 接线：必须按层号查预渲染表，不能再回退成 inputFBO ---
   check(/function renderCompositeSources/.test(rsrc),
@@ -2083,7 +2098,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       `（源层带模型 ${srcWithModel}，空 composelayer ${srcCompose}，自引用 ${refSelf}，` +
       `copybackground 源 ${srcCopyBg}${srcCopyBg ? "：" + copyBgDetail.slice(0, 4).join(", ") : ""}）`,
     );
-    check(srcCopyBg > 0,
+    checkCorpus(srcCopyBg > 0,
       "库里应存在 copybackground 合成源（2464842912 Beam 流光盘带；为 0 说明扫描漏了）");
     if (srcCompose > 0) {
       console.log(
@@ -2166,7 +2181,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 // models/util/fullscreenlayer.json 而跳过效果解析。作者 size 还是编辑器
 // 预览框 1248×702 @ origin 0，不拉成正交投影就只动左上角一块。
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   const psrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8");
   const esrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/scene/effects-parse.js"), "utf8");
   check(!/if\s*\(\s*layer\.isPostProcess\s*\)\s*continue/.test(rsrc),
@@ -2226,7 +2241,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 // 第二条退化，历史只写入一块对角三角。全库 7 张带 copy 的壁纸都会半块拷贝，
 // 1444077782 两条 fullscreen motionblur 叠上去就是左侧硬边白三角。
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   const copyBlock = rsrc.split("if (mp.copyCommand)").slice(1)[0] || "";
   const body = copyBlock.slice(0, copyBlock.indexOf("let progEntry"));
   check(/drawArrays\(\s*gl\.TRIANGLES\s*,\s*0\s*,\s*6\s*\)/.test(body),
@@ -2295,7 +2310,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   const c = clampCompositeFboSize(64, 1, 8192);
   check(c.width === 64 && c.height === 1, `clampCompositeFboSize(64,1) 应为 64×1，实得 ${c.width}×${c.height}`);
   // 接线：调用点必须用这对纯函数，且渲染后还原 size
-  const rsrcM = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrcM = readRendererSources();
   check(
     /compositeSourcePlacement\(src\.size, savedScale, sw, sh, k\)/.test(rsrcM),
     "renderCompositeSources 必须用 compositeSourcePlacement 计算 size/scale 摆放",
@@ -2399,8 +2414,8 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
       }
       if (hit) walls++;
     }
-    check(srcCount >= 100, `合成源语料应 >=100 个，实得 ${srcCount}`);
-    check(scaled >= 30, `其中 scale≠1 的源层应 >=30 个（旧实现全错），实得 ${scaled}`);
+    checkCorpus(srcCount >= 100, `合成源语料应 >=100 个，实得 ${srcCount}`);
+    checkCorpus(scaled >= 30, `其中 scale≠1 的源层应 >=30 个（旧实现全错），实得 ${scaled}`);
     check(
       bad.length === 0,
       `合成源 quad 世界尺寸必须等于 FBO 尺寸，${bad.length} 个不符：${bad.slice(0, 3).join(" | ")}`,
@@ -2415,7 +2430,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   // 上游 multiply 变成「× 白 = 原样」，下游 ColorDodge 把遮罩整片打到过曝
   // （实测轮拱 140.7 vs 作者 34.2；排序后 31.4）。
   {
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc = readRendererSources();
     check(/const depOrder = \(\(\) => \{/.test(rsrc), "renderCompositeSources 未按依赖拓扑排序合成源");
     check(/for \(const oid of depOrder\)/.test(rsrc), "合成源预渲染循环未使用 depOrder");
     const refRe = /^_rt_imageLayerComposite_(\d+)_[a-z]$/;
@@ -2466,12 +2481,12 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
         violations += local;
       }
     }
-    check(
+    checkCorpus(
       violations > 0,
       `语料里应存在「引用方排在前面」的合成源（否则这条判据没有意义），实得 ${violations}`,
     );
     const hit = sample.find((s) => s.id === "2464842912");
-    check(
+    checkCorpus(
       !!hit && hit.ref === 107 && hit.dep === 94,
       `2464842912 应是 107 引用 94 且 107 排在前面，实得 ${JSON.stringify(hit)}`,
     );
@@ -2491,7 +2506,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   // 的四块三角从「背景蒙版合成图」变成一片纯白（实测近白像素 73196 → 12096，品红
   // 探针图 61095 px 只在新链路下出现）。
   {
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc = readRendererSources();
     check(
       /for \(const t of p\.textureFallbacks \|\| \[\]\) noteName\(t\)/.test(rsrc),
       "合成源收集必须把 pass 的 textureFallbacks 算进引用（属性槽的原槽贴图）",
@@ -2535,15 +2550,15 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
         onlyFallback.get(n).push(w.id);
       }
     }
-    check(
+    checkCorpus(
       onlyFallback.size >= 3,
       `语料里应存在「只有属性槽 fallback 引用」的合成源（否则判据没有意义），实得 ${onlyFallback.size}`,
     );
-    check(
+    checkCorpus(
       (onlyFallback.get("_rt_imageLayerComposite_16613_a") || []).includes("3243449890"),
       "3243449890 的背景蒙版合成图必须只在属性槽 fallback 里被引用（语料前提）",
     );
-    check(
+    checkCorpus(
       (fbUsers.get("_rt_imageLayerComposite_16613_a") || 0) >= 4,
       `3243449890 的四块三角都要引用 16613 的合成图，实得 ${fbUsers.get("_rt_imageLayerComposite_16613_a")}`,
     );
@@ -2564,7 +2579,7 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
 // （3486806915 #384：三角 = 原 quad − 位移 quad 的集合差，实测 ROI 近白 4479px）。
 // translucent/additive 是 LOAD 语义（保留目标内容），不清。
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   const bindI = rsrc.indexOf("gl.bindFramebuffer(gl.FRAMEBUFFER, outFBO.fbo)");
   check(bindI > 0, "renderer.js 未找到效果 pass 绑定 outFBO 的位置（判据锚点失效）");
   const drawI = rsrc.indexOf("gl.drawArrays(gl.TRIANGLES, 0, 6)", bindI);
@@ -2603,11 +2618,11 @@ check(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length}`);
   }
   const skewWalls = new Set(skewHits.map((h) => h.id));
   const chained = skewHits.filter((h) => h.n >= 2 && h.pos >= 1);
-  check(skewHits.length >= 12 && skewWalls.size >= 4,
+  checkCorpus(skewHits.length >= 12 && skewWalls.size >= 4,
     `语料应含 ≥12 个 skew 顶点位移层 / ≥4 张壁纸，实得 ${skewHits.length} / ${skewWalls.size}`);
-  check(chained.length >= 5,
+  checkCorpus(chained.length >= 5,
     `语料应含 ≥5 个「位移 pass 在非首位」的多 pass 链（白楔结构），实得 ${chained.length}`);
-  check(skewHits.some((h) => h.id === "3486806915"),
+  checkCorpus(skewHits.some((h) => h.id === "3486806915"),
     "3486806915 必须在语料里（本案例壁纸）");
   console.log(`   Q. skew 顶点位移层 ${skewHits.length} 个 / ${skewWalls.size} 张，其中链中非首位 ${chained.length} 个`);
 }

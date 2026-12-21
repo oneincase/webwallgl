@@ -360,11 +360,11 @@ export function hlsl2glsl(src, stage, combos, includeResolver, siblingSrc) {
     // 常不一致（`{"spritesheet":1}` ↔ `SPRITESHEET`），两种都要能命中。
     const declaredNames = (() => {
       const out = new Set()
-      const declRe = /\b(?:uniform|attribute|varying|in|out|const)\s+(?:lowp\s+|mediump\s+|highp\s+)?(?:void|bool|int|uint|float|double|vec[234]|ivec[234]|bvec[234]|mat[234](?:x[234])?|sampler2D|sampler3D|samplerCube|sampler2DArray|half)\s+([A-Za-z_]\w*)/g
+      const declRe = /\b(?:uniform|attribute|varying|in|out|const)\s+(?:lowp\s+|mediump\s+|highp\s+)?(?:void|bool|int|uint|float|double|vec[234]|ivec[234]|bvec[234]|mat[234](?:x[234])?|sampler2D|sampler2DComparison|sampler2DShadow|sampler3D|samplerCube|sampler2DArray|half)\s+([A-Za-z_]\w*)/g
       let m
       while ((m = declRe.exec(code)) !== null) out.add(m[1])
       // 无限定符的声明（局部变量 / 函数）：`vec3 lightmap = …`、`float ComputeLight(…)`
-      const bareRe = /\b(?:void|bool|int|uint|float|double|vec[234]|ivec[234]|bvec[234]|mat[234](?:x[234])?|sampler2D|sampler3D|samplerCube|sampler2DArray|half)\s+([A-Za-z_]\w*)\s*[=;(]/g
+      const bareRe = /\b(?:void|bool|int|uint|float|double|vec[234]|ivec[234]|bvec[234]|mat[234](?:x[234])?|sampler2D|sampler2DComparison|sampler2DShadow|sampler3D|samplerCube|sampler2DArray|half)\s+([A-Za-z_]\w*)\s*[=;(]/g
       while ((m = bareRe.exec(code)) !== null) out.add(m[1])
       return out
     })()
@@ -415,6 +415,24 @@ export function hlsl2glsl(src, stage, combos, includeResolver, siblingSrc) {
     .replace(/\bhalf\b/g, 'float')
 
   // 纹理采样与饱和
+  code = code.replace(/\bsampler2DComparison\b/g, 'sampler2DShadow')
+  code = rewriteCall(code, 'texSample2DCompare', (inner) => {
+    const args = []
+    let depth = 0
+    let start = 0
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]
+      if (ch === '(') depth++
+      else if (ch === ')') depth--
+      else if (ch === ',' && depth === 0) {
+        args.push(inner.slice(start, i).trim())
+        start = i + 1
+      }
+    }
+    args.push(inner.slice(start).trim())
+    if (args.length < 3) return 'vec4(1.0)'
+    return `vec4(texture(${args[0]}, vec3(${args[1]}, ${args[2]})))`
+  })
   code = code.replace(/\btexSample2DLod\b/g, 'textureLod').replace(/\btexSample2D\b/g, 'texture')
   code = rewriteCall(code, 'saturate', (inner) => 'clamp(' + inner + ', 0.0, 1.0)')
   code = rewriteCall(code, 'CAST4', (inner) => 'vec4(' + inner + ')')

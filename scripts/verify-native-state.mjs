@@ -128,7 +128,7 @@ console.log("[1] 混合枚举 0–32：逐值表达式与 opacity 例外表");
 
 console.log("[2] setBlend：三条分支的 GL 因子（语料 alphatocoverage 落 else 分支）");
 {
-  const src = read("renderer/vendor/we-scene/render/renderer.js");
+  const src = read("renderer/vendor/we-scene/render/renderer.js") + "\n" + read("renderer/vendor/we-scene/render/renderer-fbo.js");
   const i = src.indexOf("function setBlend(mode)");
   check(i > 0, "render/renderer.js 里存在 function setBlend(mode)");
   const body = trim(src.slice(i, src.indexOf("\n  }", i)));
@@ -227,7 +227,7 @@ console.log("[4] FBO 描述符：scale 是除数、fit 是长边上限");
 
 console.log("[5] FBO 颜色附件格式表：键集合与未知格式回落");
 {
-  const src = read("renderer/vendor/we-scene/render/renderer.js");
+  const src = read("renderer/vendor/we-scene/render/renderer.js") + "\n" + read("renderer/vendor/we-scene/render/renderer-fbo.js");
   const i = src.indexOf("const FBO_FORMATS = {");
   check(i > 0, "render/renderer.js 里存在 FBO_FORMATS 颜色附件格式表");
   const body = trim(src.slice(i, src.indexOf("\n  }", i)));

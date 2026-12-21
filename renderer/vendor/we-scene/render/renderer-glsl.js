@@ -487,6 +487,14 @@ uniform vec3 u_LightAmbient;   // g_LightAmbientColor（ambientcolor×π 封顶 
 uniform float u_LightRoughness;
 uniform float u_LightMetallic;
 uniform int u_LightHdr;
+uniform highp sampler2DShadow u_ShadowAtlas;
+uniform int u_ShadowQuality;
+uniform vec2 u_ShadowTexel;
+uniform int u_ShadowType[4];
+uniform mat4 u_ShadowVP[4];
+uniform vec4 u_ShadowAtlasRect[4];
+uniform vec4 u_ShadowPointProj[4];
+uniform float u_ShadowBias[4];
 out vec4 fragColor;
 
 const float PI = 3.141592653589793;
@@ -551,6 +559,69 @@ vec3 combineLighting(vec3 light, vec3 ambient) {
   return clamp(ambient + light, 0.0, 1.0) + light * overbright;
 }
 
+float shadowTapPCF(vec2 uv, float refZ, vec4 bounds) {
+  vec2 cuv = clamp(uv, bounds.xy, bounds.zw);
+  if (u_ShadowQuality <= 1) {
+    return texture(u_ShadowAtlas, vec3(cuv, refZ));
+  }
+  vec2 off = u_ShadowTexel * 1.02323;
+  vec2 rnd = u_ShadowTexel * 0.81616;
+  float acc = 0.0;
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(-rnd.x, -rnd.y), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(0.0, -off.y), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(rnd.x, -rnd.y), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(-off.x, 0.0), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(cuv, refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(off.x, 0.0), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(-rnd.x, rnd.y), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(0.0, off.y), bounds.xy, bounds.zw), refZ));
+  acc += texture(u_ShadowAtlas, vec3(clamp(cuv + vec2(rnd.x, rnd.y), bounds.xy, bounds.zw), refZ));
+  return acc / 9.0;
+}
+
+float sampleShadowFactor(int idx, vec3 worldPos, vec3 N, vec3 lv) {
+  if (u_ShadowQuality <= 0 || u_ShadowType[idx] <= 0) return 1.0;
+  float ndl = max(dot(N, normalize(lv)), 0.0);
+  float bias = u_ShadowBias[idx] + 0.002 * (1.0 - ndl);
+  vec4 rect = u_ShadowAtlasRect[idx];
+  if (u_ShadowType[idx] == 1) {
+    vec4 proj = u_ShadowVP[idx] * vec4(worldPos, 1.0);
+    if (proj.w <= 0.0001) return 1.0;
+    vec3 ndc = proj.xyz / proj.w;
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < -1.0 || ndc.z > 1.0) return 1.0;
+    vec2 luv = ndc.xy * 0.5 + 0.5;
+    float refZ = clamp(ndc.z * 0.5 + 0.5 - bias, 0.0, 1.0);
+    vec2 auv = rect.xy + luv * rect.zw;
+    vec2 pad = u_ShadowTexel * 1.5;
+    return shadowTapPCF(auv, refZ, vec4(rect.xy + pad, rect.xy + rect.zw - pad));
+  }
+  vec3 delta = worldPos - u_LightPos[idx];
+  vec3 ad = abs(delta);
+  vec4 pinfo = u_ShadowPointProj[idx];
+  float nearZ = pinfo.x;
+  float farZ = pinfo.y;
+  float major = 0.0;
+  vec2 ndc = vec2(0.0);
+  vec2 faceColRow = vec2(0.0);
+  if (ad.x >= ad.y && ad.x >= ad.z) {
+    if (delta.x >= 0.0) { major = delta.x; ndc = vec2(delta.z, delta.y) / major; faceColRow = vec2(0.0, 0.0); }
+    else { major = -delta.x; ndc = vec2(-delta.z, delta.y) / major; faceColRow = vec2(1.0, 0.0); }
+  } else if (ad.y >= ad.x && ad.y >= ad.z) {
+    if (delta.y >= 0.0) { major = delta.y; ndc = vec2(delta.x, delta.z) / major; faceColRow = vec2(0.0, 1.0); }
+    else { major = -delta.y; ndc = vec2(delta.x, -delta.z) / major; faceColRow = vec2(1.0, 1.0); }
+  } else {
+    if (delta.z >= 0.0) { major = delta.z; ndc = vec2(-delta.x, delta.y) / major; faceColRow = vec2(0.0, 2.0); }
+    else { major = -delta.z; ndc = vec2(delta.x, delta.y) / major; faceColRow = vec2(1.0, 2.0); }
+  }
+  if (major <= nearZ || major >= farZ) return 1.0;
+  vec2 faceScale = rect.zw * vec2(0.5, 1.0 / 3.0);
+  vec2 faceOrig = rect.xy + faceColRow * faceScale;
+  vec2 auv = faceOrig + (ndc * 0.5 + 0.5) * faceScale;
+  vec2 pad = u_ShadowTexel * 1.5;
+  float refZ = clamp((farZ * (major - nearZ)) / (major * (farZ - nearZ)) - bias, 0.0, 1.0);
+  return shadowTapPCF(auv, refZ, vec4(faceOrig + pad, faceOrig + faceScale - pad));
+}
+
 void main() {
   vec2 uv = u_FrameOrigin + v_UV.x * u_FrameU + v_UV.y * u_FrameV;
   // 官方顺序：albedo 先乘 g_Color4（版本 2 材质 = 层色×亮度），光照作用在它上面
@@ -569,7 +640,8 @@ void main() {
     if (i >= u_LightCount) break;
     vec3 lv = u_LightPos[i] - worldPos;
     vec3 radiance = lightRadiance(u_LightColor[i], u_LightRadius[i], u_LightExponent[i], length(lv), u_LightModel);
-    light += shadePBRLight(N, lv, V, albedo, radiance, f0, roughness, metallic);
+    float sf = sampleShadowFactor(i, worldPos, N, lv);
+    light += shadePBRLight(N, lv, V, albedo, radiance, f0, roughness, metallic) * sf;
   }
   vec3 ambient = max(vec3(0.001), u_LightAmbient) * albedo;
   c.rgb = combineLighting(light, ambient);

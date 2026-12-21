@@ -20,6 +20,7 @@
 import fs from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { readSceneSources, readRendererSources } from './lib/verify-kit.mjs'
 
 const here = join(fileURLToPath(import.meta.url), '..')
 const ROOT = join(here, '..')
@@ -122,11 +123,11 @@ console.log('\n[2] shader 保真（renderer-glsl.js 与 localeffects/Bloom 28229
 
 console.log('\n[3] 接线：renderScene 尾部挂后期 + 缓冲 1/4 分辨率 + Add 合成 + general 热更')
 {
-  const rd = fs.readFileSync(join(ROOT, 'renderer/vendor/we-scene/render/renderer.js'), 'utf8')
+  const rd = readRendererSources()
   // 2026-09-15 质量设置：bloom 改经后处理总开关门控（off 档 = null），
   // 「每帧从 general 读参数」的语义不变（effectsEnabled 默认 true）。
   check(/const bloom = effectsEnabled \? bloomPostParams\(general\) : null/.test(rd), 'renderScene 读取 bloom 门控（经后处理总开关）')
-  check(/applyBloomPost\(bloom, width, height\)/.test(rd), '门控通过时调用 applyBloomPost')
+  check(/(?:fboSys\.)?applyBloomPost\(bloom, width, height\)/.test(rd), '门控通过时调用 applyBloomPost')
   check(/bloom post: on strength=/.test(rd), '一次性诊断输出 bloom 参数（HDR 无效果时的定位入口）')
   check(/Math\.round\(width \/ 4\)/.test(rd), 'bloom 缓冲 1/4 分辨率（effect.json scale:4）')
   check(/'bloomA'[,\)]/.test(rd) && /'bloomB'[,\)]/.test(rd), 'bloomA/bloomB 独立 FBO（getFBO 按尺寸+tag 缓存；HDR 时第 4 参传 fp16 格式）')
@@ -139,10 +140,19 @@ console.log('\n[3] 接线：renderScene 尾部挂后期 + 缓冲 1/4 分辨率 +
   check(/gl\.RGBA16F/.test(rd) && /ensureHdrTarget/.test(rd), 'HDR：场景画进 RGBA16F 目标')
   check(/hdrActive\s*&&\s*hdrSceneFbo\s*\?\s*hdrSceneFbo\.fbo/.test(rd), 'HDR：bloom apply 累加进 fp16 而非画布')
   check(/tonemapProg/.test(rd) && /m\s*>\s*1\.0/.test(fs.readFileSync(join(ROOT, 'renderer/vendor/we-scene/render/renderer-glsl.js'), 'utf8')), 'HDR：帧末 tonemap，[0,1] 恒等、>1 高光 rolloff')
+  // TONEMAP_FRAG 解析式 CPU 对拍：[0,1] 恒等，>1 保色相缩放至 max=1
+  const tonemapCpu = (c) => {
+    const m = Math.max(c[0], c[1], c[2])
+    return m > 1.0 ? c.map((v) => v / (1.0 + (m - 1.0))) : c.slice()
+  }
+  const sdr = tonemapCpu([0.25, 0.6, 0.95])
+  const hdrPeak = tonemapCpu([2.0, 1.0, 0.5])
+  check(sdr[0] === 0.25 && sdr[1] === 0.6 && sdr[2] === 0.95, 'TONEMAP_FRAG 数学判据：[0,1] 区间与 SDR 恒等')
+  check(Math.abs(hdrPeak[0] - 1.0) < 1e-6 && Math.abs(hdrPeak[1] - 0.5) < 1e-6 && Math.abs(hdrPeak[2] - 0.25) < 1e-6, 'TONEMAP_FRAG 数学判据：>1 高光保持色相比例映射到 1')
 
-  const mount = fs.readFileSync(join(ROOT, 'renderer/src/scene-mount.ts'), 'utf8')
+  const mount = readSceneSources({ includeEditorControls: false })
   check(
-    /resolveUserProps\(\(scene as any\)\.general \|\| \{\}, properties, 0\)/.test(mount),
+    /resolveUserProps\(scene\.general \|\| \{\}, properties, 0\)/.test(mount),
     'applyLiveProps 必须热更 general 绑定（此前只逐层 resolve，HDR 开关永远停在挂载快照）',
   )
 }

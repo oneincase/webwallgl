@@ -45,7 +45,7 @@ const close = (a, b, eps = 1e-6) => Math.abs(a - b) <= eps * Math.max(1, Math.ab
 
 const MATH = read("math.js");
 const PATH = read("camera-path.js");
-const RENDERER = read("renderer.js");
+const RENDERER_CAM = read("renderer-camera.js");
 
 const M = await import(pathToFileURL(join(R, "math.js")).href);
 const {
@@ -223,9 +223,9 @@ console.log("\n[3] 相机路径默认常量（fps / length / mode / 基准 fov·
 }
 
 // ─────────────────────────────────────────────────────────────
-console.log("\n[4] camerashake 幅度比例与方向表（只读 renderer.js）");
+console.log("\n[4] camerashake 幅度比例与方向表（只读 renderer-camera.js）");
 {
-  const body = slice(RENDERER, "const SHAKE_DIRS = [", "// [we-scene patch] g_Daytime");
+  const body = slice(RENDERER_CAM, "const SHAKE_DIRS = [", "/** g_Daytime");
   check(!!body && /function cameraShakeOffset\(/.test(body), "能切出方向表 + cameraShakeOffset 函数体");
 
   const arr = (name) => {

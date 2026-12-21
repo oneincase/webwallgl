@@ -20,7 +20,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ROOT, LIB as DEFAULT_LIB, imp } from "./lib/verify-kit.mjs";
+import { ROOT, LIB as DEFAULT_LIB, imp, hasLibrary, skipCorpus } from "./lib/verify-kit.mjs";
 
 import { PUPPET_FIXTURES, MESH_FIXTURES } from "./lib/corpus.mjs";
 export { PUPPET_FIXTURES, MESH_FIXTURES };
@@ -28,10 +28,7 @@ export { PUPPET_FIXTURES, MESH_FIXTURES };
  * 引擎合理跳过、仍留作普通图层的模型对象（壁纸 → 对象 id）。不在表里的跳过一律算缺陷：
  * 3465215190 #2480 曾因材质槽 0 是 $mediaThumbnail、封面未到就不写占位贴图而被误跳过。
  */
-const KNOWN_SKIPS = {
-  // 贴图是 `_rt_imageLayerComposite_*`（别的图层的实时合成结果），引擎尚不支持作模型贴图
-  "3509243656": [331, 436],
-};
+const KNOWN_SKIPS = {};
 
 const P = await imp("renderer/vendor/we-scene/render/mdl-parse.js");
 const S = await imp("renderer/vendor/we-scene/render/mdl-skin.js");
@@ -668,8 +665,10 @@ async function runPickHeadless({ check, section, session, origin, fixtures }) {
         if (p.outside > p.n * 0.001) bad.push(`T=${p.T} ${p.outside}/${p.n} px 在凸包外（最远 ${f(p.maxOut)}）`);
         if (p.posHit !== p.posN) bad.push(`T=${p.T} 像素点命中 ${p.posHit}/${p.posN}`);
         if (p.negHit) bad.push(`T=${p.T} 凸包外命中 ${p.negHit}/${p.negN}`);
-        // 真 3D 贴图不透明，外接框应贴合像素；puppet 的图集在网格边缘常是透明的，只要求包住
-        if (m.form === "mesh" && bboxMax > 3) bad.push(`T=${p.T} 外接框差 ${f(bboxMax)} px`);
+        // 真 3D 贴图不透明，外接框应贴合像素；puppet 的图集在网格边缘常是透明的，只要求包住。
+        // 极端侧视（某一维投影 < 4px，如 3509243656 #436 高 1.03px 的细圆环）两端尖角亚像素无采样点。
+        const hbThin = p.hb && ((p.hb[2] - p.hb[0]) < 4 || (p.hb[3] - p.hb[1]) < 4);
+        if (m.form === "mesh" && bboxMax > 3 && !(hbThin && p.outside === 0)) bad.push(`T=${p.T} 外接框差 ${f(bboxMax)} px`);
         lines.push(`T=${p.T} ${p.n}px 外${p.outside} 框${f(bboxMax)} 中${p.posHit}/${p.posN} 外点${p.negHit}/${p.negN}`);
       }
       const [a, b] = m.per;
@@ -723,7 +722,10 @@ async function runRetexHeadless({ check, section, session, origin, fixtures }) {
           ed = api.editorOf(inst);
           inst.pause();
           const gen = window.__scene?.general;
-          if (gen) gen.bloom = false;
+          if (gen) {
+            gen.bloom = false;
+            gen.camerashake = false;
+          }
         };
         const loose = () => ({ scenePkg: () => base.scenePkg(), sceneDir: async () => ({ entry: 'scene.json', read }), project: base.project ? (s) => base.project(s) : undefined });
         const grab = async () => {
@@ -912,7 +914,10 @@ async function runBoneHeadless({ check, section, session, origin, fixtures, LIB 
           ed = api.editorOf(inst);
           inst.pause();
           const gen = window.__scene?.general;
-          if (gen) gen.bloom = false;
+          if (gen) {
+            gen.bloom = false;
+            gen.camerashake = false;
+          }
         };
         const loose = () => ({ scenePkg: () => base.scenePkg(), sceneDir: async () => ({ entry: 'scene.json', read }), project: base.project ? (s) => base.project(s) : undefined });
         const grab = async () => {
@@ -1102,7 +1107,10 @@ async function runClipHeadless({ check, section, session, origin, fixtures, LIB 
           ed = api.editorOf(inst);
           inst.pause();
           const gen = window.__scene?.general;
-          if (gen) gen.bloom = false;
+          if (gen) {
+            gen.bloom = false;
+            gen.camerashake = false;
+          }
         };
         const loose = () => ({ scenePkg: () => base.scenePkg(), sceneDir: async () => ({ entry: 'scene.json', read }), project: base.project ? (s) => base.project(s) : undefined });
         const grab = async () => {
@@ -1297,7 +1305,10 @@ async function runImportHeadless({ check, section, session, origin, fixtures }) 
           ed = api.editorOf(inst);
           inst.pause();
           const gen = window.__scene?.general;
-          if (gen) gen.bloom = false;
+          if (gen) {
+            gen.bloom = false;
+            gen.camerashake = false;
+          }
         };
         const diags = [];
         const loose = { scenePkg: () => base.scenePkg(), sceneDir: async () => ({ entry: 'scene.json', read }), project: base.project ? (s) => base.project(s) : undefined };
@@ -1486,10 +1497,10 @@ async function loadModelModule(mutate) {
   return import(pathToFileURL(file).href);
 }
 
-const SY_MOUNT = "renderer/src/scene-mount.ts";
+const SY_MOUNT = "renderer/src/scene/editor-controls.ts";
 
 /**
- * 打包 renderer/src/scene-mount.ts（§8.2 [中-5] 的热增判定就在这儿）。
+ * 打包 renderer/src/scene/editor-controls.ts（§8.2 [中-5] 的热增判定就在这儿）。
  * 它的依赖链是浏览器模块：`.glsl` 要 loader、`?raw` 要插件，模块体在 import 期就碰
  * `window`/`document`（真 `mountScene` 要 WebGL，Node 起不来 —— 但**纯函数判据不需要挂载**：
  * `hasObjectFieldScript` / `hotAddRejectForObject` 就是热增 obj 分支逐字调的那两个函数）。
@@ -1625,7 +1636,7 @@ function residScan(LIB, hasFieldScript = null) {
     layerSample: null, // 有动画 + 有可见层表 → W18b① 的正常路径夹具（真 scene 对象 + 真 .mdl 字节）
     noLayerSample: null, // 有动画 + 没层表 → W18b① 必须拒绝挂层的夹具
   };
-  for (const id of fs.readdirSync(LIB).sort()) {
+  for (const id of (hasLibrary(LIB) ? fs.readdirSync(LIB).sort() : [])) {
     const pkgPath = path.join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
     let pkg;
@@ -1962,9 +1973,12 @@ async function residBattery(ME, MODEL, LIB, check, SM = null) {
     s.puppetDeclaredWH === 0,
     `RESID-4b 其中声明 width/height 的 ${s.puppetDeclaredWH} 个 ⇒ 换图后图层世界尺寸只可能来自新贴图的单帧尺寸（src/scene-mount.ts:3258-3277）`,
   );
-  const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = ["renderer/src/scene-mount.ts", "renderer/src/scene/textures.ts"]
+    .filter((f) => fs.existsSync(path.join(ROOT, f)))
+    .map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"))
+    .join("\n");
   check(
-    smSrc.includes("(model as any)?.autosize &&") && smSrc.includes("layer.size = [w, h];"),
+    /\(model as [^)]+\)\?\.autosize &&/.test(smSrc) && smSrc.includes("layer.size = [w, h];"),
     "RESID-4c 引擎读点仍在：autosize 闸门（层尺寸含 0 时 layer.size = 贴图单帧尺寸）",
   );
   const skinSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/mdl-skin.js"), "utf8");
@@ -2524,6 +2538,23 @@ export async function runResidOffline({ check, section, LIB = DEFAULT_LIB }) {
   const ME = await loadEditorModule(RESID_ME);
   const MODEL = await loadModelModule();
   const SM = await loadSceneMountModule();
+  if (!hasLibrary(LIB)) {
+    const modeProbe = (env = {}, args = []) => {
+      const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], {
+        cwd: ROOT,
+        encoding: "utf8",
+        env: { ...process.env, VEM_MODE_PROBE: "1", ...env },
+      });
+      return (r.stdout || "").trim().split("\n").pop() || `exit=${r.status}`;
+    };
+    c(RUN_MODE === "offline" && !BROWSER_STARTED, `RESID-0a 运行模式 mode=${RUN_MODE}，真机段未启动`);
+    c(modeProbe() === "mode=offline", "RESID-0b CLI 契约：无 env / 无 --headless ⇒ mode=offline");
+    c(modeProbe({}, ["--headless"]) === "mode=browser", "RESID-0c CLI 契约：--headless ⇒ mode=browser");
+    c(modeProbe({ VEM_ONLY: "resid" }) === "mode=offline", "RESID-0d CLI 契约：VEM_ONLY=resid ⇒ mode=offline");
+    c(modeProbe({ VEM_ONLY: "md2" }) === "mode=browser", "RESID-0e CLI 契约：既有 VEM_ONLY=md2 ⇒ mode=browser");
+    skipCorpus("verify-editor-model RESID / W18a 语料对账与变异红测");
+    return failed;
+  }
   await residBattery(ME, MODEL, LIB, c, SM);
   await runFrameReconcileOffline({ check: c, section, LIB });
 

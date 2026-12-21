@@ -47,7 +47,7 @@ const check = (cond, msg) => {
   ck.check(cond, msg);
 };
 
-const MOUNT = "renderer/src/scene-mount.ts";
+const MOUNT = "renderer/src/scene/textures.ts";
 const RENDERER = "renderer/vendor/we-scene/render/renderer.js";
 const src = fs.readFileSync(join(ROOT, MOUNT), "utf8");
 
@@ -66,10 +66,10 @@ function extractSlice(text) {
   return text.slice(i, k + 1);
 }
 
-/** TS → JS：本切片只有三处类型语法（`(layer as any)`、多行 `as | Array<…> | undefined`、`Set<number>`） */
+/** TS → JS：剥除局部类型语法（多行 `as ...;`、`Set<number>` 及可选 `(layer as ...)`） */
 function toJs(slice) {
-  let js = slice.replace("(layer as any)", "(layer)");
-  js = js.replace(/ as\s*\|[^;]*;/, ";");
+  let js = slice.replace(/\(layer as [^)]+\)/g, "(layer)");
+  js = js.replace(/ as\s*\|?[^;]*;/, ";");
   js = js.replace("new Set<number>()", "new Set()");
   return js;
 }
@@ -232,7 +232,7 @@ if (SLICE) {
 console.log("\n[C] 接线锁（撤 solid 的时机与渲染端「solid 恒赢」的前提）");
 {
   const GUARD = "if (si === 0 && !instUtName && !reservedBound) {";
-  const REVOKE = "if (instTexSlotsOverride.has(si)) (layer as any).solid = false;";
+  const REVOKE = "if (instTexSlotsOverride.has(si)) layer.solid = false;";
   check(src.includes(REVOKE), `槽 0 取到真贴图时必须撤 solid（缺 \`${REVOKE}\`）`);
   check(
     src.includes("if (!entry) return;") && src.includes("const reservedBound"),

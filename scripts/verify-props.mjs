@@ -34,7 +34,7 @@ import { LIGHT_FIXTURES } from "./lib/corpus.mjs";
 import fs from "node:fs";
 import { join, relative, sep } from "node:path";
 
-import { LIB, ROOT, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
 const { parseScene, parseBool } = await imp("renderer/vendor/we-scene/scene/parse.js");
 const { resolveUserValue, resolveUserProps, flattenUserProperties, mergeUserPropertyValues, boundUserName } = await imp(
@@ -46,6 +46,7 @@ const notes = [];
 const ok = (m) => notes.push(m);
 
 const load = (id) => {
+  if (!hasLibrary()) return null;
   const p = join(LIB, id, "scene.pkg");
   const q = join(LIB, id, "project.json");
   if (!fs.existsSync(p) || !fs.existsSync(q)) return null;
@@ -57,7 +58,7 @@ const load = (id) => {
   } catch { return null; }
 };
 
-const ids = fs.existsSync(LIB)
+const ids = hasLibrary()
   ? fs.readdirSync(LIB).filter((d) => fs.existsSync(join(LIB, d, "scene.pkg")))
   : [];
 
@@ -496,10 +497,10 @@ const ids = fs.existsSync(LIB)
 // #33：只检查绑定名会漏掉「srcObject 已更新，但绘制仍读旧的 layer 副本」。
 // 与 verify-fog 同样直接执行装配源码。仅隔离无关的渲染资源，保留真实属性合并、解引用与图层回写。
 {
-  const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   const before = errors.length;
   const start = mount.indexOf("const applyLiveProps =");
-  const end = mount.indexOf("pauseImpl =", start);
+  const end = mount.indexOf("lateHooks.applyLiveProps =", start);
   if (start < 0 || end < 0) throw new Error("#33 找不到 applyLiveProps，请检查装配入口");
   const { transform } = await import("esbuild");
   const { code } = await transform(mount.slice(start, end), { loader: "ts" });
@@ -511,8 +512,11 @@ const ids = fs.existsSync(LIB)
     const env = {
       scene: { ...scene, layers: [layer] }, liveUserProps: flattenUserProperties(scene.properties),
       mergeUserPropertyValues, resolveUserProps, boundUserName,
-      disposed: false, propTexSlots: [], materialDocs: [], propSandboxes: [], textWidgets: [],
-      recomputeVisibility() {}, renderer: {}, reportDiag() {}, rt: {}, cfg: {},
+      bridge: { isDisposed: () => false },
+      propTexSlots: [], materialDocs: [], propSandboxes: [], textWidgets: [],
+      particleSystemsByLayer: new Map(), particleDirty: [], lateHooks: {},
+      recomputeVisibility() {}, applyBuiltinMatTint() {}, refreshPropTexture() {},
+      applyLayerTransformPatch() {}, scn: {}, renderer: {}, reportDiag() {}, rt: {}, cfg: {},
     };
     const apply = new Function(...Object.keys(env), code + "\nreturn applyLiveProps;")(...Object.values(env));
     function expect(wire, content, points) {
@@ -553,7 +557,7 @@ const ids = fs.existsSync(LIB)
 // 另：Clock Layer 的 visible 同时有 user 条件绑定 + 拖拽脚本；applyLiveProps 若
 // 「有 visible 脚本就跳过写 visibleSelf」，整表热更时 clocklocation* 永远写不回。
 {
-  const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   if (/!layer\.particle\s*\|\|\s*!layer\.visible/.test(mount) || /!layer\.particle \|\| !layer\.visible/.test(mount)) {
     fail("scene-mount 不得因 !layer.visible 跳过粒子装配（语言变体热切会丢粒子）");
   }
@@ -692,23 +696,27 @@ const ids = fs.existsSync(LIB)
   // 台账更新（2026-10-06）：本机库新进 2645592994（打刀/短刀 genericimage2），
   // LIGHTING 语料 57 pass / 14 张（2026-09-24 为 55/13，2026-09-18 为 8/4）。这条锁的是
   // **素材面貌**，与代码路径无关 —— 数量再变仍要人看一眼（确认不是 combo 解析把别的材质算进来）。
-  if (litPasses !== 57) fail(`LIGHTING=1 的 genericimage pass 应是 57（2026-10-06 台账），实得 ${litPasses}`);
-  const expectWalls = LIGHT_FIXTURES;
-  for (const w of expectWalls) {
-    if (!litWalls.has(w)) fail(`LIGHTING 壁纸 ${w} 未扫到（材质路径/combo 解析回退？）`);
+  if (!hasLibrary()) {
+    skipCorpus("verify-props LIGHTING 语料计数", `${LIGHT_FIXTURES.length} 张样本`);
+  } else {
+    if (litPasses !== 57) fail(`LIGHTING=1 的 genericimage pass 应是 57（2026-10-06 台账），实得 ${litPasses}`);
+    const expectWalls = LIGHT_FIXTURES;
+    for (const w of expectWalls) {
+      if (!litWalls.has(w)) fail(`LIGHTING 壁纸 ${w} 未扫到（材质路径/combo 解析回退？）`);
+    }
+    ok(`环境光：${litPasses} 个 LIGHTING pass / ${litWalls.size} 张（${[...litWalls].join(",")}）；乘子语义锁定`);
   }
-  ok(`环境光：${litPasses} 个 LIGHTING pass / ${litWalls.size} 张（${[...litWalls].join(",")}）；乘子语义锁定`);
 
   // 接线断言：scene-mount 标 lightingEnabled，renderer color4 用它
-  const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const msrc = readSceneSources({ includeEditorControls: false });
   if (!/lightingEnabled\s*=\s*true/.test(msrc))
     fail("scene-mount 未把材质 LIGHTING combo 标到 layer.lightingEnabled");
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   if (!/layerColorAmbient\(layer\.lightingEnabled, sceneAmbient\)/.test(rsrc))
     fail("renderer color4 未按 lightingEnabled 乘场景 ambient");
   if (!/sceneAmbient\s*=\s*parseVec3Local\(general\.ambientcolor/.test(rsrc))
     fail("renderer 未在每帧从 general.ambientcolor 读场景环境光");
-  if (!/ambient:\s*layerColorAmbient\(layer\.lightingEnabled, sceneAmbient\)/.test(rsrc))
+  if (!/ambient:\s*layerColorAmbient\(layer\.lightingEnabled, (?:deps\.getSceneAmbient\(\)|sceneAmbient)\)/.test(rsrc))
     fail("renderer 未把环境光乘子传给真 3D 网格 puppetDrawFn（3509243656 球体/天空盒）");
   // 真 3D MDL 材质路径（parseMDL.materialPath）也要标 lightingEnabled
   if (!/pass0\?\.combos\?\.LIGHTING/.test(msrc))
@@ -881,7 +889,7 @@ const ids = fs.existsSync(LIB)
     if (scene.layers.some((l) => l.isLight && l.lightingEnabled))
       fail("灯对象自身不是 LIGHTING 材质层，不该被标 lightingEnabled");
     // 灯不该被画出来：渲染端跳过「无图无文字无粒子」的灯层
-    const rsrc0 = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc0 = readRendererSources();
     if (!/if \(layer\.isLight && !layer\.image && !layer\.isText && !layer\.particle && !layer\.isComponent\) return/.test(rsrc0))
       fail("renderer 未跳过纯灯层的绘制（灯不该出现在画面里）");
     ok(`灯光：2890473419 三盏 point 灯（色/亮度/开关全绑用户属性）走老通道，人物层 LIGHTING 材质参数 0/0`);
@@ -983,8 +991,8 @@ const ids = fs.existsSync(LIB)
     if (Math.abs((p11[0] - p00[0]) ** 2 + (p11[1] - p00[1]) ** 2 - (w * w + h * h)) > 1)
       fail("LIGHTING 底图局部→世界：对角线长度应等于层世界矩形对角线（缩放没丢）");
     // 渲染端必须走这个函数（别在调用点手搓 toUnit）
-    const rsrcL = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
-    if (!/bindLitUniforms\(litBaseLocalToWorld\(layerWorldModelMatrix\(layer, cam\), fboW, fboH\), layer\)/.test(rsrcL))
+    const rsrcL = readRendererSources();
+    if (!/(?:lightCtrl\.)?bindLitUniforms\(litBaseLocalToWorld\((?:camCtrl\.)?layerWorldModelMatrix\(layer, cam\), fboW, fboH\), layer/.test(rsrcL))
       fail("效果链底图未用 litBaseLocalToWorld 造光照矩阵（手搓 toUnit 极易把合成顺序写反）");
   }
 
@@ -1006,7 +1014,7 @@ const ids = fs.existsSync(LIB)
     fail("COPY_LIT_FRAG 未按官方口径合成（(diffuse*albedo/PI+specular)*radiance*NL）");
   if (!/clamp\(ambient \+ light, 0\.0, 1\.0\) \+ light \* overbright/.test(gsrc))
     fail("COPY_LIT_FRAG 缺少官方 CombineLighting 的 HDR 过曝分支");
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   if (!/v1: collectSceneLights\(scene\.layers, cam, 'v1'\)/.test(rsrc) || !/legacy: collectSceneLights\(scene\.layers, cam, 'legacy'\)/.test(rsrc))
     fail("renderScene 未每帧按两条通道收集场景灯光（脚本/用户属性会逐帧改灯）");
   if (!/gl\.uniform3fv\(u\.lightColor, pack\.colors\)/.test(rsrc) || !/gl\.uniform3fv\(u\.lightPos, pack\.positions\)/.test(rsrc))
@@ -1020,12 +1028,12 @@ const ids = fs.existsSync(LIB)
     fail("效果链底图那一趟未按 lightingEnabled 切到直射光着色器（LIGHTING 层的效果链是主路径）");
   if (!/layer\.lightingEnabled \? copyLitProg : copyProg,/.test(rsrc))
     fail("无效果直出路径未按 lightingEnabled 切到直射光着色器");
-  if (!/bindLitUniforms\(m, layer\)/.test(rsrc))
+  if (!/(?:lightCtrl\.)?bindLitUniforms\(m, layer/.test(rsrc))
     fail("合成趟未用同一份模型矩阵给光照定世界位置（局部空间→世界的换算必须与合成同源）");
   if (!/lightRadius = scn\.parseNum\(src\.radius, 1000\)/.test(msrc2()))
     fail("用户属性热更未回写 lightRadius（「亮度」滑条会拖了不动）");
   // 装配侧把材质 shader 记下来，渲染侧才知道该用哪代公式
-  if (!/\(layer as any\)\.lightShader = pass\.shader/.test(msrc2()))
+  if (!/(?:\(layer as [^)]+\)|layer)\.lightShader = pass\.shader/.test(msrc2()))
     fail("scene-mount 未把 LIGHTING 材质的 shader 名写到层上（模型分派会整体退回缺省）");
   if (!/lightLane: typeof o\.light === 'string' && \/\^l\/\.test\(o\.light\) \? 'v1' : 'legacy'/.test(
     fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8"),
@@ -1043,7 +1051,7 @@ const ids = fs.existsSync(LIB)
 // 0.01%，与官方均值 61.2 vs 60.8 基本重合。影响面：全库读 ColorRadius 的只有 arsenal `generic`
 // 与 demon_core `core`（`Premultiplied` 本仓无人读，官方 assets 里是 genericimage2）。
 {
-  const rsrc2 = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc2 = readRendererSources();
   // 绑定**使用** plain 是关键（只断言表存在会漏：改成 c 也能通过 —— 第一版判据就被变异测试逮到）
   if (!/legacyLightColorRadius\[i \* 4 \+ k\] = plain/.test(rsrc2)) {
     fail("g_LightsColorRadius 必须绑纯颜色（plain）：色×强度是预乘那份的口径（F39）");
@@ -1224,64 +1232,67 @@ const ids = fs.existsSync(LIB)
       fail(`「只解析不渲染」检测器的判据脚本豁免名单非法：${rel}`);
   }
   // 本次「只解析」的字段名。`castshadow` 的既有消费者（文字层）单独列在 KNOWN_TEXT。
-  const PARSE_ONLY = ["cascadedistance", "volumetricsexponent", "castvolumetrics",
-    "innercone", "outercone", "usecookie", "lightsourcesize", "pointshadow",
-    "directionalshadow", "spotcookie"];
-  // `castshadow` 的既有（文字层）消费者：只允许出现在这些文件里
+  const SHADOW_CONSUMERS = new Set([
+    PARSE_REL,
+    "renderer/vendor/we-scene/render/renderer-shadows.js",
+  ]);
+  // 仍未实现渲染（体积光/光源面积）的字段保持只解析守卫；阴影贴图/投影参数已由 renderer-shadows.js 消费（见 verify-shadows）。
+  const PARSE_ONLY = ["volumetricsexponent", "castvolumetrics", "lightsourcesize"];
+  // `castshadow` 的消费者：文字层白名单 + parse / renderer-shadows
   const KNOWN_TEXT = new Set([
     "shared/agent-layers.mjs", // text-layer authoring
     "scripts/lib/finale-clock.mjs", // clock and calendar text only
     "renderer/vendor/we-scene/scene/parse.js",
+    "renderer/vendor/we-scene/render/renderer-shadows.js",
     "renderer/vendor/we-scene/render/text-layout.js",
     "renderer/vendor/we-scene/render/text.js",
     "renderer/src/scene-mount.ts",
+    "renderer/src/scene/puppets.ts",
     "editor/objprops.ts",
     "editor/i18n.ts",
     "scripts/verify-text.mjs",
     "scripts/verify-editor.mjs",
   ]);
-  // 为什么只扫 `.js/.ts/.mjs/.cjs` 而不扫着色器文本：上面三条检查就是「渲染侧代码有没有读它」
-  // 的充分条件 —— 读不到值的字段不可能进 uniform；着色器侧另有第 12 节的形状断言兜住。
+  const VOLUMETRIC_PROPS_RE = /lightParams\.(?:density|volumetricsExponent|castVolumetrics|sourceSize)\b/;
   const violationsIn = (txt, r) => {
     const out = [];
     const lines = txt.split("\n");
     const at = (re) => lines.findIndex((l) => re.test(l)) + 1;
-    if (r === PARSE_REL) return out; // 解析层是唯一允许出现这些字段名的地方
-    if (/lightParams\s*[.?\[\]"]/.test(txt))
-      out.push(`「只解析不渲染」被判据逮到：${r}:${at(/lightParams\s*[.?\[\]"]/)} 读了 lightParams —— 该字段组不得接任何 uniform/program/draw/pass/RT`);
+    if (r === PARSE_REL) return out;
+    if (VOLUMETRIC_PROPS_RE.test(txt))
+      out.push(`「只解析不渲染」被判据逮到：${r}:${at(VOLUMETRIC_PROPS_RE)} 读了体积光/lightsourcesize —— 该字段组不得接任何 uniform/program/draw/pass/RT`);
+    if (/lightParams\s*[.?\[\]"]/.test(txt) && !SHADOW_CONSUMERS.has(r))
+      out.push(`「只解析不渲染」被判据逮到：${r}:${at(/lightParams\s*[.?\[\]"]/)} 读了 lightParams —— 只允许在 renderer-shadows.js 读取`);
     for (const f of PARSE_ONLY) {
       if (!txt.toLowerCase().includes(f)) continue;
       out.push(`「只解析不渲染」判据被破坏：${f} 出现在渲染/外围源码 ${r}:${at(new RegExp(f, "i"))}（该字段不得接任何 uniform/program/draw/pass/RT）`);
     }
     if (/castshadow/i.test(txt) && !KNOWN_TEXT.has(r))
-      out.push(`castshadow 的既有消费者只有文字层（textCastshadow）；本仓新出现 ${r}:${at(/castshadow/i)}，请确认不是把灯 shadow 接上了`);
-    // 守卫：灯 shadow 的读取形态必须是 `lightParams.castshadow` —— 一旦有人换个读法，
-    // 上面 C 的名单就管不住它了（这条是防「改成 layer.lightShadow = ...」这类绕过）。
+      out.push(`castshadow 越界消费：${r}:${at(/castshadow/i)}，请确认只由文字层或 renderer-shadows.js 读取`);
     if (/\blightShadow\b/.test(txt))
-      out.push(`检出 ${r}:${at(/\blightShadow\b/)} 的 lightShadow 读取：灯 shadow 只能走 lightParams（只解析不渲染）`);
+      out.push(`检出 ${r}:${at(/\blightShadow\b/)} 的 lightShadow 读取：灯 shadow 只能走 lightParams（renderer-shadows.js）`);
     return out;
   };
-  // 正向自检：一条假 uniform 绑定 —— 就是后人「顺手接上」会写成的样子。
-  // 用 renderer.js 当宿主文件（它不在 KNOWN_TEXT 里，所以 castshadow 那条检查也参与）。
-  const PROBE = "gl.uniform1f(u.lightShadow, layer.lightParams.castshadow ? 1 : 0);";
+  // 正向自检：体积光 + 越界 castshadow + lightShadow 注入必须被逮到
+  const PROBE = "gl.uniform1f(u.lightShadow, layer.lightParams.castshadow ? layer.lightParams.volumetricsExponent : 0);";
   const probeHits = violationsIn(PROBE, "renderer/vendor/we-scene/render/renderer.js").length;
-  if (probeHits < 3)
-    fail(`「只解析不渲染」检测器自检失败：故意注入的违规文本只命中 ${probeHits} 条（应 ≥3：lightParams 读取 + castshadow 越界 + lightShadow 形态）`);
+  if (probeHits < 4)
+    fail(`「只解析不渲染」检测器自检失败：故意注入的违规文本只命中 ${probeHits} 条（应 ≥4）`);
   // 判据自身的守卫：名单在，说明这一节没被人删空
-  if (!PARSE_ONLY.includes("usecookie") || !PARSE_ONLY.includes("lightsourcesize"))
+  if (!PARSE_ONLY.includes("volumetricsexponent") || !PARSE_ONLY.includes("lightsourcesize"))
     fail("「只解析不渲染」判据的字段名单不完整");
   let scanned = 0;
   for (const rel of srcFiles) {
     const r = relative(ROOT, rel).split(sep).join("/");
-    if (r === SELF_REL) continue; // 本节自己的名单/文案不算消费者
-    if (CONST_JUDGE_SELVES.has(r)) continue; // 本波常量判据脚本按设计要写出这些字段名
+    if (r === SELF_REL) continue;
+    if (CONST_JUDGE_SELVES.has(r) || r === "scripts/verify-shadows.mjs") continue;
     let txt = "";
     try { txt = fs.readFileSync(rel, "utf8"); } catch { continue; }
     scanned++;
     for (const v of violationsIn(txt, r)) fail(v);
   }
   if (!errors.length)
-    ok(`灯光阴影/体积字段只解析不渲染：灯对象 lightParams ${Object.keys(lp || {}).length} 键 + scene.lightconfig 3 键；扫 ${scanned} 个真实源码文件 × ${PARSE_ONLY.length} 个字段名 + castshadow/lightShadow 形态，除 ${PARSE_REL} 外零消费者（检测器正向自检命中 ${probeHits} 条）`);
+    ok(`体积光/未实现字段仍零消费者（阴影字段仅 parse.js / renderer-shadows.js 读取）：lightParams ${Object.keys(lp || {}).length} 键 + scene.lightconfig 3 键；扫 ${scanned} 个真实源码文件（自检命中 ${probeHits} 条）`);
 }
 
 // ---------- 15. 直射光正例夹具：LIGHTING=1 时直射项**非零**（M1.1，2026-10-12）----------
@@ -1404,7 +1415,7 @@ const ids = fs.existsSync(LIB)
     if (shaded0 !== 0)
       fail(`辐照度为 0 时直射项必须恰为 0，实得 ${shaded0}`);
     // 反例（结构）：LIGHTING=0 的层在 renderer 里根本不进 lit program
-    const rsrcL = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrcL = readRendererSources();
     if (!/layer\.lightingEnabled \? copyLitProg : copyProg/.test(rsrcL))
       fail("renderer 未按 lightingEnabled 在 copyLitProg / copyProg 之间切（LIGHTING=0 必须不进直射光 program）");
     if (!/const baseProg = layer\.lightingEnabled \? copyLitProg : copyProg/.test(rsrcL))
@@ -1418,7 +1429,7 @@ const ids = fs.existsSync(LIB)
 }
 
 function msrc2() {
-  return fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  return readSceneSources({ includeEditorControls: false });
 }
 
 for (const n of notes) console.log("  ✓ " + n);

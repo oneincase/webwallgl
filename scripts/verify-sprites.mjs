@@ -26,7 +26,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, dec, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
 const texMod = await imp("renderer/vendor/we-scene/pkg/texture.js");
 
@@ -225,9 +225,9 @@ if (fs.existsSync(LIB)) {
 
 // ---------- 4. 实现必须真的接线 ----------
 {
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   // COPY_FRAG 的 GLSL 本体已拆至 renderer-glsl.js（engineering/modularization），
-  // 接线检查仍看 renderer.js
+  // 接线检查仍看渲染器模块汇总
   const gsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer-glsl.js"), "utf8");
   check(/spriteFrameBasis\s*\(/.test(rsrc), "renderer.js 未定义/调用 spriteFrameBasis");
   check(/u_FrameOrigin/.test(gsrc) && /u_FrameU/.test(gsrc) && /u_FrameV/.test(gsrc),
@@ -236,7 +236,7 @@ if (fs.existsSync(LIB)) {
   check(/u_FrameOrigin\s*\+\s*v_UV\.x\s*\*\s*u_FrameU\s*\+\s*v_UV\.y\s*\*\s*u_FrameV/.test(gsrc),
     "COPY_FRAG 必须按 origin + u·uDir + v·vDir 做仿射采样");
   // 无效果链的图层也要传帧基（猫层就走这条路径）
-  check(/compositeLayer\([\s\S]{0,500}spriteFrameBasis\(/.test(rsrc),
+  check(/compositeLayer\([\s\S]{0,500}(?:camCtrl\.)?spriteFrameBasis\(/.test(rsrc),
     "无效果链路径未把帧基传给 compositeLayer（序列帧层会整图铺满）");
   // 脚本钉帧优先于时间自动播
   check(/layer\.textureAnimation/.test(rsrc), "renderer.js 未读取 layer.textureAnimation（脚本钉帧不生效）");
@@ -256,8 +256,8 @@ if (fs.existsSync(LIB)) {
   check(/layer\.textureAnimation\s*\)\s*return\s+layer\.textureAnimation\.api/.test(tsrc),
     "makeTextureAnimation 必须对同一图层复用同一状态");
 
-  // spritesheet combo 识别与 atlasWidth 透传在 scene-mount.ts（engineering/modularization 拆分）
-  const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  // spritesheet combo 识别与 atlasWidth 透传在 scene stages
+  const msrc = readSceneSources({ includeEditorControls: false });
   check(/toLowerCase\(\)\s*===\s*"spritesheet"/.test(msrc),
     "main.ts 必须大小写无关地识别 spritesheet combo");
   check(/atlasWidth/.test(msrc), "main.ts 未把 atlasWidth/Height 透给渲染端");

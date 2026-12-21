@@ -18,7 +18,7 @@ import path from "node:path";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { ROOT, LIB, createChecker } from "./lib/verify-kit.mjs";
+import { ROOT, LIB, createChecker, hasLibrary, skipCorpus } from "./lib/verify-kit.mjs";
 
 const { check, fail, errors } = createChecker({ echo: true });
 
@@ -205,7 +205,7 @@ async function run(pkg, file, { name = "", visible = true } = {}) {
   let passes = 0;
   let falsePositives = 0;
   const samples = [];
-  for (const d of fs.readdirSync(LIB)) {
+  for (const d of (hasLibrary() ? fs.readdirSync(LIB) : [])) {
     if (!/^\d+$/.test(d)) continue;
     const pkgPath = path.join(LIB, d, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;

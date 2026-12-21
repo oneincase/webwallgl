@@ -26,7 +26,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { ROOT, LIB, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { ROOT, LIB, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources } from "./lib/verify-kit.mjs";
 import { packSourceProject } from "./dev-pack-pkg.mjs";
 
 const { check, fail, errors } = createChecker({ echo: true });
@@ -619,7 +619,7 @@ check(
 //   定案 = 显式忽略 + info 诊断；判据 = 语料普查基线 + 反向断言（引擎不得有直接读点）
 //   + 诊断函数的行为单测（真值才提示、每字段一次）+ 挂载点结构断言。
 const PARSE_REL = "renderer/vendor/we-scene/scene/parse.js";
-const SM_REL = "renderer/src/scene-mount.ts";
+const SM_REL = "renderer/src/scene/puppets.ts";
 const sha256File = (rel) => createHash("sha256").update(fs.readFileSync(path.join(ROOT, rel))).digest("hex");
 const dpDir = (name) => path.join(root, name);
 const dpPack = (name) => {
@@ -764,21 +764,46 @@ function g4Checks(api, tag) {
   let calls = 0;
   const seen = [];
   console.info = (...a) => { calls++; seen.push(a.join(" ")); };
-  let hitLed = null, hitLock = null, miss1 = null, miss2 = null;
+  let hitLed = null, hitBlock = null, miss1 = null, miss2 = null, missImpl = null;
   try {
     hitLed = api.noteUnsupportedObjectFields({ id: 11, ledsource: true });
     api.noteUnsupportedObjectFields({ id: 12, ledsource: true }); // 去重：不应再提示
     miss1 = api.noteUnsupportedObjectFields({ id: 13, ledsource: false });
-    miss2 = api.noteUnsupportedObjectFields({ id: 14, locktransforms: null });
-    hitLock = api.noteUnsupportedObjectFields({ id: 15, locktransforms: true });
+    miss2 = api.noteUnsupportedObjectFields({ id: 14, blockalign: null });
+    hitBlock = api.noteUnsupportedObjectFields({ id: 15, blockalign: true });
     miss1 = miss1 ?? api.noteUnsupportedObjectFields({ id: 16, blockalign: 0 });
+    missImpl = api.noteUnsupportedObjectFields({ id: 17, locktransforms: true, particlesrc: "particles/custom.json" });
   } finally {
     console.info = info;
   }
-  check(hitLed === "ledsource" && hitLock === "locktransforms", `G4 诊断：真值字段应被认出（ledsource / locktransforms），实际 ${hitLed} / ${hitLock}`);
+  check(hitLed === "ledsource" && hitBlock === "blockalign", `G4 诊断：剩余未实现真值字段应被认出（ledsource / blockalign），实际 ${hitLed} / ${hitBlock}`);
   check(miss1 === null && miss2 === null, `G4 诊断：false / null / 0 不算命中，实际 ${miss1} / ${miss2}`);
+  check(missImpl === null, `G4：已实现字段（locktransforms / particlesrc）不再触发忽略诊断，实际 ${missImpl}`);
   check(calls === 2, `G4 诊断：每个字段全进程只提示一次（期望 2 次，实际 ${calls}）`);
   check(seen[0] && seen[0].includes("ledsource") && seen[0].includes("显式忽略"), `G4 诊断文案应含字段名与「显式忽略」，实际 ${JSON.stringify(seen[0])}`);
+  // 已实现 G4 字段行为验收：locktransforms 锁变换 / particlesrc 覆盖粒子源
+  const lockScene = api.parseScene({
+    general: { orthogonalprojection: { width: 1000, height: 1000 } },
+    objects: [
+      { id: 1, name: "parent", origin: "100 100 0", scale: "1 1 1", angles: "0 0 0" },
+      { id: 2, name: "locked", parent: 1, locktransforms: true, origin: "10 20 0", scale: "1 1 1", angles: "0 0 0" },
+      { id: 3, name: "unlocked", parent: 1, locktransforms: false, origin: "10 20 0", scale: "1 1 1", angles: "0 0 0" },
+      { id: 4, name: "psOverride", particlesrc: "particles/override.json", particle: "particles/orig.json" },
+      { id: 5, name: "psNull", particlesrc: null, particle: "particles/starfield.json" },
+    ],
+  }, {});
+  const parentL = lockScene.layers.find((l) => l.id === 1);
+  const lockedL = lockScene.layers.find((l) => l.id === 2);
+  const unlockedL = lockScene.layers.find((l) => l.id === 3);
+  parentL.localOrigin[0] = 250;
+  parentL.localOrigin[1] = 180;
+  api.recomposeWorld(lockScene.layers, new Set([1, 2, 3]));
+  check(lockedL.origin[0] === 110 && lockedL.origin[1] === 120, `locktransforms=true 应锁住世界变换不跟父级变化，实际 [${lockedL.origin[0]}, ${lockedL.origin[1]}]`);
+  check(unlockedL.origin[0] === 260 && unlockedL.origin[1] === 200, `locktransforms=false 应跟随父级移动，实际 [${unlockedL.origin[0]}, ${unlockedL.origin[1]}]`);
+  const psOvL = lockScene.layers.find((l) => l.id === 4);
+  const psNullL = lockScene.layers.find((l) => l.id === 5);
+  check(psOvL.particle === "particles/override.json" && psOvL.particlesrc === "particles/override.json", `particlesrc 非空字符串应覆盖粒子源，实际 ${psOvL.particle}`);
+  check(psNullL.particle === "particles/starfield.json" && psNullL.particlesrc === null, `particlesrc 为 null 时回退 particle 字段（ricepod 语义），实际 ${psNullL.particle}`);
 }
 
 // —— 真语料：G3 三条样本 + G4 普查（只跑一次，用未变异的 scn）——
@@ -813,9 +838,11 @@ if (census.changes.length) console.log(`  - G3 语料唯一变化点：${census.
 const WORKSHOP_SKIN_SAMPLES = [];
 const WORKSHOP_SCAN = { pkgs: 0, numeric: 0, named: 0, scenes: 0, objects: 0, skinObjs: 0, tables: 0, nonArray: 0, malformed: [], badKey: [], badVal: [] };
 {
-  const dirs = fs.readdirSync(LIB).filter((x) => {
-    try { return fs.statSync(path.join(LIB, x)).isDirectory(); } catch { return false; }
-  });
+  const dirs = hasLibrary()
+    ? fs.readdirSync(LIB).filter((x) => {
+        try { return fs.statSync(path.join(LIB, x)).isDirectory(); } catch { return false; }
+      })
+    : [];
   for (const d of dirs) {
     const p = path.join(LIB, d, "scene.pkg");
     if (!fs.existsSync(p)) continue;
@@ -878,38 +905,42 @@ const WORKSHOP_SCAN = { pkgs: 0, numeric: 0, named: 0, scenes: 0, objects: 0, sk
     }
   }
   const S = WORKSHOP_SCAN;
-  check(S.pkgs >= 300, `工坊打包语料数量异常：${S.pkgs} 张 pkg（基线 364）—— 闸门判据可能空转`);
-  check(S.numeric >= 300 && S.named >= 10,
-    `工坊语料条目结构变化：数字 ${S.numeric} / 命名 ${S.named}（基线 348/16）—— 命名条目必须进扫描（skins 样本全在那里）`);
-  check(S.scenes >= 300, `工坊语料里能解出 scene.json 的只有 ${S.scenes} 张（基线 360）`);
-  check(S.objects >= 10000, `工坊语料对象只有 ${S.objects} 个（基线 ~14990）—— 不变性判据可能空转`);
-  check(S.skinObjs === 0, `工坊语料出现对象 skin 字段 ${S.skinObjs} 处（闸门假设「一个都没有」已失效，必须重跑不变性）`);
-  check(S.tables === 3, `工坊全量语料 skins 表数量变化：${S.tables}（task-35 基线 3：audiophile/fantasticcar/techno）—— 语料变了必须重跑键语义定案`);
-  check(S.nonArray === 0 && S.malformed.length === 0,
-    `工坊语料出现畸形 skins（非数组/套不是对象）：${S.malformed.slice(0, 3).join("；")} —— 引擎按「没写」回落，需人工定案`);
-  check(S.badKey.length === 0,
-    `键语义被反例推翻（键 ≠ 材质目录名）：${S.badKey.slice(0, 3).join("；")} —— applySkinToMaterialPath 判定需重定`);
-  check(S.badVal.length === 0,
-    `值语义被反例推翻（值不是纯基名）：${S.badVal.slice(0, 3).join("；")} —— 同上`);
-  const disc = WORKSHOP_SKIN_SAMPLES.find((s) => {
-    const set = s.skins[0];
-    if (!set || typeof set !== "object") return false;
-    const k = Object.keys(set)[0];
-    return !!k && k !== s.modelStem;
-  });
-  check(!!disc,
-    "「键 = 材质目录名」缺少判别性样本：需要一条「键 ≠ 模型 stem」的真样本（如 techno：键 techno / 模型 sphere）");
-  if (disc) {
-    const k = Object.keys(disc.skins[0])[0];
-    const dir = String(disc.materialPath || "").split("/").slice(-2, -1)[0];
-    check(k === dir, `判别性样本 ${disc.item}: 键 ${k} 必须等于材质目录 ${dir}（模型 stem 是 ${disc.modelStem}）`);
+  if (!hasLibrary()) {
+    skipCorpus("verify-defprojects 工坊打包皮肤语料");
+  } else {
+    check(S.pkgs >= 300, `工坊打包语料数量异常：${S.pkgs} 张 pkg（基线 364）—— 闸门判据可能空转`);
+    check(S.numeric >= 300 && S.named >= 10,
+      `工坊语料条目结构变化：数字 ${S.numeric} / 命名 ${S.named}（基线 348/16）—— 命名条目必须进扫描（skins 样本全在那里）`);
+    check(S.scenes >= 300, `工坊语料里能解出 scene.json 的只有 ${S.scenes} 张（基线 360）`);
+    check(S.objects >= 10000, `工坊语料对象只有 ${S.objects} 个（基线 ~14990）—— 不变性判据可能空转`);
+    check(S.skinObjs === 0, `工坊语料出现对象 skin 字段 ${S.skinObjs} 处（闸门假设「一个都没有」已失效，必须重跑不变性）`);
+    check(S.tables === 3, `工坊全量语料 skins 表数量变化：${S.tables}（task-35 基线 3：audiophile/fantasticcar/techno）—— 语料变了必须重跑键语义定案`);
+    check(S.nonArray === 0 && S.malformed.length === 0,
+      `工坊语料出现畸形 skins（非数组/套不是对象）：${S.malformed.slice(0, 3).join("；")} —— 引擎按「没写」回落，需人工定案`);
+    check(S.badKey.length === 0,
+      `键语义被反例推翻（键 ≠ 材质目录名）：${S.badKey.slice(0, 3).join("；")} —— applySkinToMaterialPath 判定需重定`);
+    check(S.badVal.length === 0,
+      `值语义被反例推翻（值不是纯基名）：${S.badVal.slice(0, 3).join("；")} —— 同上`);
+    const disc = WORKSHOP_SKIN_SAMPLES.find((s) => {
+      const set = s.skins[0];
+      if (!set || typeof set !== "object") return false;
+      const k = Object.keys(set)[0];
+      return !!k && k !== s.modelStem;
+    });
+    check(!!disc,
+      "「键 = 材质目录名」缺少判别性样本：需要一条「键 ≠ 模型 stem」的真样本（如 techno：键 techno / 模型 sphere）");
+    if (disc) {
+      const k = Object.keys(disc.skins[0])[0];
+      const dir = String(disc.materialPath || "").split("/").slice(-2, -1)[0];
+      check(k === dir, `判别性样本 ${disc.item}: 键 ${k} 必须等于材质目录 ${dir}（模型 stem 是 ${disc.modelStem}）`);
+    }
+    check(WORKSHOP_SKIN_SAMPLES.every((s) => String(s.materialPath || "").split("/").length >= 3),
+      "skins 样本的材质路径必须至少 3 段（materials/<目录>/<基名>.json）：引擎键口径取 seg[len-2]，" +
+      "而语料里 3129 个模型的 material 只有 2 段（materials/x.json），那类路径上皮肤表必然恒等 ⇒ 出现 2 段 + skins 需重新定案");
+    console.log(`  - 工坊全量语料：${S.pkgs} 张 pkg（数字 ${S.numeric} + 命名 ${S.named}）/ ${S.scenes} 个 scene.json / ${S.objects} 个对象；` +
+      `对象 skin 字段 ${S.skinObjs} 处；skins 表 ${S.tables} 张（真样本 ${WORKSHOP_SKIN_SAMPLES.length} 条：` +
+      `${WORKSHOP_SKIN_SAMPLES.map((s) => s.item).join("/")}）⇒ 闸门不开，行为逐位不变`);
   }
-  check(WORKSHOP_SKIN_SAMPLES.every((s) => String(s.materialPath || "").split("/").length >= 3),
-    "skins 样本的材质路径必须至少 3 段（materials/<目录>/<基名>.json）：引擎键口径取 seg[len-2]，" +
-    "而语料里 3129 个模型的 material 只有 2 段（materials/x.json），那类路径上皮肤表必然恒等 ⇒ 出现 2 段 + skins 需重新定案");
-  console.log(`  - 工坊全量语料：${S.pkgs} 张 pkg（数字 ${S.numeric} + 命名 ${S.named}）/ ${S.scenes} 个 scene.json / ${S.objects} 个对象；` +
-    `对象 skin 字段 ${S.skinObjs} 处；skins 表 ${S.tables} 张（真样本 ${WORKSHOP_SKIN_SAMPLES.length} 条：` +
-    `${WORKSHOP_SKIN_SAMPLES.map((s) => s.item).join("/")}）⇒ 闸门不开，行为逐位不变`);
 }
 
 /**
@@ -947,14 +978,14 @@ g3WorkshopChecks(scn, "");
 
 // —— 反向断言 + 读点结构（G3 接线 / G4 无直接读点）——
 const parseSrc = fs.readFileSync(path.join(ROOT, PARSE_REL), "utf8");
-const smSrc = fs.readFileSync(path.join(ROOT, SM_REL), "utf8");
+const smSrc = readSceneSources({ includeEditorControls: false });
 const srcHasG4Call = (src) => /const world = local\[i\][\s\S]{0,200}?noteUnsupportedObjectFields\(o\)/.test(src);
 /** G4 的源码结构断言（未变异源码 + 变异源码走同一条，保证变异红测不会与判据漂移） */
 const structuralG4 = (src) => check(srcHasG4Call(src), "G4：诊断必须挂在 parseScene 的逐对象循环里（唯一对象遍历点）");
 check(/export function resolveMaterial\(modelJson, skinIndex = null\)/.test(parseSrc),
   "G3：resolveMaterial 必须带默认 null 的 skinIndex 第二参（省略时与历史逐位一致）");
 structuralG4(parseSrc);
-check(/const skinIdx = scn\.skinIndexOf\(\(layer as any\)\.srcObject\)/.test(smSrc),
+check(/const skinIdx = scn\.skinIndexOf\((?:\(layer as [^)]+\)|layer)\.srcObject\)/.test(smSrc),
   "G3：.mdl 分支必须用对象闸门取 skin 索引");
 check(/if \(skinIdx !== null\) \{/.test(smSrc) && /readModelSkinTable\(layer\.model\)/.test(smSrc),
   "G3：只有对象写了 skin 才去读 sidecar（普通模型零额外 I/O）");
@@ -962,7 +993,7 @@ check(/scn\.resolveMaterial\(model, scn\.skinIndexOf\(/.test(smSrc),
   "G3：image→model json 路径必须把 skin 索引喂给 resolveMaterial");
 const idxCalls = (smSrc.match(/scn\.skinIndexOf\(/g) || []).length;
 check(idxCalls >= 4, `G3：皮肤闸门应覆盖 .mdl 分支 / 模型 json 分支 / 普通 image 路径 / 克隆路径，实际 ${idxCalls} 处`);
-check(/skinIdxPuppet !== null && Array\.isArray\(\(model as any\)\.skins\)/.test(smSrc),
+check(/skinIdxPuppet !== null && Array\.isArray\((?:\(model as [^)]+\)|model)\.skins\)/.test(smSrc),
   "G3：puppet 分支用对象模型 json 自带的 skins（不第二次 I/O）");
 
 const engineFiles = [];
@@ -983,14 +1014,18 @@ const directReads = (field) => {
   }
   return { n, where: [...where] };
 };
-for (const f of ["locktransforms", "ledsource", "blockalign", "particlesrc"]) {
+for (const f of ["ledsource", "blockalign"]) {
   const r = directReads(f);
   check(r.n === 0, `G4 反向断言：引擎不得有「读对象 ${f}」的直接读点（定案=显式忽略；实际 ${r.n} 处：${r.where.join("、")}）`);
 }
 check(directReads("reflected").n >= 1,
-  "G4 反向断言自查：reflected 是已实现字段，应至少有 1 处读点（否则上面 4 条 0 断言可能因正则写错而空转）");
+  "G4 反向断言自查：reflected 是已实现字段，应至少有 1 处读点（否则上面 2 条 0 断言可能因正则写错而空转）");
 check(directReads("skin").n >= 1,
-  "G4 反向断言自查：skin 是本轮新实现字段，应至少有 1 处读点（同上）");
+  "G4 反向断言自查：skin 是已实现字段，应至少有 1 处读点（同上）");
+check(directReads("locktransforms").n >= 1,
+  "G4 正向断言：locktransforms 已实现，引擎应至少有 1 处读点");
+check(directReads("particlesrc").n >= 1,
+  "G4 正向断言：particlesrc 已实现，引擎应至少有 1 处读点");
 check(parseSrc.includes("G4_IGNORED_FIELDS") && parseSrc.includes("noteUnsupportedObjectFields"),
   "G4：parse.js 里应有被忽略字段表与诊断函数（判据 10 的源码面）");
 
@@ -1045,7 +1080,7 @@ const G3_MUTATIONS = [
   { name: "M1 对象闸门失效（skinIndexOf 永远 null）", from: "  const raw = srcObject.skin\n", to: "  const raw = null // MUT\n" },
   { name: "M2 忽略 skin 索引（永远第 0 套）", from: "  const n = Number.isInteger(skinIndex) && skinIndex >= 0 && skinIndex < skins.length ? skinIndex : 0\n", to: "  const n = 0 // MUT\n" },
   { name: "M3 皮肤值允许路径分隔符", from: "  if (/[\\\\/]/.test(next) || next === '.' || next === '..') return materialPath\n", to: "  if (false) return materialPath // MUT\n" },
-  { name: "M4 被忽略字段表清空", from: "const G4_IGNORED_FIELDS = ['locktransforms', 'ledsource', 'blockalign', 'particlesrc']\n", to: "const G4_IGNORED_FIELDS = [] // MUT\n" },
+  { name: "M4 被忽略字段表清空", from: "const G4_IGNORED_FIELDS = ['ledsource', 'blockalign']\n", to: "const G4_IGNORED_FIELDS = [] // MUT\n" },
   { name: "M6 0 号皮肤走恒等捷径", from: "  const set = skins[n]\n", to: "  if (n === 0) return materialPath // MUT\n  const set = skins[n]\n" },
   { name: "M7 皮肤索引不收纯数字字符串", from: "  if (typeof raw === 'string' && /^\\s*-?\\d+\\s*$/.test(raw)) return parseInt(raw, 10)\n", to: "" },
   // task-35：键/值语义变异 —— 只跑 g3WorkshopChecks（工坊全量真样本），证明新样本判据不是空转。
@@ -1066,6 +1101,10 @@ const G3_MUTATIONS = [
 const shaBefore = sha256File(PARSE_REL);
 const shaBeforeSm = sha256File(SM_REL);
 for (const m of G3_MUTATIONS) {
+  if (m.checks && !WORKSHOP_SKIN_SAMPLES.length) {
+    skipCorpus(`verify-defprojects 变异 ${m.name}`);
+    continue;
+  }
   const mark = errors.length;
   let added = 0, note = "";
   try {

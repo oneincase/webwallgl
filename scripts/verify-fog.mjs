@@ -43,7 +43,7 @@ function check(ok, msg) {
 
 const raw = (rel) => fs.readFileSync(join(ROOT, rel), "utf8");
 const MDL = "renderer/vendor/we-scene/render/mdl.js";
-const MOUNT = "renderer/src/scene-mount.ts";
+const MOUNT = "renderer/src/scene/puppets.ts";
 
 /** 切片：scene-mount.ts 里生成 sceneFog 的那段 IIFE（从声明到 `})();`） */
 function extractSceneFogIIFE() {
@@ -105,17 +105,15 @@ console.log("\n[B] 场景字段 → Params 换算（真跑 scene-mount.ts 切片
   if (!iife) {
     check(false, `必须能在 ${MOUNT} 里定位到 \`const sceneFog = (() => {\` … \`})();\` 这段换算（形状变了就要同步改本判据）`);
   } else {
-    // TS → JS：本切片里只有两种类型语法 —— `(scene as any)` 与参数上的 `: any|string|number`。
-    // 断言剥之前标记都在（源码形状没变），剥之后全消失，再交给 new Function 编译；
+    // TS → JS：剥除参数与局部类型注解（`: any|string|number` 及可选 `(scene as ...)`），交给 new Function 编译；
     // 将来若引入别的注解，编译会直接抛错（响亮失败），不会静默漏判。
-    const hadAsAny = /\(scene as any\)/.test(iife);
     const hadAnnotations = /:\s*(any|string|number)\b/.test(iife);
-    check(hadAsAny && hadAnnotations, "切片里必须仍带 `(scene as any)` 与类型注解（若源码改了形状，本判据要跟着改，不能静默跳过）");
+    check(hadAnnotations, "切片里必须仍带类型注解（若源码改了形状，本判据要跟着改，不能静默跳过）");
 
     let stripped = 0;
-    let js = iife.replace("(scene as any)", () => (stripped++, "(scene)"));
+    let js = iife.replace(/\(scene as [^)]+\)/g, () => (stripped++, "(scene)"));
     js = js.replace(/:\s*(any|string|number)\b/g, () => (stripped++, ""));
-    check(!/:\s*(any|string|number)\b/.test(js) && !/as any/.test(js), `类型注解必须全部剥净（共剥 ${stripped} 处）`);
+    check(!/:\s*(any|string|number)\b/.test(js) && !/\bas\s+any\b/.test(js), `类型注解必须全部剥净（共剥 ${stripped} 处）`);
 
     let sceneFog = null;
     try {

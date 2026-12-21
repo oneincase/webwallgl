@@ -26,7 +26,7 @@
  */
 import fs from "node:fs";
 import { join } from "node:path";
-import { ROOT, LIB, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { ROOT, LIB, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker();
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
@@ -130,8 +130,8 @@ check(/parts: mdl\.parts \|\| singleSub\?\.parts \|\| null/.test(mdlCode),
   "伪网格（meshes.length === 1）也必须透传 parts，否则掩码分支永不触发");
 check(/maskBlocks/.test(parseSrc) && /partIdsA/.test(parseSrc) && /partIdsB/.test(parseSrc) && /matPath/.test(parseSrc),
   "mdl-parse.js 解析掩码块并产出 maskBlocks[{leadingA,matPath,partIdsA,partIdsB}]");
-const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-check(/maskTextures: \(layer as any\)\.maskTextures \|\| null/.test(mountSrc),
+const mountSrc = readSceneSources({ includeEditorControls: false });
+check(/maskTextures:\s*(?:\(layer as [^)]+\)|layer)\.maskTextures \|\| null/.test(mountSrc),
   "宿主把 maskTextures 透传给 mdlRenderer.draw（漏转发等于这条通道在实机上从未生效）");
 // ★掩码像素级取证（2026-10-12，靠逐步 getError + readPixels 才挖到）暴露的三个「静默失效」
 // 断点，每个都让这条通道在实机上变成空操作，而画面上只会表现为「眨眼还是老样子」：
@@ -158,6 +158,7 @@ check(/gl\.bindTexture\(gl\.TEXTURE_2D, prevBind\)/.test(mdlCode),
 
 // ---------------------------------------------------------------- 语料
 function loadScene(id) {
+  if (!hasLibrary()) return null;
   const dir = join(LIB, id);
   const pkgPath = join(dir, "scene.pkg");
   if (fs.existsSync(pkgPath)) {
@@ -209,7 +210,9 @@ const scanned = { puppets: 0, anims: 0, withCurves: 0, badLen: 0, badVal: 0 };
 const maskScan = { puppets: 0, blocks: 0, bad: 0, noCurves: 0 };
 
 // B. 解析锁：全库扫一遍（≈5s），把「字节走位被改坏」锁住
-{
+if (!hasLibrary()) {
+  skipCorpus("verify-blink 全库 blend_curves / 掩码扫描");
+} else {
   for (const d of fs.readdirSync(LIB)) {
     const pkgPath = join(LIB, d, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;

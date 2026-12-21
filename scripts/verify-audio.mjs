@@ -16,7 +16,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp, createChecker } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, readSceneSources } from "./lib/verify-kit.mjs";
 const { createSimulatedAudio, audioResponse, fillAudioBuffers } = await imp(
   "renderer/vendor/we-scene/render/audio.js",
 );
@@ -82,13 +82,13 @@ const { check, errors } = createChecker();
       check(Number.isFinite(s.level), `负时间 t=${t}: level 非有限`);
     }
     // 接线断言：帧循环的场景时间必须钳非负（负 t 对一切下游无意义）
-    const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const mountSrc = readSceneSources({ includeEditorControls: false });
     // 编辑器时钟（W1）把原式泛化成 sceneTimeAt：缺省参数下必须与
     // (now - start - pauseAccum) / 1000 等价，且整体钳非负。
     check(
-      /const t = sceneTimeAt\(now, forced \? pausedTotal\(now\) : pauseAccum\)/.test(mountSrc) &&
+      /const t = sceneTimeAt\(now, forced \? pausedTotal\(now\) : getPauseAccum\(\)\)/.test(mountSrc) &&
         /const sceneTimeAt = \(now: number, paused: number\) =>\s*Math\.max\(0, clockBase \+ \(\(now - clockAnchor - \(paused - clockPauseAtAnchor\)\) \/ 1000\) \* clockScale\)/.test(mountSrc) &&
-        /let clockBase = 0;\s*let clockAnchor = start;\s*let clockPauseAtAnchor = 0;\s*let clockScale = 1;/.test(mountSrc),
+        /let clockBase =[^;]+;\s*let clockAnchor = start;\s*let clockPauseAtAnchor = 0;\s*let clockScale = 1;/.test(mountSrc),
       "帧循环的场景时间必须钳非负（首帧 rAF 时间戳可早于挂载时刻），缺省时钟参数须与原式等价",
     );
   }
@@ -531,8 +531,8 @@ export function update(value) {
   // 频段 ≥0.5，×2 一类增益会让 min(1) 把全频段钳到 1 —— 音量一开音频响应成
   // 满幅直线，静音回落模拟源才正常（用户实测 35 张 BGM 壁纸）。
   {
-    const src = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-    const m = /const BGM_SPECTRUM_GAIN = ([\d.]+)/.exec(src);
+    const src = readSceneSources({ includeEditorControls: false });
+    const m = /(?:export )?const BGM_SPECTRUM_GAIN = ([\d.]+)/.exec(src);
     check(!!m, "scene-mount 应有 BGM_SPECTRUM_GAIN 常量");
     const g = m ? Number(m[1]) : 0;
     check(g > 0 && g <= 1, `BGM_SPECTRUM_GAIN 应在 (0,1]，实得 ${g}（>1 会全频段钳满成直线）`);
@@ -574,7 +574,7 @@ export function update(value) {
       a.dispose();
     }
     // 接线判据：首帧链上必须排 flush；脚本触发的 play() 路径必须先补路由
-    const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const msrc = readSceneSources({ includeEditorControls: false });
     const flushWired = /rt\.onFirstFrame = \(\) => \{[\s\S]{0,200}?bgm\.flush\(\)/.test(msrc);
     check(flushWired, "P1-4: scene-mount 必须把 bgm.flush 挂进首帧链（AudioContext 挪到首帧后）");
     check(/bgm\.flush\(\);[\s\S]{0,120}?bgm\.resume\(\)/.test(msrc),

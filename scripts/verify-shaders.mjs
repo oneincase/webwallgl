@@ -29,7 +29,7 @@ import fs from "node:fs";
 import { stripComments as stripCommentsShared } from "./lib/source-scan.mjs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { hlsl2glsl } = await imp("renderer/vendor/we-scene/render/hlsl2glsl.js");
 const { WE_SHADER_HEADERS } = await imp("renderer/vendor/we-scene/headers.ts");
 const { WE_BUILTIN_SHADERS } = await imp("renderer/vendor/we-scene/shaders-builtin.ts");
@@ -437,13 +437,16 @@ const providedMacros = providedMacroNames();
 
 const items = onlyItem
   ? [onlyItem]
-  : fs.readdirSync(LIB).filter((d) => {
-      try {
-        return fs.statSync(join(LIB, d)).isDirectory();
-      } catch {
-        return false;
-      }
-    });
+  : hasLibrary()
+    ? fs.readdirSync(LIB).filter((d) => {
+        try {
+          return fs.statSync(join(LIB, d)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+    : [];
+if (!items.length && !onlyItem) skipCorpus("verify-shaders 全库 shader 转译扫描");
 
 let totalShaders = 0;
 let okShaders = 0;
@@ -629,7 +632,7 @@ const wireErrors = [];
   if (attachLayerMaterialEffect({ effects: [] }, { shader: "genericimage4", textures: ["x"] })) {
     wireErrors.push("genericimage4 不得被挂进效果链");
   }
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   if (!/attachLayerMaterialEffect/.test(mountSrc)) {
     wireErrors.push("scene-mount.ts 未调用 attachLayerMaterialEffect（图层材质 shader 没接线）");
   }
@@ -804,7 +807,7 @@ const wireErrors = [];
       }
     }
     // 4) 接线：renderer.js 的合成判定必须走共享纯函数
-    const rndSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rndSrc = readRendererSources();
     if (!/containerAlphaMeaningful = chainAlphaMeaningful\(chainFragGlsl\)/.test(rndSrc)) {
       wireErrors.push("renderer.js 容器 alpha 判定必须调用 chainAlphaMeaningful(chainFragGlsl)");
     }
@@ -2051,7 +2054,7 @@ const wireErrors = [];
   // 源码守卫：bindConstants 必须走小写索引 + 小写「已提供」集合（两条缺一条，
   // 大写键的值要么查不到、要么设完又被 default 二次覆盖）
   {
-    const src = fs.readFileSync(rendererPath, "utf8");
+    const src = readRendererSources();
     if (!/function bindConstants\(uni, constants, matMeta\) \{\s*\n\s*const lowerIndex = indexMatMetaLower\(matMeta\)/.test(src)) {
       cErr.push("bindConstants 必须先建小写索引（indexMatMetaLower）");
     }
@@ -2264,7 +2267,7 @@ const wireErrors = [];
 // 注意：源码级守卫必须**先剥注释**再匹配。第一版没剥，结果被我自己那段
 // 「这里原来是 msaaTarget = null」的解释性注释判红（同源坑：模板字面量里的 `\/`）。
 {
-  const src = stripComments(fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8"));
+  const src = stripComments(readRendererSources());
   const bare = [];
   const lines = src.split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -2396,7 +2399,7 @@ const wireErrors = [];
     }
   }
   // ⑤ 接线（文本判据，锁三处成对改动不散架）：
-  const rndSrc22 = readText(fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js")));
+  const rndSrc22 = readRendererSources();
   if (!/passQuadYUp\(outFBO\.width, outFBO\.height\)/.test(rndSrc22)) {
     wireErrors.push("效果 pass 的像素 quad 必须用 passQuadYUp（y 向上，issue #22）");
   }
@@ -2447,7 +2450,7 @@ const wireErrors = [];
     }
   }
   // ② 接线：src 缓存带 vertexDisplace；pass 循环有 one-shot 裁切诊断（层+shader 去重）
-  const rndSrc23 = readText(fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js")));
+  const rndSrc23 = readRendererSources();
   if (!/vertexDisplace:/.test(rndSrc23)) {
     wireErrors.push("getEffectProgram 的 src 缓存必须带 vertexDisplace 标志（#23 检测点）");
   }
@@ -2530,14 +2533,14 @@ const wireErrors = [];
     }
   }
   // ② 接线（文本判据，锁六处联动不散架）
-  const rndSrcP1 = readText(fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js")));
+  const rndSrcP1 = readRendererSources();
   if (!/if \(layer\.isText && effects\.length\)/.test(rndSrcP1)) {
     wireErrors.push("外扩 padding 必须只对文字层启用（2748169441/3470764447 的剪切造型是用户确认的，非文字层不得动）");
   }
   if (!/Math\.min\(padPx, Math\.floor\(0\.5 \* Math\.min\(fboW, fboH\)\)\)/.test(rndSrcP1)) {
     wireErrors.push("外扩预算 P ≤ 0.5×min(fboW,fboH) 必须存在（防极端 inset 撑爆显存/改变造型）");
   }
-  if (!/getFBO\(chainW, chainH, 'ping'\)/.test(rndSrcP1) || !/mat4Ortho\(-padPx, fboW \+ padPx, -padPx, fboH \+ padPx, -10000, 10000\)/.test(rndSrcP1)) {
+  if (!/(?:fboSys\.)?getFBO\(chainW, chainH, 'ping'\)/.test(rndSrcP1) || !/mat4Ortho\(-padPx, fboW \+ padPx, -padPx, fboH \+ padPx, -10000, 10000\)/.test(rndSrcP1)) {
     wireErrors.push("外扩链 FBO 尺寸与 copy 内区 MVP 必须成对（ortho(-P,w+P,-P,h+P)）");
   }
   if (!/if \(padPx > 0 && entry === passInput\) t = \{ tex: t\.tex, width: fboW, height: fboH \}/.test(rndSrcP1) ||
@@ -2578,7 +2581,7 @@ const wireErrors = [];
     }
   }
   // ③ 接线：自引用检测 + 反转闸门 + 颜色转写 + one-shot 诊断
-  const rndSrcSR = readText(fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js")));
+  const rndSrcSR = readRendererSources();
   if (!/compositeObjectId\(nm\) !== layer\.id/.test(rndSrcSR)) {
     wireErrors.push("pass 循环必须检测「贴图 = 自己的合成 RT」的自引用（3815761795）");
   }

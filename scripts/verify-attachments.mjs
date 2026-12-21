@@ -15,7 +15,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { LIB, ROOT, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources } from "./lib/verify-kit.mjs";
 
 const { check, fail, errors } = createChecker({ echo: true });
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
@@ -104,7 +104,7 @@ function neckOf(parent, attName) {
     "followAttachments 必须从子孙绑定快照重写（attachBase 优先、退回挂载期 s.x/s.y），" +
     "不能只写 f.layer、也不能拿 layer.origin 当基准累加");
 
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   check(/applyAttachmentBindOrigins\s*\(/.test(mount),
     "scene-mount 未调用 applyAttachmentBindOrigins（静态定位不会生效）");
   check(/followAttachments\s*\(/.test(mount),
@@ -766,7 +766,8 @@ function neckOf(parent, attName) {
 }
 
 if (skipped.size >= FIXTURE_COUNT - 1) {
-  fail(`对照壁纸几乎全部缺席（跳过 ${skipped.size} 张），附着点语义未被实测`);
+  if (!hasLibrary()) skipCorpus("verify-attachments 对照壁纸", `${skipped.size} 张缺失`);
+  else fail(`对照壁纸几乎全部缺席（跳过 ${skipped.size} 张），附着点语义未被实测`);
 }
 if (errors.length) {
   console.error(`\nverify-attachments：${errors.length} 项失败`);

@@ -21,7 +21,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp, createChecker, dec } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
 const { buildCamera } = await imp("renderer/vendor/we-scene/render/math.js");
 
@@ -147,7 +147,7 @@ const num = (v, d) => {
       check(zc <= 30, `节拍过快：${axis} 轴 10s 过零 ${zc} 次（>30 说明不是慢节拍模型）`);
     }
     // 源码守卫：节拍表 + 新幅度比例必须在场，旧正弦标定不得残留
-    const src = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const src = readRendererSources();
     const fnSrc = src.slice(src.indexOf("function cameraShakeOffset"), src.indexOf("function cameraShakeOffset") + 2000);
     check(/SHAKE_DIRS/.test(fnSrc), "cameraShakeOffset 必须是 8 方向节拍模型（SHAKE_DIRS 表）");
     check(/Math\.min\(viewW, viewH\) \* 0\.01/.test(fnSrc), "幅度必须是 amp·min(viewW,viewH)·0.01（±1% 短边）");
@@ -247,7 +247,7 @@ const num = (v, d) => {
       const pkg = parsePkg(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
       const g = JSON.parse(dec.decode(getEntry(pkg, "scene.json"))).general;
       check(g.orthogonalprojection === null, `三体 scene.json 的 orthogonalprojection 应为 null，实得 ${JSON.stringify(g.orthogonalprojection)}`);
-      const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+      const mountSrc = readSceneSources({ includeEditorControls: false });
       check(
         !/general\.orthogonalprojection\s*=(?!=)/.test(mountSrc) && !/\?\?\s*\(\s*general\.orthogonalprojection\s*=/.test(mountSrc),
         "装配期不得往 general.orthogonalprojection 写值（写空对象会让透视场景退回正交 = 全黑）",
@@ -307,8 +307,8 @@ const num = (v, d) => {
 // 小点，整屏近黑（实测 mean 0.44 / 无天空盒）。修法：加 u_keepZ，透视才传 1。
 {
   const mdlSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/mdl.js"), "utf8");
-  const rndSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const rndSrc = readRendererSources();
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   check(/uniform float u_keepZ;/.test(mdlSrc), "mdl 顶点着色器必须有 u_keepZ");
   check(
     /gl_Position = u_mvp \* vec4\(local\.xy, local\.z \* u_keepZ, 1\.0\)/.test(mdlSrc) ||
@@ -324,8 +324,8 @@ const num = (v, d) => {
   check(/keepZ: !!o\.keepZ/.test(mountSrc), "宿主必须把 o.keepZ 透传给 mdlRenderer.draw");
 
   // 语料事实：2D 场景里确实存在 z 很深的 puppet 网格，所以「一律保留 z」是错的
-  const deepZ = [];
-  if (fs.existsSync(join(LIB, "3737267090", "scene.pkg"))) {
+  if (hasLibrary() && fs.existsSync(join(LIB, "3737267090", "scene.pkg"))) {
+    const deepZ = [];
     const { parseMDL } = await imp("renderer/vendor/we-scene/render/mdl-parse.js");
     const buf = fs.readFileSync(join(LIB, "3737267090", "scene.pkg"));
     const pkg = parsePkg(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
@@ -336,12 +336,14 @@ const num = (v, d) => {
       for (let i = 2; i < m.positions.length; i += 3) zmax = Math.max(zmax, Math.abs(m.positions[i]));
       deepZ.push({ id: "3737267090", zmax });
     }
+    check(deepZ.length > 0 && deepZ[0].zmax > 10, `2D 人物网格必须仍有深 z（否则 keepZ 的闸门没有意义）实得 ${JSON.stringify(deepZ)}`);
+  } else {
+    skipCorpus("3737267090 2D 深 z 语料");
   }
-  check(deepZ.length > 0 && deepZ[0].zmax > 10, `2D 人物网格必须仍有深 z（否则 keepZ 的闸门没有意义）实得 ${JSON.stringify(deepZ)}`);
 }
 
 // ---------- 2d. 3509243656 真 3D mdl（直接挂 model，不经 puppet json）----------
-if (fs.existsSync(join(LIB, "3509243656", "scene.pkg"))) {
+if (hasLibrary() && fs.existsSync(join(LIB, "3509243656", "scene.pkg"))) {
   const { parseMDL } = await imp("renderer/vendor/we-scene/render/mdl-parse.js");
   const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
   const buf = fs.readFileSync(join(LIB, "3509243656", "scene.pkg"));
@@ -396,7 +398,7 @@ if (fs.existsSync(join(LIB, "3509243656", "scene.pkg"))) {
 }
 
 // ---------- 3. 库内数据分布（防止实现假设与真实数据脱节） ----------
-if (fs.existsSync(LIB)) {
+if (hasLibrary()) {
   const ids = fs.readdirSync(LIB).filter((d) => fs.existsSync(join(LIB, d, "scene.pkg")));
   let fadeOn = 0, fadeMissing = 0, shakeOn = 0, total = 0;
   const shakeParams = [];
@@ -449,7 +451,7 @@ if (fs.existsSync(LIB)) {
 
 // ---------- 4. renderer.js 必须真的接了这两个特性 ----------
 {
-  const src = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const src = readRendererSources();
   check(/camerafade/.test(src), "renderer.js 未引用 camerafade");
   check(/camerashake/.test(src), "renderer.js 未引用 camerashake");
   check(/fadeEnabled\s*\(/.test(src), "renderer.js 未调用 fadeEnabled（淡入未接线）");
@@ -577,7 +579,7 @@ if (fs.existsSync(LIB)) {
 
   // 5f) 接线断言（renderer.js / hittest.js / text.js / scene-mount.ts）
   {
-    const src2 = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const src2 = readRendererSources();
     check(/buildLayerPerspectiveVP/.test(src2), "renderer.js 未引用 buildLayerPerspectiveVP（透视 VP 未接线）");
     check(/layer\.perspective\s*&&\s*viewProjPersp/.test(src2), "renderer.js 主循环必须按层选透视 VP（layerVP）");
     // 旋转顺序必须与 WE 重实现一致：Rz 之后接 Ry 再接 Rx（M = T·Rz·Ry·Rx）。
@@ -594,7 +596,7 @@ if (fs.existsSync(LIB)) {
     const txt = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/text.js"), "utf8");
     check(/set perspective\(v\) \{ if \(layer\) layer\.perspective = !!v \}/.test(txt),
       "对象层代理必须有 perspective setter（脚本 thisLayer.perspective=true 才能落到图层）");
-    const mnt = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const mnt = readSceneSources({ includeEditorControls: false });
     check(/getPerspectiveEye/.test(mnt), "scene-mount.ts 必须把 perspEye 传给 hitTestLayers");
   }
 }
@@ -678,7 +680,7 @@ if (fs.existsSync(LIB)) {
 
   // 真实语料
   const pkgPath = join(LIB, "3281559867", "scene.pkg");
-  if (fs.existsSync(pkgPath)) {
+  if (hasLibrary() && fs.existsSync(pkgPath)) {
     const pkg = parsePkg(new Uint8Array(fs.readFileSync(pkgPath)));
     const doc2 = JSON.parse(dec.decode(getEntry(pkg, "scripts/camera_paths_1129.json")));
     const path2 = createCameraPath(doc2, "random");
@@ -981,7 +983,7 @@ if (fs.existsSync(LIB)) {
     let unknownSolid = 0;
     const qmHist = {};
     const solid = [];
-    for (const d of fs.readdirSync(LIB)) {
+    for (const d of (hasLibrary() ? fs.readdirSync(LIB) : [])) {
       const pkgPath2 = join(LIB, d, "scene.pkg");
       if (!fs.existsSync(pkgPath2)) continue;
       let pkg2 = null;

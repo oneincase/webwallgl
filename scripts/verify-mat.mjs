@@ -76,6 +76,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { readRendererSources } from "./lib/verify-kit.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -235,7 +236,7 @@ console.log(
 );
 {
   const RES = join(ROOT, "renderer/vendor/we-scene/");
-  const rendererSrc = fs.readFileSync(join(R, "renderer.js"), "utf8");
+  const rendererSrc = readRendererSources();
   const mdlSrc = fs.readFileSync(join(R, "mdl.js"), "utf8");
   const particlesSrc = fs.readFileSync(join(R, "particles.js"), "utf8");
   const headersSrc = fs.readFileSync(join(RES, "headers.ts"), "utf8");
@@ -390,7 +391,7 @@ console.log(
 
 console.log("\n[5] M1.7 g_Texture0Resolution 的 .zw：效果链=宽高、粒子=倒数（G4，已知不一致）");
 {
-  const rendererSrc = fs.readFileSync(join(R, "renderer.js"), "utf8");
+  const rendererSrc = readRendererSources();
   const particlesSrc = fs.readFileSync(join(R, "particles.js"), "utf8");
 
   // 效果链：resolutions.set(ti, [t.width, t.height, t.width, t.height])，再逐分量原样上传
@@ -453,7 +454,7 @@ console.log("\n[6] M1.2 combo 键：引擎注入面防漂移 + 未知键「不�
 {
   const hlslSrc = fs.readFileSync(join(R, "hlsl2glsl.js"), "utf8");
   const preSrc = fs.readFileSync(join(R, "hlsl-preprocessor.js"), "utf8");
-  const rendererSrc = fs.readFileSync(join(R, "renderer.js"), "utf8");
+  const rendererSrc = readRendererSources();
   const { hlsl2glsl } = await import(pathToFileURL(join(R, "hlsl2glsl.js")).href);
   const { preprocess } = await import(pathToFileURL(join(R, "hlsl-preprocessor.js")).href);
 

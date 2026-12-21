@@ -27,7 +27,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { LIB, ROOT, createChecker, imp } from './lib/verify-kit.mjs'
+import { LIB, ROOT, createChecker, imp, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from './lib/verify-kit.mjs'
 
 // headers.ts 由 Node 24 的类型擦除直接载入（verify-kit 的 imp）。
 // 不能再拷到 os.tmpdir() 转译：headers.ts 新增了相对 import（./render/renderer-glsl.js），
@@ -134,10 +134,10 @@ console.log('\n【1. OBB hit-test】')
   //      整帧相关 0.900，逐特征平均|Δ亮度|全面最优（补#487 11.5 / 无静态项 42.1 /
   //      y 反号 36.6；刀 19.6 / 45.5 / 100.9）。
   {
-    const rdSrc = fs.readFileSync(path.join(ROOT, 'renderer/vendor/we-scene/render/renderer.js'), 'utf8')
+    const rdSrc = readRendererSources()
     const htSrc = fs.readFileSync(path.join(ROOT, 'renderer/vendor/we-scene/render/hittest.js'), 'utf8')
     const mathSrc = fs.readFileSync(path.join(ROOT, 'renderer/vendor/we-scene/render/math.js'), 'utf8')
-    const mountSrc = fs.readFileSync(path.join(ROOT, 'renderer/src/scene-mount.ts'), 'utf8')
+    const mountSrc = readSceneSources({ includeEditorControls: false })
     const parseSrc = fs.readFileSync(path.join(ROOT, 'renderer/vendor/we-scene/scene/parse.js'), 'utf8')
 
     if (!/layerParallaxOffset\(layer,\s*parallaxCtx\)/.test(rdSrc))
@@ -578,14 +578,16 @@ console.log('\n【3. 指针源状态机】')
 
   // 宿主循环必须在 render 完成后再 beginFrame（接线守卫，防把调用点挪回消费前）
   {
-    const mountSrc = fs.readFileSync(path.join(ROOT, 'renderer/src/scene-mount.ts'), 'utf8')
-    const beginIdx = mountSrc.indexOf('pointerSrc.beginFrame()')
-    const renderIdx = mountSrc.search(/renderer\s*\n\s*\.render\(/)
-    if (beginIdx < 0) fail('scene-mount 不再调用 pointerSrc.beginFrame()')
-    else if (renderIdx < 0) fail('scene-mount 找不到 renderer.render 调用')
-    else if (beginIdx < renderIdx) {
+    const scriptsSrc = fs.readFileSync(path.join(ROOT, 'renderer/src/scene/scripts.ts'), 'utf8')
+    const loopSrc = fs.readFileSync(path.join(ROOT, 'renderer/src/scene/loop.ts'), 'utf8')
+    const hasAfterHook = /const afterFrameRendered =[\s\S]*?pointerSrc\.beginFrame\(\)/.test(scriptsSrc)
+    const afterIdx = loopSrc.indexOf('afterFrameRendered(')
+    const renderIdx = loopSrc.search(/renderer\s*\n\s*\.render\(/)
+    if (!hasAfterHook) fail('scene/scripts 不再调用 pointerSrc.beginFrame()')
+    else if (renderIdx < 0) fail('scene/loop 找不到 renderer.render 调用')
+    else if (afterIdx < 0 || afterIdx < renderIdx) {
       fail('pointerSrc.beginFrame() 在 renderer.render 之前：帧间位移被抹成 0，cursorripple 不触发')
-    } else ok('scene-mount 在 render 完成后再 beginFrame（消费时 delta 非零）')
+    } else ok('scene/loop 在 render 完成后经 afterFrameRendered 调 pointerSrc.beginFrame()（消费时 delta 非零）')
   }
 
   // leftDown 只跟左键
@@ -767,7 +769,7 @@ console.log('\n【3.5 外部指针注入（宿主推送通道）】')
 
   // 接线守卫：装配层必须把注入出口挂到 rt.pointerCtl，适配层才能经 __wp 转发。
   {
-    const mountSrc = fs.readFileSync(path.join(ROOT, 'renderer/src/scene-mount.ts'), 'utf8')
+    const mountSrc = readSceneSources({ includeEditorControls: false })
     if (!/rt\.pointerCtl\s*=/.test(mountSrc)) {
       fail('scene-mount 未挂 rt.pointerCtl：__wp.pushPointer 会静默无效（壁纸永不响应鼠标）')
     } else if (!mountSrc.includes('pushExternal')) {
@@ -809,7 +811,7 @@ console.log('\n【3.5 外部指针注入（宿主推送通道）】')
 // --------------------------------------- 4. 全库 cursor* 回调过沙箱
 console.log('\n【4. 全库 cursor* 回调沙箱求值】')
 {
-  const ids = fs.existsSync(LIB) ? fs.readdirSync(LIB).filter((d) => {
+  const ids = hasLibrary() ? fs.readdirSync(LIB).filter((d) => {
     try { return fs.statSync(path.join(LIB, d)).isDirectory() } catch { return false }
   }) : []
   if (ids.length === 0) {
@@ -920,7 +922,7 @@ console.log('\n【4. 全库 cursor* 回调沙箱求值】')
 // -------------------------------------- 5. 指针 shader 转译产物
 console.log('\n【5. 指针 shader 转译产物】')
 {
-  const ids = fs.existsSync(LIB) ? fs.readdirSync(LIB).filter((d) => {
+  const ids = hasLibrary() ? fs.readdirSync(LIB).filter((d) => {
     try { return fs.statSync(path.join(LIB, d)).isDirectory() } catch { return false }
   }) : []
   const dec = (b) => new TextDecoder().decode(b).replace(/^\uFEFF/, '')
@@ -955,7 +957,7 @@ console.log('\n【5. 指针 shader 转译产物】')
   if (missingInc > 0) fail(`${missingInc} 个产物有 include 缺失`)
   else ok('无 include 缺失（7 个公共头齐备）')
   // 防回归：这些 uniform「改动前从未绑定」，必须仍被 bindSystemUniforms 覆盖
-  const rendererSrc = fs.readFileSync(path.join(ROOT, 'renderer/vendor/we-scene/render/renderer.js'), 'utf8')
+  const rendererSrc = readRendererSources()
   const MUST_BIND = ['g_PointerPosition', 'g_PointerPositionLast', 'g_PointerState',
     'g_ParallaxPosition', 'g_Frametime', 'g_EffectTextureProjectionMatrixInverse',
     'g_ModelViewProjectionMatrixInverse']
@@ -1290,7 +1292,7 @@ console.log('\n【5. 指针 shader 转译产物】')
 // -------------------------------------- 6. 骨骼拖拽（端到端）
 console.log('\n【6. 骨骼拖拽：真实脚本驱动真实 MDL】')
 {
-  const ids = fs.existsSync(LIB) ? fs.readdirSync(LIB).filter((d) => {
+  const ids = hasLibrary() ? fs.readdirSync(LIB).filter((d) => {
     try { return fs.statSync(path.join(LIB, d)).isDirectory() } catch { return false }
   }) : []
   const dec = (b) => new TextDecoder().decode(b).replace(/^\uFEFF/, '')
@@ -1388,7 +1390,8 @@ console.log('\n【6. 骨骼拖拽：真实脚本驱动真实 MDL】')
   }
   console.log(`  用骨骼 API 的字段脚本：${found} 个（MDL 不可用而跳过 ${skipNoMdl} 个）`)
   for (const d of details.slice(0, 10)) console.log(`    ${d}`)
-  if (found === 0) fail('未找到任何使用骨骼 API 的脚本（探测有误）')
+  if (!hasLibrary()) skipCorpus('verify-pointer 骨骼拖拽真实脚本')
+  else if (found === 0) fail('未找到任何使用骨骼 API 的脚本（探测有误）')
   else if (drove === 0) fail('没有任何脚本成功驱动骨骼（骨骼 API 桥接未生效）')
   else ok(`${drove} 个脚本成功驱动真实骨骼并改变蒙皮矩阵`)
 
@@ -1515,7 +1518,8 @@ console.log('\n【6. 骨骼拖拽：真实脚本驱动真实 MDL】')
     }
   }
   console.log(`  可跑的外观切换用例：${ran} 个`)
-  if (ran === 0) fail('一个外观切换用例都没跑起来（壁纸缺失或脚本探测失效）')
+  if (!hasLibrary()) skipCorpus('verify-pointer 外观切换语料')
+  else if (ran === 0) fail('一个外观切换用例都没跑起来（壁纸缺失或脚本探测失效）')
   else if (toggled === ran) ok(`${toggled} 个外观切换端到端生效`)
 
   // 「引擎层」脚本 + 父子变换重算：无 export、只往 shared 上装 helper 的脚本
@@ -1847,7 +1851,7 @@ console.log('\n【8. 粒子锁鼠标 / eventfollow】')
   if (!/_cpPos\(em\.controlPoint\)/.test(psrc) || !/mapsequencearoundcontrolpoint/.test(psrc)) {
     fail('particles.js 不再把发射器叠到控制点 / 未实现 mapsequencearoundcontrolpoint（樱花会堆在图层原点）')
   }
-  const mount = fs.readFileSync(path.join(ROOT, 'renderer/src/scene-mount.ts'), 'utf8')
+  const mount = readSceneSources({ includeEditorControls: false })
   if (!/attachFollow\(/.test(mount) || !/eventfollow/.test(mount)) {
     fail('scene-mount 未把 eventfollow 子级 attachFollow 到父系统（方法在也能独立跑，挂载仍会各动各的）')
   }
@@ -1875,7 +1879,7 @@ console.log('\n【cursorripple 力场 FBO fit】')
     if (w4 !== 800 || h4 !== 600) fail(`无 scale/fit 应保持 ${800}×${600}，实得 ${w4}×${h4}`)
     else ok('未声明 scale/fit 的 FBO 保持层尺寸')
   }
-  const rsrc = fs.readFileSync(path.join(ROOT, 'renderer/vendor/we-scene/render/renderer.js'), 'utf8')
+  const rsrc = readRendererSources()
   if (!/effectFboSize\(f,\s*fboW,\s*fboH\)/.test(rsrc)) {
     fail('效果链分配 FBO 时未调用 effectFboSize（fit 公式在也不接线）')
   } else ok('效果链 FBO 分配走 effectFboSize（fit 真正生效）')
@@ -2177,7 +2181,7 @@ console.log('\n【10. 隐形点击区（Solid 层 visible:false 仍收 cursor �
 {
   const item = '3810092560'
   const pkgPath = path.join(LIB, item, 'scene.pkg')
-  if (!fs.existsSync(pkgPath)) {
+  if (!hasLibrary() || !fs.existsSync(pkgPath)) {
     ok(`跳过 ${item} 语料（本机无此壁纸）`)
   } else {
     const pkg = parsePkg(fs.readFileSync(pkgPath))
@@ -2354,7 +2358,7 @@ console.log('\n【10. 隐形点击区（Solid 层 visible:false 仍收 cursor �
 // 接线：scene-mount 必须用多命中命中集 + 纯状态机派发（形状断言只是补充，
 // 语义由上面跑真实现的状态机断言保证 —— 缺了它「取了 All 却只派发第一个」照样绿）
 {
-  const src = fs.readFileSync(path.join(ROOT, 'renderer/src/scene-mount.ts'), 'utf8')
+  const src = readSceneSources({ includeEditorControls: false })
   const okAll = /hitTest\.hitTestLayersAll\(/.test(src)
   const okPlan = /planCursorDispatch\(cursorState,\s*hits,\s*p\.leftDown\)/.test(src)
   // 单行（fire 紧跟循环头）或块体（fire 是循环体第一条语句，其后可挂

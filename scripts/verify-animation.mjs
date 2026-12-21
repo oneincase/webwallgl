@@ -16,7 +16,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp, createChecker } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { sampleChannel, wrapFrame, createAnimation, createNeutralAnimation } = await imp(
   "renderer/vendor/we-scene/render/animation.js",
 );
@@ -269,10 +269,10 @@ const kf = (frame, value, front, back) => ({
   // 效果常量关键帧必须接到 renderer：3233141951 剑音条 opacity 快照是 0，
   // 真正淡入在第 18 帧。只跑 {script} 的话武士刀音频条永远透明。
   {
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc = readRendererSources();
     check(/function animatedConstants/.test(rsrc),
       "renderer.js 缺少 animatedConstants：效果常量 {animation} 不会被采样");
-    check(/animatedConstants\s*\(\s*scriptedConstants/.test(rsrc.replace(/\s+/g, " ")),
+    check(/(?:matRuntime\.)?animatedConstants\s*\(\s*(?:matRuntime\.)?scriptedConstants/.test(rsrc.replace(/\s+/g, " ")),
       "bindConstants 必须先 scriptedConstants 再 animatedConstants（常量动画接不到 pass）");
     const pkgPath = join(LIB, "3233141951", "scene.pkg");
     if (fs.existsSync(pkgPath)) {
@@ -429,7 +429,7 @@ const kf = (frame, value, front, back) => ({
   );
   // 接线：渲染循环必须喂冻结快照。把输出再当 base 会把曲线积分掉
   // （3233141951 头发 angles 0.14rad × 80 帧 ≈ 一整圈）。
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   check(
     /baseNumeric/.test(mountSrc) && /applyTo\(run\.ctrl\.baseNumeric\)/.test(mountSrc),
     "relative 动画必须叠加冻结基准，不能每帧把 layer.origin 当 base",
@@ -499,12 +499,7 @@ const kf = (frame, value, front, back) => ({
   let worstOver = 0;
   let worstWhere = "";
 
-  let ids = [];
-  try {
-    ids = fs.readdirSync(LIB);
-  } catch {
-    ids = [];
-  }
+  const ids = hasLibrary() ? fs.readdirSync(LIB) : [];
   for (const id of ids) {
     const pkgPath = join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
@@ -665,7 +660,7 @@ const kf = (frame, value, front, back) => ({
   const parseMod = await imp("renderer/vendor/we-scene/scene/parse.js");
   const psrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8");
   check(/generalAnimations/.test(psrc), "parse.js 必须抽出 general.*.animation（否则 zoom 开场轨丢失）");
-  const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   check(/generalAnimations/.test(mount), "scene-mount 未加载 generalAnimations");
   check(/generalAnimRuns/.test(mount), "scene-mount 必须逐帧推进 generalAnimRuns");
   check(/writeGeneralField/.test(mount), "scene-mount 必须把 general 动画写回 cameraTransforms.zoom");
@@ -713,7 +708,7 @@ const kf = (frame, value, front, back) => ({
   console.log("\n[时钟同步] 关键帧动画 vs 骨骼动画");
 
   // 1) 接线断言：渲染循环不得再用目标帧间隔喂 advance / frametime
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   check(
     !/\.advance\(interval \/ 1000\)/.test(mountSrc),
     "关键帧动画不得按目标帧间隔累加（与骨骼的真实时钟发散，3233141951 漏模）",
@@ -909,8 +904,8 @@ const kf = (frame, value, front, back) => ({
 // 接线断言只认形状不认语义，每条都配「在模拟器里复现该错误」的数值断言。
 {
   console.log("\n[3233141951] 自带脚本与关键帧动画对齐");
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-  const rendererSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
+  const rendererSrc = readRendererSources();
   const textSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/text.js"), "utf8");
   const particlesSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/particles.js"), "utf8");
   const parseSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8");
@@ -1116,7 +1111,10 @@ const kf = (frame, value, front, back) => ({
   }
 
   // ---- A1 全库回归：4 处 override 动画逐帧跑，有限有界 ----
-  for (const id of ["3233141951", "3223543799", "3238423642"]) {
+  if (!hasLibrary()) {
+    skipCorpus("verify-animation override / 常量脚本 / 联动组全库扫描");
+  } else {
+    for (const id of ["3233141951", "3223543799", "3238423642"]) {
     const p = join(LIB, id, "scene.pkg");
     if (!fs.existsSync(p)) continue;
     const raw = JSON.parse(new TextDecoder().decode(getEntry(parsePkg(new Uint8Array(fs.readFileSync(p))), "scene.json")));
@@ -1136,6 +1134,7 @@ const kf = (frame, value, front, back) => ({
       }
     }
     check(count > 0, `${id} 应有 override 关键帧动画语料（实得 ${count} 处）`);
+    }
   }
 
   // ---- S1 全库回归：常量脚本真实沙箱 × 反馈链 300 帧，输出必须有限 ----
@@ -1143,7 +1142,7 @@ const kf = (frame, value, front, back) => ({
     let total = 0;
     let evaluated = 0;
     let externalDep = 0;
-    for (const id of fs.readdirSync(LIB)) {
+    for (const id of (hasLibrary() ? fs.readdirSync(LIB) : [])) {
       const p = join(LIB, id, "scene.pkg");
       if (!fs.existsSync(p)) continue;
       let raw;
@@ -1200,17 +1199,21 @@ const kf = (frame, value, front, back) => ({
         }
       }
     }
-    check(total > 150, `全库常量脚本语料应 >150 处（实得 ${total}）`);
-    console.log(`   常量脚本反馈链回归：${evaluated}/${total} 个可求值脚本 × 300 帧，输出全部有限（${externalDep} 个依赖外部 shared，孤立求值跳过）`);
+    if (hasLibrary()) {
+      check(total > 150, `全库常量脚本语料应 >150 处（实得 ${total}）`);
+      console.log(`   常量脚本反馈链回归：${evaluated}/${total} 个可求值脚本 × 300 帧，输出全部有限（${externalDep} 个依赖外部 shared，孤立求值跳过）`);
+    } else {
+      skipCorpus("verify-animation 全库常量脚本反馈链语料");
+    }
   }
 }
 
 // ---------- 时间轴联动组 / 帧事件 / 死槽动画 / 骨骼事件（缓修批，2026-09-09）----------
 {
   console.log("\n[缓修] 联动组 / 帧事件 / 死槽 / 骨骼事件");
-  const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
   const animSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/animation.js"), "utf8");
-  const rendererSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rendererSrc = readRendererSources();
   const textSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/text.js"), "utf8");
   const mdlParseSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/mdl-parse.js"), "utf8");
 
@@ -1241,8 +1244,8 @@ const kf = (frame, value, front, back) => ({
     "volume 动画必须双写 soundprops.volume + setVolume");
   check(/run\.layer\.textMaxwidth = out/.test(mountSrc), "maxwidth 动画必须写 textMaxwidth");
   check(/\$\{layer\.textMaxwidth \|\| 0\}/.test(mountSrc), "updateTexts 的 lastKey 必须含 textMaxwidth（否则写了不重排）");
-  check(/\(scene as any\)\.cameraTransforms\.zoom = out/.test(mountSrc), "对象级 zoom 动画必须写 cameraTransforms.zoom");
-  check(/field === "volume"\s*\?\s*\(layer as any\)\.soundprops\?\.volume/.test(mountSrc.replace(/\s+/g, " ")) ||
+  check(/scene\.cameraTransforms\.zoom = out/.test(mountSrc), "对象级 zoom 动画必须写 cameraTransforms.zoom");
+  check(/field === "volume"\s*\?\s*(?:\(layer as [^)]+\)|layer)\.soundprops\?\.volume/.test(mountSrc.replace(/\s+/g, " ")) ||
     /soundprops\?\.volume/.test(mountSrc), "volume 动画基准必须取 soundprops.volume");
 
   // ---- 联动组数值：合成组全行为 ----
@@ -1463,7 +1466,7 @@ const kf = (frame, value, front, back) => ({
         check(vals.every((x) => Number.isFinite(x)), `${label}.${f} 联动推进后取值必须有限`);
       }
     };
-    for (const id of fs.readdirSync(LIB)) {
+    for (const id of (hasLibrary() ? fs.readdirSync(LIB) : [])) {
       const p = join(LIB, id, "scene.pkg");
       if (!fs.existsSync(p)) continue;
       let raw;
@@ -1495,9 +1498,13 @@ const kf = (frame, value, front, back) => ({
     // =对象 13 + 常量 11，语料库替换壁纸后部分组消失。该断言只盯原始 scene.json，
     // 不经过渲染/沙箱，数量变化即语料面貌变化，与代码回归区分）。
     // 2026-10 复测 56 组（库扩容）。精确数随语料漂移，只断言语料非空，数量打印备查。
-    check(groups > 0, `全库应至少有 1 个联动组作用域（实得 ${groups}）`);
-    console.log(`   联动组作用域：${groups} 组`);
-    console.log(`   联动组回归：${groups} 组 / ${linked} 个 child 链接 / 120 帧全部有限`);
+    if (groups > 0 || hasLibrary()) {
+      check(groups > 0, `全库应至少有 1 个联动组作用域（实得 ${groups}）`);
+      console.log(`   联动组作用域：${groups} 组`);
+      console.log(`   联动组回归：${groups} 组 / ${linked} 个 child 链接 / 120 帧全部有限`);
+    } else {
+      skipCorpus("verify-animation 联动组作用域语料");
+    }
   }
 
   // ---- 骨骼事件：mdl 事件表解析 + o+=35 错位修复 ----
@@ -1585,7 +1592,7 @@ const kf = (frame, value, front, back) => ({
     //（其余「错帧/插针」事件帧 ≥5，装载帧（t=1/60s）不该越过；这条同时是「改动面受控」的证明）
     {
       const loadHits = [];
-      for (const id of fs.existsSync(LIB) ? fs.readdirSync(LIB) : []) {
+      for (const id of hasLibrary() ? fs.readdirSync(LIB) : []) {
         const pk = join(LIB, id, "scene.pkg");
         if (!fs.existsSync(pk)) continue;
         let pkg;
@@ -1602,11 +1609,15 @@ const kf = (frame, value, front, back) => ({
           }
         }
       }
-      const hasPole = fs.existsSync(join(LIB, "2477602742", "scene.pkg"));
-      if (!hasPole) console.log("缺少 2477602742，仅检查其他模型无装载帧事件");
-      check(!hasPole ? loadHits.length === 0 : loadHits.length === 1 && /^2477602742\/models\/FrontPole_puppet\.mdl@52 -> \["flashStart"\]$/.test(loadHits[0]),
-        `装载帧只允许 2477602742 flashStart 命中，实得 ${JSON.stringify(loadHits)}`);
-      console.log(`   骨骼事件装载帧：${loadHits.length ? loadHits[0] : "（无语料）"}`);
+      if (!hasLibrary()) {
+        skipCorpus("verify-animation 骨骼事件装载帧");
+      } else {
+        const hasPole = fs.existsSync(join(LIB, "2477602742", "scene.pkg"));
+        if (!hasPole) console.log("缺少 2477602742，仅检查其他模型无装载帧事件");
+        check(!hasPole ? loadHits.length === 0 : loadHits.length === 1 && /^2477602742\/models\/FrontPole_puppet\.mdl@52 -> \["flashStart"\]$/.test(loadHits[0]),
+          `装载帧只允许 2477602742 flashStart 命中，实得 ${JSON.stringify(loadHits)}`);
+        console.log(`   骨骼事件装载帧：${loadHits.length ? loadHits[0] : "（无语料）"}`);
+      }
     }
     // 真实语料 2：两灯 alpha 是一条互补对 —— L+R 恒 1（= 用户要的「交替闪」）
     // 右灯刻意 startpaused：只有 flashStart 补上（脚本对两灯都 play()）才成对。
@@ -1645,7 +1656,7 @@ const kf = (frame, value, front, back) => ({
   {
     console.log("   [沙箱缺口] isRunningInEditor / 颜色 Vec3 / 文字 init 时序");
     const textSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/text.js"), "utf8");
-    const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const mountSrc = readSceneSources({ includeEditorControls: false });
     const userPropsSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/scene/user-props.js"), "utf8");
     // 接线
     check(/function dualFlag/.test(textSrc) && (textSrc.match(/dualFlag\(opts\.isRunningInEditor\)/g) || []).length >= 3,
@@ -1716,7 +1727,7 @@ const kf = (frame, value, front, back) => ({
 // ② 用**模拟器复现**该错误：同一段趋近在未钳 dt 下必须冲出目标、钳后必须单调收敛。
 {
   const fsMod = await import("node:fs");
-  const src = fsMod.readFileSync(ROOT + "/renderer/src/scene-mount.ts", "utf8");
+  const src = readSceneSources({ includeEditorControls: false });
   check(/MAX_SCRIPT_FRAME_DT\s*=\s*0\.05/.test(src),
     "scene-mount 缺少 MAX_SCRIPT_FRAME_DT = 0.05（单帧 dt 未封顶，卡顿后动画会越过目标来回荡）");
   check(/const animDt = Math\.min\(rawDt, MAX_SCRIPT_FRAME_DT\)/.test(src),
@@ -1775,7 +1786,7 @@ const kf = (frame, value, front, back) => ({
   const pErr = [];
   const { computeSkinMatrices } = await imp("renderer/vendor/we-scene/render/mdl-skin.js");
   const pkgPath = `${LIB}/3640755971/scene.pkg`;
-  if (fs.existsSync(pkgPath)) {
+  if (hasLibrary() && fs.existsSync(pkgPath)) {
     const pkg = parsePkg(new Uint8Array(fs.readFileSync(pkgPath)));
     const dec = new TextDecoder();
     const scene = JSON.parse(dec.decode(getEntry(pkg, "scene.json")));
@@ -1849,7 +1860,7 @@ const kf = (frame, value, front, back) => ({
   const { computeSkinMatrices } = await imp("renderer/vendor/we-scene/render/mdl-skin.js");
   const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
   const pkgPath = `${LIB}/3640755971/scene.pkg`;
-  if (fs.existsSync(pkgPath)) {
+  if (hasLibrary() && fs.existsSync(pkgPath)) {
     const pkg = parsePkg(new Uint8Array(fs.readFileSync(pkgPath)));
     const dec = new TextDecoder();
     const scene = JSON.parse(dec.decode(getEntry(pkg, "scene.json")));

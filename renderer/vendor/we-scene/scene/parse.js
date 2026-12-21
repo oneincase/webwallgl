@@ -444,7 +444,10 @@ export function parseScene(sceneJson, project) {
       // 相机实体 origin（0 0 0.454）才是作者设计位，整屏看向空地 = 黑屏。
       isCamera: typeof o.camera === 'string' && o.camera !== '',
       cameraFov: parseNum(o.fov && typeof o.fov === 'object' ? o.fov.value : o.fov, 0),
-      particle: typeof o.particle === 'string' ? o.particle : null,
+      particle:
+        (typeof o.particlesrc === 'string' && o.particlesrc ? o.particlesrc : null) ||
+        (typeof o.particle === 'string' && o.particle ? o.particle : null),
+      particlesrc: typeof o.particlesrc === 'string' && o.particlesrc ? o.particlesrc : null,
       // [we-scene patch] 粒子参数覆盖 + 声音 + 文字 + 组件
       instanceoverride: o.instanceoverride || null,
       // [we-scene patch] instanceoverride 里带 {animation, value} 的键是关键帧动画
@@ -537,6 +540,7 @@ export function parseScene(sceneJson, project) {
       textBackgroundcolor: parseColor(o.backgroundcolor),
       textBackgroundbrightness: parseNum(o.backgroundbrightness, 1),
       textCastshadow: parseBool(o.castshadow, false),
+      castShadow: (o.castshadow === undefined || o.castshadow === null) ? undefined : parseBool(o.castshadow, false),
       isSound: !!(o.sound && o.sound.length),
       isComponent: !!o.component,
       // [we-scene patch] 对象脚本：scale/origin/color/alpha/brightness/angles/visible 字段可绑
@@ -685,7 +689,7 @@ export function parseScene(sceneJson, project) {
       // 仅约 40 层带旗标）。渲染器无贴图且 solid=false 会喂 transparentTex，
       // 2983846453 的「底部」白天蓝底 alpha=1 也变成全黑。旗标缺失 ≠ 不是纯色层。
       solid: (() => {
-        if (typeof o.particle === 'string') return false
+        if ((typeof o.particle === 'string' && o.particle) || (typeof o.particlesrc === 'string' && o.particlesrc)) return false
         const img = typeof o.image === 'string' ? o.image : ''
         if (img.indexOf('models/util/composelayer') === 0) return false
         if (img.indexOf('models/util/solidlayer') === 0) return true
@@ -777,6 +781,7 @@ export function parseScene(sceneJson, project) {
       // disablePropagation = 是否把视差拦在自己这一层、不向子层传播。
       parallaxDepthOwn: o.parallaxDepth !== undefined ? parseVec2(o.parallaxDepth) : null,
       disablePropagation: o.disablepropagation === true,
+      lockTransforms: o.locktransforms === true,
       effects: (o.effects || []).map((e) => ({
         file: e.file || '',
         // [we-scene patch] 效果名要留着：对象脚本按名字取效果开关外观
@@ -1036,23 +1041,13 @@ export function applySolidFromModel(layer, modelJson) {
 }
 
 /**
- * [we-scene patch] G4：本轮**显式忽略**的对象字段（定案：DEFAULTPROJECTS-PLAN E3，
- * 判据：scripts/verify-defprojects.mjs 判据 10）。
+ * [we-scene patch] G4：本轮仍**显式忽略**的对象字段（`locktransforms` 与 `particlesrc` 已实现，
+ * 剩余未实现字段保留在此表做一次性 info 诊断）。
  *
- * 这四个字段在官方内置语料里真的有真值 —— 少了这条诊断，用户看到的是「字段被静默
- * 吃掉」，与「字段已生效」在图上一模一样，排查会走错方向：
- *   · `locktransforms:true`（razer_vortex 的 vortex 等）：锁住对象变换，使其不跟随
- *     父级/脚本；本仓仍会做父子合成 ⇒ 该层可能被父级变换带动。
- *   · `ledsource:true`（razer_vortex 的 led 等）：把该层作为 LED 灯效的取色源；
- *     本仓无 LED 通道 ⇒ 该层只按普通模型画。
- *   · `blockalign:false`（dino_run 的文字层）：文本框对齐方式；本仓文字排版走自己的
- *     实现 ⇒ 该字段不参与布局。
- *   · `particlesrc:null`（ricepod 的 starfield）：粒子源覆盖；本仓粒子参数覆盖走
- *     `instanceoverride`，该字段不读。
  * 语义：只有**真值**（true / 非 0 数字 / 非空字符串）才提示，且每个字段全进程只提示
  * 一次（跨场景热更不重复刷屏）。返回命中的字段名，便于判据直接断言。
  */
-const G4_IGNORED_FIELDS = ['locktransforms', 'ledsource', 'blockalign', 'particlesrc']
+const G4_IGNORED_FIELDS = ['ledsource', 'blockalign']
 const g4Noted = new Set()
 export function noteUnsupportedObjectFields(o) {
   if (!o || typeof o !== 'object') return null
@@ -1190,8 +1185,9 @@ export function recomposeWorld(layers, dirty) {
   const targets = []
   for (const l of layers) {
     if (!l) continue
-    // isPostProcess 的 world 被强制成整幅画布（见上方 isPost 分支），local 对它无意义。
-    if (l.isPostProcess) continue
+    // isPostProcess 的 world 被强制成整幅画布（见上方 isPost 分支），local 对它无意义；
+    // lockTransforms 为 true 的层锁住变换，不跟随父级/脚本变化。
+    if (l.isPostProcess || l.lockTransforms) continue
     if (dirty && !dirty.has(l.id)) continue
     // [we-scene patch issue #9] local 三件套**必须同时是数组**才参与重算。
     // 此前只查 `!l.localOrigin`：上游若把 localAngles / localScale 写成标量

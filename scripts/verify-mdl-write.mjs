@@ -23,7 +23,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { LIB, ROOT, imp, createChecker } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, hasLibrary } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker({ echo: true });
 const W = await imp("renderer/vendor/we-scene/pkg/mdl-write.js");
@@ -35,7 +35,7 @@ const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i
 const sameNums = (a, b, eps = 0) => !!a && !!b && a.length === b.length && Array.prototype.every.call(a, (x, i) => (eps ? Math.abs(x - b[i]) <= eps : Object.is(x, b[i]) || x === b[i]));
 
 function* corpusMdl() {
-  if (!fs.existsSync(LIB)) return;
+  if (!hasLibrary()) return;
   for (const id of fs.readdirSync(LIB)) {
     const pkgPath = path.join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
