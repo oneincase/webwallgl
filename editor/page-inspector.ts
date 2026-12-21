@@ -1961,7 +1961,7 @@ function renderInspector() {
   ed.inspectorEl.textContent = "";
   host.renderKeyMarks();
   if (!ed.doc) {
-    ed.inspectorEl.appendChild(note(et("insp.none")));
+    ed.inspectorEl.appendChild(note(et(ed.previewItem ? "insp.previewOnly" : "insp.none")));
     return;
   }
   const node = ed.selectedId !== null ? findNode(ed.doc.roots, ed.selectedId) : null;

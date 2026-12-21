@@ -58,6 +58,7 @@ import {
   isLooseSceneProject,
   pickEntryFile,
   pickPreviewFile,
+  resolveWorkshopId,
 } from "./we-library-scan.mjs";
 import {
   WEB_MANIFEST_MAX_FILES,
@@ -584,12 +585,14 @@ async function scanLibrary(dir: string) {
         typeof project?.file === "string" && project.file
           ? project.file
           : pickEntryFile({ type, names: dirNames, webEntry });
+      const workshopId = resolveWorkshopId(itemId, project?.workshopid);
       return {
         itemId,
         title: project?.title ?? itemId,
         type,
         file,
         preview,
+        ...(workshopId ? { workshopId } : {}),
         hasScene,
         hasLooseScene,
         properties: project?.general?.properties ?? null,

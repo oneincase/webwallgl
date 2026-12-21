@@ -274,6 +274,12 @@ exportMenuEl.addEventListener("click", (ev) => {
 
 function renderSaveStatus() {
   if (!ed.projectDir || !ed.doc) {
+    if (!ed.doc && ed.previewItem) {
+      ed.stSaveEl.textContent = et("st.previewOnly");
+      ed.stSaveEl.title = et("st.previewOnlyHint");
+      ed.stSaveEl.classList.remove("is-clickable");
+      return;
+    }
     const hint = ed.doc && ed.libItem && canSave();
     ed.stSaveEl.textContent = hint ? et(ed.dirty ? "st.libDirty" : "st.library") : "";
     ed.stSaveEl.title = hint ? et("st.saveAsTitle") : "";

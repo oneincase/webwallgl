@@ -171,3 +171,20 @@ export function pickPreviewFile(names = []) {
   }
   return undefined;
 }
+
+/**
+ * 解析 Steam 工坊 ID（仅纯数字）：优先取 project.json 的 workshopid，否则取纯数字目录名；
+ * 非工坊条目（如导出工程、本地目录、单文件导入 4_xxx）返回 undefined。
+ * @param {string} itemId
+ * @param {unknown} [declaredWorkshopId]
+ * @returns {string | undefined}
+ */
+export function resolveWorkshopId(itemId, declaredWorkshopId) {
+  const decl =
+    typeof declaredWorkshopId === "number" || typeof declaredWorkshopId === "string"
+      ? String(declaredWorkshopId).trim()
+      : "";
+  if (/^\d+$/.test(decl)) return decl;
+  const id = typeof itemId === "string" ? itemId.trim() : "";
+  return /^\d+$/.test(id) ? id : undefined;
+}

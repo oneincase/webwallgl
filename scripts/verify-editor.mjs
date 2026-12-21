@@ -13809,6 +13809,122 @@ section("SRC-CODE-ONLY. 源码文本判据的输入预处理（防注释 / 字�
   );
 }
 
+section("PREVIEW-ONLY-CLEAR. 壁纸库仅预览与顶部清除按钮");
+{
+  const openMod = await loadEditorModule("open");
+  const webSrc = openMod.previewSourceFor(
+    { itemId: "123", title: "Web Wall", type: "web", file: "sub/my index.html", hasScene: false },
+    "http://127.0.0.1/media/dev",
+    "http://127.0.0.1/web/dev",
+  );
+  const webEntry = await webSrc.webEntry?.();
+  check(
+    webEntry?.url === "http://127.0.0.1/web/dev/123/sub/my%20index.html",
+    `previewSourceFor(web) 应直接解析并编码入口路径，实得 ${webEntry?.url}`,
+  );
+  const vidSrc = openMod.previewSourceFor(
+    { itemId: "456", title: "Vid Wall", type: "video", file: "loop video.mp4", hasScene: false },
+    "http://127.0.0.1/media/dev",
+    "http://127.0.0.1/web/dev",
+  );
+  const medEntry = await vidSrc.mediaEntry?.();
+  check(
+    medEntry?.url === "http://127.0.0.1/media/dev/456/loop%20video.mp4" && medEntry?.type === "video",
+    `previewSourceFor(video) 应提供 mediaEntry 回落，实得 ${JSON.stringify(medEntry)}`,
+  );
+  const sceneSrc = openMod.previewSourceFor(
+    { itemId: "789", title: "Scene Wall", type: "scene", hasScene: true },
+    "http://127.0.0.1/media/dev",
+    "http://127.0.0.1/web/dev",
+  );
+  check(sceneSrc.key === "http://127.0.0.1/media/dev/789", `previewSourceFor(scene) 应直传 httpSource（key=${sceneSrc.key}）`);
+
+  const html = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
+  const mainTs = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const tlTs = fs.readFileSync(path.join(ROOT, "editor/page-timeline.ts"), "utf8");
+  const i18nTs = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
+
+  const transportStart = html.indexOf("wb-transport");
+  const transportBlock = html.slice(transportStart, html.indexOf("wb-spacer", transportStart));
+  const libToolsStart = html.indexOf("ed-lib-tools");
+  const libToolsBlock = html.slice(libToolsStart, html.indexOf('data-pane="layers"', libToolsStart));
+  check(
+    transportBlock.includes('id="tb-reload"') &&
+      transportBlock.includes('id="tb-clear" disabled data-et-title="tb.clear"') &&
+      transportBlock.indexOf('id="tb-clear"') > transportBlock.indexOf('id="tb-reload"'),
+    "editor/index.html：顶部控制栏应在 #tb-reload 右侧放置默认禁用的 #tb-clear",
+  );
+  check(
+    libToolsBlock.includes('id="lib-preview-only" aria-pressed="false"') &&
+      libToolsBlock.includes('id="lib-pick"') &&
+      libToolsBlock.indexOf('id="lib-preview-only"') < libToolsBlock.indexOf('id="lib-pick"'),
+    "editor/index.html：壁纸库工具条应在 #lib-pick 左侧放置 #lib-preview-only 开关",
+  );
+  check(
+    /ed\.clearEl\.disabled = !hasContent/.test(tlTs) && /ed\.reloadEl\.disabled = !hasContent/.test(tlTs),
+    "page-timeline.ts：syncPlayButton 应按 hasContent 同步禁用/启用 #tb-reload 与 #tb-clear",
+  );
+  check(
+    /async function previewLibrary\(it: LibraryItem\)/.test(mainTs) &&
+      !/panelTabs\.left\.select\("layers"\)/.test(mainTs.slice(mainTs.indexOf("async function previewLibrary"), mainTs.indexOf("async function openLibrary"))),
+    "main.ts：previewLibrary 不得跳转到图层页",
+  );
+  check(
+    /if \(previewOnly\) \{[\s\S]{0,160}ed\.editor = null;/.test(mainTs),
+    "main.ts：仅预览挂载时保持 ed.editor = null（不解析对象/拾取）",
+  );
+  for (const k of [
+    "tb.clear",
+    "lib.previewOnly",
+    "lib.previewOnlyTip",
+    "lib.copyWorkshopId",
+    "ok.copyWorkshopId",
+    "err.copyWorkshopId",
+    "st.previewOnly",
+    "st.previewOnlyHint",
+    "layers.previewOnly",
+    "insp.previewOnly",
+    "log.cleared",
+    "log.previewReady",
+    "log.previewOnlyOn",
+    "log.previewOnlyOff",
+  ]) {
+    check((i18nTs.split(`"${k}":`).length - 1) === 2, `editor/i18n.ts 键 ${k} 需 zh/en 各恰好 1 条`);
+  }
+}
+
+section("WORKSHOP-ID-MENU. 壁纸库右键复制工坊 ID");
+{
+  const scanMod = await import(pathToFileURL(path.join(ROOT, "host/we-library-scan.mjs")).href);
+  check(scanMod.resolveWorkshopId("2902406982") === "2902406982", "resolveWorkshopId：纯数字目录名作为工坊 ID");
+  check(scanMod.resolveWorkshopId("my-copy", "2902406982") === "2902406982", "resolveWorkshopId：优先取 project.workshopid");
+  check(scanMod.resolveWorkshopId("my-copy", 123456) === "123456", "resolveWorkshopId：兼容数值型 workshopid");
+  check(scanMod.resolveWorkshopId("export-v1") === undefined, "resolveWorkshopId：非工坊目录 export-v1 返回 undefined");
+  check(scanMod.resolveWorkshopId("4_15488492008902") === undefined, "resolveWorkshopId：单文件导入 4_xxx 返回 undefined");
+
+  const lpSrc = fs.readFileSync(path.join(ROOT, "editor/ui/library-panel.ts"), "utf8");
+  const prevWin = globalThis.window;
+  let lpMod;
+  try {
+    if (!globalThis.window) globalThis.window = { addEventListener() {} };
+    lpMod = await loadEditorModule("ui/library-panel");
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+  check(lpMod.workshopIdOf({ itemId: "1195626192" }) === "1195626192", "workshopIdOf：无字段时按纯数字 itemId 兜底");
+  check(lpMod.workshopIdOf({ itemId: "custom-dir", workshopId: "2902406982" }) === "2902406982", "workshopIdOf：显式 workshopId 生效");
+  check(lpMod.workshopIdOf({ itemId: "export-v1" }) === undefined, "workshopIdOf：无工坊 ID 时返回 undefined");
+  check(
+    /resolveWorkshopId\(itemId, project\?\.workshopid\)/.test(fs.readFileSync(path.join(ROOT, "host/wallpaper-host.ts"), "utf8")),
+    "wallpaper-host.ts：scanLibrary 写入 resolveWorkshopId",
+  );
+  check(
+    /const wsId = workshopIdOf\(it\);[\s\S]{0,400}lib\.copyWorkshopId/.test(lpSrc),
+    "library-panel.ts：仅在 workshopIdOf(it) 存在时往右键菜单添加复制工坊 ID",
+  );
+}
+
 // 自证：真机两阶段都有阶段级容错（防回归；离线跑也检查这一条）
 const selfSrc = fs.readFileSync(new URL(import.meta.url), "utf8");
 check((selfSrc.match(/await phase\(/g) || []).length >= 2 && /真机阶段中断：\$\{label\}/.test(selfSrc), "真机两阶段各有一层容错（单阶段崩溃只记一条 ✗，另一阶段照跑）");

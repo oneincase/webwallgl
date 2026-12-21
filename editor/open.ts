@@ -12,6 +12,7 @@ export type LibraryItem = {
   type: string;
   file?: string;
   preview?: string;
+  workshopId?: string;
   hasScene: boolean;
   hasLooseScene?: boolean;
   properties?: Record<string, unknown> | null;
@@ -237,6 +238,25 @@ function ensureWebType(doc: EditorDoc): EditorDoc {
     doc.type = "web";
   }
   return doc;
+}
+
+export function previewSourceFor(it: LibraryItem, mediaBase: string, webBase: string): Source {
+  const kind = libraryKind(it);
+  if (kind === "web") {
+    const hs = httpSource(`${webBase}/${it.itemId}`);
+    const rel = it.file ? it.file.replace(/^\/+/, "") : "";
+    const entryUrl = rel
+      ? `${webBase.replace(/\/+$/, "")}/${encodeURIComponent(it.itemId)}/${rel.split("/").map(encodeURIComponent).join("/")}`
+      : "";
+    return entryUrl ? { ...hs, webEntry: async () => ({ url: entryUrl }) } : hs;
+  }
+  const hs = httpSource(`${mediaBase}/${it.itemId}`);
+  if (kind !== "scene" && it.file) {
+    const rel = it.file.replace(/^\/+/, "");
+    const mediaUrl = `${mediaBase.replace(/\/+$/, "")}/${encodeURIComponent(it.itemId)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
+    return { ...hs, mediaEntry: async () => ({ url: mediaUrl, type: it.type }) };
+  }
+  return hs;
 }
 
 export async function openLibraryItem(it: LibraryItem, mediaBase: string, webBase: string): Promise<Opened> {

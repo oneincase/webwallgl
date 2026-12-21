@@ -1,6 +1,6 @@
 import { type Action } from "./animate";
 import { studio, tr } from "./ui/studio";
-import { editorOf, mount, type EditorLayer, type EditorLayerProps, type Fit, type MountOptions, type PropertyValue, type SceneInstance } from "../renderer/src/api/editor";
+import { editorOf, mount, type EditorLayer, type EditorLayerProps, type Fit, type MountOptions, type PropertyValue, type SceneInstance, type Source } from "../renderer/src/api/editor";
 import { getLang, onChangeLang, setLang, t, type Lang } from "../bench/i18n";
 import { applyPlatformClasses } from "../shared/workbench/platform";
 import { initTabs } from "../shared/workbench/tabs";
@@ -46,7 +46,7 @@ import { LAYER_CLIP_KEY, clipRefPaths, missingPasteResources, parseLayerClip, pa
 import { boxFromCorners, marqueeHits, marqueeSelect, rectOf, type MarqueeLayer } from "./marquee";
 import { DRAG_THRESHOLD, HANDLE, cyclePick, gizmoOf, handleAt, layerAxes, rotateZ, scaleXY, type Gizmo, type Pt } from "./gizmo";
 import { batchCommand, fileCommand, isBatch, isFileCmd, isNoopEdit, isSceneCmd, isStruct, isTitleCmd, isVideoCmd, type TitleSnap, mergeLiveEdit, pickProps, restoreObjects as restoreDocObjects, structCommand, type Patch, type PropsCmd, type StructCmd } from "./history";
-import { fetchLibrary, openLibraryItem, openLocalFiles, sourceFromDoc, type LibraryItem, type Opened } from "./open";
+import { fetchLibrary, openLibraryItem, openLocalFiles, previewSourceFor, sourceFromDoc, type LibraryItem, type Opened } from "./open";
 import { writeToDirectory } from "./save";
 import { createVirtualProject } from "./vdir";
 import { mountVideoStage } from "./video-project";
@@ -283,7 +283,8 @@ function onContextLost(gen: number) {
 /** 只有用户点了播放才走时钟；打开文档、重挂都停在当前帧 */
 
 async function mountCurrent(keepTime = false) {
-  if (!ed.current) return;
+  const previewOnly = !ed.current && !!ed.previewItem && !!ed.previewSource;
+  if (!ed.current && !previewOnly) return;
   ed.mounting = true;
   ed.animSolo = null;
   const gen = ++ed.openGen;
@@ -296,7 +297,7 @@ async function mountCurrent(keepTime = false) {
   ed.warpLayoutCache.clear();
   ed.warpLoadingPaths.clear();
   ed.warpLayoutTries.clear();
-  const resumeAt = keepTime ? ed.editor?.time ?? 0 : 0;
+  const resumeAt = keepTime && ed.editor ? ed.editor.time : 0;
   destroyInstance();
   syncPlayButton();
   try {
@@ -318,10 +319,17 @@ async function mountCurrent(keepTime = false) {
       log(et("log.videoReady", { w: vs.video.videoWidth, h: vs.video.videoHeight, dur: (vs.video.duration || 0).toFixed(2) }));
       return;
     }
-    const source =
-      ed.docDriven && ed.current.assets && ed.doc?.scene
-        ? sourceFromDoc(ed.current.source, ed.current.assets, JSON.stringify(ed.doc.scene), ed.doc.project)
-        : ed.current.source;
+    let source: Source;
+    if (previewOnly) {
+      source = ed.previewSource!;
+    } else if (ed.current) {
+      source =
+        ed.docDriven && ed.current.assets && ed.doc?.scene
+          ? sourceFromDoc(ed.current.source, ed.current.assets, JSON.stringify(ed.doc.scene), ed.doc.project)
+          : ed.current.source;
+    } else {
+      return;
+    }
     const mountOptions: MountOptions = {
       source,
       fit: fitEl.value as Fit,
@@ -344,35 +352,42 @@ async function mountCurrent(keepTime = false) {
     // 加载期间的超分选择先进入本机偏好，挂载完成后补应用最新请求。
     const upscaling = renderSettings.mountOptions().quality?.upscaling;
     if (upscaling && upscaling !== mountOptions.quality?.upscaling) inst.setQuality({ upscaling });
-    ed.editor = editorOf(inst);
-    if (!ed.userPlaying) inst.pause();
-    if (ed.editor) {
-      ed.editor.setTimeScale(Number(ed.tlSpeedEl.value));
-      await replayLiveEdits();
-      // 重挂换了引擎实例，指针 uniform 从 0 开始：停帧摆位 / 回放状态在这里补推一次
-      pointerStudio.resync();
-      // 首帧时文字层的贴图还没上传（第二帧才画出来）；停着不动时要在同一时刻补画一帧
-      if (resumeAt > 0 || !ed.userPlaying) await ed.editor.seek(resumeAt > 0 ? resumeAt : ed.editor.time).catch(() => {});
+    if (previewOnly) {
+      // 仅预览模式：不取 editorControls、不解析图层、不做画布选区与脚本覆盖
+      ed.editor = null;
+      if (!ed.userPlaying) inst.pause();
     } else {
-      log(et("log.noEditor"), "warn");
-    }
-    if (ed.doc) {
-      const rigNeed = hasModelLayer(ed.doc.roots) || (ed.doc.puppets?.size ?? 0) > 0;
-      const fxNeed = hasFxOrParticleLayer(ed.doc.roots);
-      if (rigNeed || fxNeed) {
-        await Promise.all([
-          ...(rigNeed ? [ensureRigging(), ensureModel()] : []),
-          ...(fxNeed ? [ensureFx()] : []),
-        ]);
-        if (gen !== ed.openGen) return;
+      ed.editor = editorOf(inst);
+      if (!ed.userPlaying) inst.pause();
+      if (ed.editor) {
+        ed.editor.setTimeScale(Number(ed.tlSpeedEl.value));
+        await replayLiveEdits();
+        // 重挂换了引擎实例，指针 uniform 从 0 开始：停帧摆位 / 回放状态在这里补推一次
+        pointerStudio.resync();
+        // 首帧时文字层的贴图还没上传（第二帧才画出来）；停着不动时要在同一时刻补画一帧
+        if (resumeAt > 0 || !ed.userPlaying) await ed.editor.seek(resumeAt > 0 ? resumeAt : ed.editor.time).catch(() => {});
+      } else {
+        log(et("log.noEditor"), "warn");
       }
+      if (ed.doc) {
+        const rigNeed = hasModelLayer(ed.doc.roots) || (ed.doc.puppets?.size ?? 0) > 0;
+        const fxNeed = hasFxOrParticleLayer(ed.doc.roots);
+        if (rigNeed || fxNeed) {
+          await Promise.all([
+            ...(rigNeed ? [ensureRigging(), ensureModel()] : []),
+            ...(fxNeed ? [ensureFx()] : []),
+          ]);
+          if (gen !== ed.openGen) return;
+        }
+      }
+      resetTimelineRange();
+      renderTree();
+      renderInspector();
     }
-    resetTimelineRange();
-    renderTree();
-    renderInspector();
     syncScriptsBanner();
     const info = inst.info;
-    if (info && ed.doc?.type === "scene") log(et("log.ready", { w: info.width, h: info.height, n: info.layerCount }));
+    if (previewOnly) log(et("log.previewReady", { title: ed.previewItem!.title }));
+    else if (info && ed.doc?.type === "scene") log(et("log.ready", { w: info.width, h: info.height, n: info.layerCount }));
     else log(et("log.readyPlain"));
   } catch (e) {
     if (gen !== ed.openGen) return;
@@ -463,6 +478,9 @@ async function openWith(name: string, load: () => Promise<Opened>, opts: OpenOpt
   if (gen !== ed.openGen) return;
   closeStudio();
   ed.current?.source.dispose?.();
+  ed.previewSource?.dispose?.();
+  ed.previewItem = null;
+  ed.previewSource = null;
   stopPreview();
   ed.overlay =
     opened.assets && opened.doc.scene ? overlayAssets(opened.assets.entry, opened.assets, () => referencedGroups(ed.doc)) : null;
@@ -518,6 +536,7 @@ fitEl.onchange = () => ed.instance?.setFit(fitEl.value as Fit);
 // 倍速与累计热改一并重放到新的一代引擎上
 dprEl.onchange = () => void mountCurrent();
 ed.reloadEl.onclick = () => void mountCurrent();
+ed.clearEl.onclick = () => void clearWorkspace();
 
 
 // ---------- 项目文件夹：松散文件自动保存；导出才打 scene.pkg 或 zip ----------
@@ -706,8 +725,13 @@ function syncHistoryButtons() {
 }
 
 function syncDocTitle() {
-  ed.docTitleEl.textContent = ed.doc ? `${ed.dirty ? "● " : ""}${ed.doc.title}` : "";
-  ed.docTitleEl.title = ed.doc ? [ed.dirty ? et("st.dirty") : "", et("proj.renameHint")].filter(Boolean).join(" · ") : "";
+  const title = ed.doc ? `${ed.dirty ? "● " : ""}${ed.doc.title}` : ed.previewItem ? ed.previewItem.title : "";
+  ed.docTitleEl.textContent = title;
+  ed.docTitleEl.title = ed.doc
+    ? [ed.dirty ? et("st.dirty") : "", et("proj.renameHint")].filter(Boolean).join(" · ")
+    : ed.previewItem
+      ? et("st.previewOnlyHint")
+      : "";
 }
 
 function nodeName(id: number | string): string {
@@ -2098,15 +2122,28 @@ function pasteClipboard(): boolean {
 function renderStatus() {
   syncExportButton();
   renderSaveStatus();
-  stDocEl.textContent = ed.doc ? ed.doc.title : et("st.none");
-  stDocEl.title = stDocEl.textContent;
-  stFormEl.textContent = ed.doc ? (ed.doc.form ? et(`form.${ed.doc.form}`) : ed.doc.type) : "";
-  const n = ed.instance?.info?.layerCount ?? ed.doc?.objectCount;
+  const title = ed.doc ? ed.doc.title : ed.previewItem ? ed.previewItem.title : et("st.none");
+  stDocEl.textContent = title;
+  stDocEl.title = title;
+  stFormEl.textContent = ed.doc
+    ? ed.doc.form
+      ? et(`form.${ed.doc.form}`)
+      : ed.doc.type
+    : ed.previewItem
+      ? `${et("st.previewOnly")} · ${libraryKindOf(ed.previewItem) ?? ed.previewItem.type}`
+      : "";
+  const n = ed.doc ? (ed.instance?.info?.layerCount ?? ed.doc.objectCount) : undefined;
   stLayersEl.textContent = ed.doc && n !== undefined ? et("st.layers", { n }) : "";
-  const res = sceneResolution(ed.doc?.scene ?? null);
+  const docRes = sceneResolution(ed.doc?.scene ?? null);
+  const infoRes = ed.instance?.info && ed.instance.info.width > 0 ? { w: ed.instance.info.width, h: ed.instance.info.height } : null;
+  const res = docRes ?? (ed.previewItem ? infoRes : null);
   stResEl.textContent = [res ? `${res.w}×${res.h}` : "", aspectEl.value === "fill" ? et("aspect.fill") : aspectEl.value]
     .filter(Boolean)
     .join(" · ");
+  if (!ed.instance?.stats.running) {
+    stFpsEl.textContent = "— FPS";
+    stFpsEl.classList.add("idle");
+  }
 }
 
 setInterval(() => {
@@ -2239,8 +2276,9 @@ const wallpaperConfig = mountWallpaperConfig({
   t: pt,
   log,
   apply: (values) => {
-    // 只有场景能就地热更；网页 / 视频壁纸保存后整体重挂（宿主按覆盖表重新合成 project.json）
-    if (!ed.instance || !ed.editor || ed.doc?.type !== "scene") return false;
+    // 只有场景能就地热更（编辑态与仅预览态共用 SceneInstance）；网页 / 视频壁纸保存后重挂
+    const kind = ed.doc?.type ?? (ed.previewItem ? libraryKindOf(ed.previewItem) : null);
+    if (!ed.instance || kind !== "scene" || (!ed.doc && !ed.previewItem)) return false;
     ed.instance.setProperties(values as Record<string, PropertyValue>);
     return true;
   },
@@ -2268,16 +2306,107 @@ function playerUrl(it: LibraryItem): string {
   return `${import.meta.env.BASE_URL}renderer/index.html?${p}`;
 }
 
-async function openLibrary(it: LibraryItem) {
-  if (ed.doc && ed.dirty && !ed.projectDir) {
-    const yes = await confirmDialog({
-      title: et("dlg.discardTitle"),
-      body: et("lib.discardConfirm", { title: ed.doc.title }),
-      ok: et("dlg.discardOk"),
-      danger: true,
-    });
-    if (!yes) return;
+async function confirmDiscardOrFlush(): Promise<boolean> {
+  if (!ed.doc || !ed.dirty) return true;
+  if (ed.projectDir) {
+    await flushAutosave();
+    return true;
   }
+  return confirmDialog({
+    title: et("dlg.discardTitle"),
+    body: et("lib.discardConfirm", { title: ed.doc.title }),
+    ok: et("dlg.discardOk"),
+    danger: true,
+  });
+}
+
+function clearWorkspaceState() {
+  closeStudio();
+  host.endAnimSolo();
+  host.dropBonePick();
+  if (ed.warpSession) warpExit();
+  ed.boneDrag = null;
+  ed.boneHover = -1;
+  ed.warpLayoutCache.clear();
+  ed.warpLoadingPaths.clear();
+  ed.warpLayoutTries.clear();
+  destroyInstance();
+  ed.current?.source.dispose?.();
+  ed.previewSource?.dispose?.();
+  stopPreview();
+  releaseProject();
+  ed.current = null;
+  ed.overlay = null;
+  ed.doc = null;
+  ed.selectedId = null;
+  ed.extraSel.clear();
+  ed.collapsed.clear();
+  ed.docDriven = false;
+  ed.origin = null;
+  ed.libItem = null;
+  ed.previewItem = null;
+  ed.previewSource = null;
+  scriptDrafts.clear();
+  resetHistory();
+  scriptsBannerEl.hidden = true;
+  reviewPanel?.reset();
+}
+
+async function clearWorkspace() {
+  if (!(ed.doc || ed.current || ed.previewItem || ed.instance)) return;
+  if (!(await confirmDiscardOrFlush())) return;
+  ++ed.openGen;
+  ed.mounting = false;
+  ed.userPlaying = false;
+  clearWorkspaceState();
+  ed.emptyEl.hidden = false;
+  syncDocTitle();
+  syncLibraryItem();
+  renderTree();
+  renderInspector();
+  renderStatus();
+  syncPlayButton();
+  syncTimeline();
+  drawOverlay();
+  log(et("log.cleared"));
+}
+
+async function previewLibrary(it: LibraryItem) {
+  if (!libraryKindOf(it)) {
+    log(et("log.libUnsupported", { title: it.title, type: it.type }), "warn");
+    return;
+  }
+  if (!ed.doc && ed.previewItem?.itemId === it.itemId && ed.instance) return;
+  if (!(await confirmDiscardOrFlush())) return;
+  const gen = ++ed.openGen;
+  await ed.hostProbe;
+  if (gen !== ed.openGen) return;
+  clearWorkspaceState();
+  ed.origin = { kind: "library" };
+  ed.userPlaying = true;
+  ed.libItem = it;
+  ed.previewItem = it;
+  ed.previewSource = previewSourceFor(it, MEDIA_BASE, WEB_BASE);
+  ed.scriptsAllowed = scriptsAllowedByDefault("library", ed.hostUp, SCRIPTS_OVERRIDE);
+  ed.emptyEl.hidden = true;
+  syncDocTitle();
+  syncLibraryItem();
+  renderTree();
+  renderInspector();
+  renderStatus();
+  syncPlayButton();
+  syncTimeline();
+  drawOverlay();
+  await mountCurrent();
+}
+
+async function openLibrary(it: LibraryItem, opts: { forceEdit?: boolean } = {}) {
+  if (!opts.forceEdit && libraryPanel.previewOnly) {
+    await previewLibrary(it);
+    return;
+  }
+  if (ed.doc && ed.libItem?.itemId === it.itemId) return;
+  if (!(await confirmDiscardOrFlush())) return;
   if (!libraryKindOf(it)) {
     log(et("log.libUnsupported", { title: it.title, type: it.type }), "warn");
     return;
@@ -2295,16 +2424,19 @@ const libraryPanel = mountLibraryPanel({
   count: $("#lib-count"),
   refresh: $("#lib-refresh"),
   pickDir: $("#lib-pick"),
+  previewToggle: $<HTMLButtonElement>("#lib-preview-only"),
   mediaBase: MEDIA_BASE,
   t: pt,
   log,
   open: (it) => void openLibrary(it),
+  openEdit: (it) => void openLibrary(it, { forceEdit: true }),
+  onPreviewChange: (on) => log(et(on ? "log.previewOnlyOn" : "log.previewOnlyOff")),
   play: (it) => void window.open(playerUrl(it), "_blank", "noopener"),
 });
 
 /** 当前文档与壁纸库的关联变了：高亮库条目、切换「壁纸配置」、重置帧率曲线 */
 function syncLibraryItem() {
-  libraryPanel.setActive(ed.libItem?.itemId ?? null);
+  libraryPanel.setActive(ed.libItem?.itemId ?? null, !ed.doc && !!ed.previewItem);
   wallpaperConfig.setItem(ed.libItem?.itemId ?? null);
   perfPanel.reset();
   renderSaveStatus();
@@ -2931,7 +3063,7 @@ async function startExternalPlugins(a: EditorApp) {
 
 registerHost({
   log, markDirty, commit, commitMany, applyPatch, structEdit, edit,
-  restoreObjects, applyFxBytes, mountCurrent, openWith, openLibrary,
+  restoreObjects, applyFxBytes, mountCurrent, openWith, openLibrary, previewLibrary, clearWorkspace,
   destroyInstance, drawOverlay, layoutStage, selectLayer, selectMany,
   toggleSelect, selectionNodes, selectedNode, nodeName, isSelected,
   isLocked, canRename, renameLayer, beginRename, beginRenameProject,
@@ -2972,7 +3104,7 @@ void (async () => {
     return;
   }
   panelTabs.left.select("layers");
-  await openLibrary(it);
+  await openLibrary(it, { forceEdit: true });
 })();
 // 内置浏览器里刷新 / 重开后，提示上次的工程还在（有 ?item= 时按库条目走，不提示）
 void checkVirtualResume();

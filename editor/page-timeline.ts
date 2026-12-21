@@ -26,7 +26,10 @@ const tlPlayheadEl = $<HTMLElement>("#tl-playhead");
 const tlGripEl = $<HTMLElement>("#tl-grip");
 
 function syncPlayButton() {
+  const hasContent = !!(ed.doc || ed.current || ed.previewItem || ed.instance);
   ed.playEl.disabled = !ed.instance;
+  ed.reloadEl.disabled = !hasContent;
+  ed.clearEl.disabled = !hasContent;
   const paused = !!ed.instance?.paused;
   ed.playEl.title = et(paused ? "tb.play" : "tb.pause");
   ed.playEl.querySelector(".ic-play")?.toggleAttribute("hidden", !paused);

@@ -152,6 +152,7 @@ function renderTree() {
   ed.layerCountEl.textContent = "";
   if (!ed.doc) {
     ed.treeEl.appendChild(treeNote(et("layers.none")));
+    if (ed.previewItem && ed.treeEl.firstElementChild) ed.treeEl.firstElementChild.textContent = et("layers.previewOnly");
     syncTreeFocus();
     return;
   }

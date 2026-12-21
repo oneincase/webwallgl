@@ -15,6 +15,7 @@ import type {
   MdlBoneDelta,
   MdlPart,
   SceneInstance,
+  Source,
 } from "../renderer/src/api/editor";
 import type { OverlayAssets } from "./assets";
 import type { ElementAudioSource } from "./audio-live";
@@ -223,6 +224,7 @@ export interface EditorPageState {
   treeIsolateEl: HTMLButtonElement;
   playEl: HTMLButtonElement;
   reloadEl: HTMLButtonElement;
+  clearEl: HTMLButtonElement;
   exportEl: HTMLButtonElement;
   packEl: HTMLButtonElement;
   tlDockEl: HTMLElement;
@@ -281,6 +283,8 @@ export interface EditorPageState {
   tlGhostT: number | null;
   projectDir: DirHandle | null;
   libItem: LibraryItem | null;
+  previewItem: LibraryItem | null;
+  previewSource: Source | null;
   saving: boolean;
   saveAgain: boolean;
   saveTimer: number | null;
@@ -314,6 +318,7 @@ export const ed: EditorPageState = {
   treeIsolateEl: null as unknown as HTMLButtonElement,
   playEl: null as unknown as HTMLButtonElement,
   reloadEl: null as unknown as HTMLButtonElement,
+  clearEl: null as unknown as HTMLButtonElement,
   exportEl: null as unknown as HTMLButtonElement,
   packEl: null as unknown as HTMLButtonElement,
   tlDockEl: null as unknown as HTMLElement,
@@ -372,6 +377,8 @@ export const ed: EditorPageState = {
   tlGhostT: null,
   projectDir: null,
   libItem: null,
+  previewItem: null,
+  previewSource: null,
   saving: false,
   saveAgain: false,
   saveTimer: null,
@@ -414,6 +421,7 @@ export function initEditorDom(existingCtx?: CanvasRenderingContext2D) {
   ed.treeIsolateEl = $<HTMLButtonElement>("#tree-isolate");
   ed.playEl = $<HTMLButtonElement>("#tb-play");
   ed.reloadEl = $<HTMLButtonElement>("#tb-reload");
+  ed.clearEl = $<HTMLButtonElement>("#tb-clear");
   ed.exportEl = $<HTMLButtonElement>("#tb-export");
   ed.packEl = $<HTMLButtonElement>("#tb-pack");
   ed.tlDockEl = $("#tl-dock");
@@ -533,7 +541,9 @@ export interface PageHost {
   applyFxBytes(path: string, bytes: Uint8Array): void;
   mountCurrent(keepTime?: boolean): Promise<void>;
   openWith(name: string, load: () => Promise<Opened>, opts?: OpenOptions): Promise<void>;
-  openLibrary(it: LibraryItem): Promise<void>;
+  openLibrary(it: LibraryItem, opts?: { forceEdit?: boolean }): Promise<void>;
+  previewLibrary(it: LibraryItem): Promise<void>;
+  clearWorkspace(): Promise<void>;
   destroyInstance(): void;
   drawOverlay(): void;
   layoutStage(): void;

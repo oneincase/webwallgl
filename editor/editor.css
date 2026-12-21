@@ -296,7 +296,9 @@
   font-weight: 600;
 }
 
-.ed-tree-tools .ed-icon.is-on {
+.ed-tree-tools .ed-icon.is-on,
+.ed-lib-tools .ed-icon.is-on,
+.ed-lib-tools .ed-icon[aria-pressed="true"] {
   background: var(--accent, #c58b2a);
   color: var(--accent-fg, #1b1b1b);
 }
