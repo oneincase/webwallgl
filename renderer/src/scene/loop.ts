@@ -301,11 +301,12 @@ export async function mountLoopStage(
         handleSceneContextLost();
         return;
       }
-      if (!forced) gpuTimer.beginFrame();
+      const sampleGpuFrame = !forced && !fsrGate?.trial;
+      if (sampleGpuFrame) gpuTimer.beginFrame();
       renderInFlight = renderer
         .render(scene, textures, c.width, c.height, t, normalizeFit(rt.cfg.fit), peek.x, peek.y, roiWorld, frameOptions)
         .then(() => {
-          if (!forced) {
+          if (sampleGpuFrame) {
             gpuTimer.endFrame();
             rt.gpuMs = gpuTimer.lastMs();
           }
@@ -372,7 +373,7 @@ export async function mountLoopStage(
           if (!forced) rt.raf = requestAnimationFrame(renderLoop);
         })
         .catch((e: Error) => {
-          if (!forced) gpuTimer.endFrame();
+          if (sampleGpuFrame) gpuTimer.endFrame();
           endFsrGate(false);
           const edNow = getEditorExt();
           if (bridge.isDisposed()) {

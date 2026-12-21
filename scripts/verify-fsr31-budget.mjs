@@ -195,6 +195,134 @@ console.log('FSR 3.1 自动门：原生先测 → FSR 试跑 → 锁结论')
   check(mock.deleted === mock.created && gate.getState().pendingQueries === 0, '读 query 抛错分支不泄漏未消费的 timer query')
 }
 
+console.log('GpuTimer 与 FSR3.1 计时互斥 / 坏查询驱逐')
+{
+  const { build } = await import('esbuild')
+  const rootDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const gpuTimerPath = path.join(rootDir, 'renderer/src/gpu-timer.ts')
+  const origTimerSrc = fs.readFileSync(gpuTimerPath, 'utf8')
+  const loadGpuTimer = async (overrideSrc) => {
+    const out = await build({
+      entryPoints: [gpuTimerPath],
+      bundle: false,
+      write: false,
+      format: 'esm',
+      target: 'es2022',
+      plugins: overrideSrc === undefined ? [] : [{
+        name: 'override-gpu-timer',
+        setup(b) {
+          b.onLoad({ filter: /gpu-timer\.ts$/ }, () => ({ contents: overrideSrc, loader: 'ts' }))
+        },
+      }],
+    })
+    const code = out.outputFiles[0].text
+    return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
+  }
+
+  function fakeTimerGl({ returnNullOnce = false, stuck = false } = {}) {
+    const state = { active: null, created: 0, begun: 0, ended: 0, deleted: 0, availCalls: 0, queries: [] }
+    const ext = { TIME_ELAPSED_EXT: 0x88bf, GPU_DISJOINT_EXT: 0x8fbb }
+    const gl = {
+      CURRENT_QUERY: 0x8865,
+      QUERY_RESULT_AVAILABLE: 0x8867,
+      QUERY_RESULT: 0x8866,
+      isContextLost: () => false,
+      getExtension: (n) => (n === 'EXT_disjoint_timer_query_webgl2' ? ext : null),
+      getQuery: (_target, pname) => (pname === 0x8865 ? state.active : null),
+      createQuery: () => { const q = { id: ++state.created, ns: 8_420_000, available: false }; state.queries.push(q); return q },
+      beginQuery: (_t, q) => { state.begun++; state.active = q },
+      endQuery: () => { state.ended++; if (state.active) { state.active.available = !stuck; state.active = null } },
+      getQueryParameter: (q, p) => {
+        if (p === 0x8867) {
+          state.availCalls++
+          if (returnNullOnce && state.availCalls === 1) return null
+          return q.available
+        }
+        return q.ns
+      },
+      getParameter: () => false,
+      deleteQuery: () => { state.deleted++ },
+    }
+    return { gl, state }
+  }
+
+  const { createGpuTimer } = await loadGpuTimer()
+  // 1) 另一个 TIME_ELAPSED_EXT 查询已在活跃（fsr31-budget 探测期）：不并发 beginQuery，也不抢 endQuery
+  {
+    const { gl, state } = fakeTimerGl()
+    const timer = createGpuTimer(gl)
+    const extQuery = { external: true }
+    state.active = extQuery
+    timer.beginFrame()
+    timer.endFrame()
+    check(state.begun === 0 && state.ended === 0 && state.active === extQuery,
+      '已有外部 TIME_ELAPSED_EXT 活跃查询时 gpuTimer 让出且不抢 endQuery')
+    state.active = null
+    timer.beginFrame()
+    timer.endFrame()
+    check(state.begun === 1 && state.ended === 1 && timer.lastMs() === 8.42,
+      '外部查询结束后 gpuTimer 正常恢复采样 (8.42ms)')
+    timer.dispose()
+  }
+
+  // 2) getQueryParameter 返回 null（Chrome INVALID_OPERATION）：立即出队并 deleteQuery，不反复报错
+  {
+    const { gl, state } = fakeTimerGl({ returnNullOnce: true })
+    const timer = createGpuTimer(gl)
+    timer.beginFrame()
+    timer.endFrame()
+    const pollsBefore = state.availCalls
+    const deletedBefore = state.deleted
+    timer.beginFrame()
+    timer.endFrame()
+    check(deletedBefore === 1 && state.availCalls === pollsBefore + 1 && timer.lastMs() === 8.42,
+      '可用性返回非布尔(null)时立即删除坏查询，后续帧不再卡死在同一无效句柄')
+    timer.dispose()
+  }
+
+  // 3) 一直返回 false 的卡死查询：超过等待帧数上限后驱逐，后续帧可重新建查询（不被 inflight>=6 永久锁死）
+  {
+    const { gl, state } = fakeTimerGl({ stuck: true })
+    const timer = createGpuTimer(gl)
+    for (let i = 0; i < 36; i++) {
+      timer.beginFrame()
+      timer.endFrame()
+    }
+    check(state.deleted >= 1 && state.created > 6, '长期未就绪查询超过帧阈值后自动驱逐释放且恢复采样')
+    timer.dispose()
+  }
+
+  // 4) loop.ts 协调接线：fsrGate?.trial 期间跳过 gpuTimer
+  const loopSrc = fs.readFileSync(path.join(rootDir, 'renderer/src/scene/loop.ts'), 'utf8')
+  check(/const sampleGpuFrame = !forced && !fsrGate\?\.trial/.test(loopSrc) &&
+    /if \(sampleGpuFrame\) gpuTimer\.beginFrame\(\)/.test(loopSrc) &&
+    (loopSrc.match(/if \(sampleGpuFrame\) \{?\s*gpuTimer\.endFrame\(\)/g) || []).length === 2,
+    'loop.ts：fsrGate 试跑期(trial)跳过 gpuTimer，彻底避免同上下文双 beginQuery')
+
+  // 5) 变异红测（内存编译，不落盘）：去掉 CURRENT_QUERY 检查或非布尔清理后，对应护栏断言必须失败
+  const mutNoCurrent = origTimerSrc.replace(
+    /const curBefore = readCurrentQuery\(\)[\s\S]*?if \(curBefore !== undefined && curBefore !== null\) return/,
+    'const curBefore = null; if (curBefore !== null) return',
+  )
+  const mutNoBoolGuard = origTimerSrc.replace(
+    /if \(typeof available !== "boolean"\)/,
+    'if (false && typeof available !== "boolean")',
+  )
+  check(mutNoCurrent !== origTimerSrc && mutNoBoolGuard !== origTimerSrc, 'gpu-timer 变异注入命中目标锚点')
+  const { createGpuTimer: mutTimer1 } = await loadGpuTimer(mutNoCurrent)
+  const m1 = fakeTimerGl()
+  m1.state.active = { external: true }
+  mutTimer1(m1.gl).beginFrame()
+  check(m1.state.begun > 0, '变异红测：去掉 CURRENT_QUERY 守卫后必触发重复 beginQuery 违规')
+
+  const { createGpuTimer: mutTimer2 } = await loadGpuTimer(mutNoBoolGuard)
+  const m2 = fakeTimerGl({ returnNullOnce: true })
+  const mt2 = mutTimer2(m2.gl)
+  mt2.beginFrame()
+  mt2.endFrame()
+  check(m2.state.deleted === 0, '变异红测：去掉非布尔返回值守卫后坏查询滞留队列无法回收')
+}
+
 if (process.argv.includes('--gpu')) {
   const { launchHeadless, instrument } = await import('./headless-gpu.mjs')
   const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
