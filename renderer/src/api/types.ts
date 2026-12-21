@@ -326,6 +326,14 @@ export type ResolvedQuality = {
   upscaling?: UpscalingMode;
 };
 
+/**
+ * SceneScript 执行信任模式（3.5.0 起默认 `"off"`）。
+ * - `"off"`：关闭 SceneScript 执行（安全默认，字段停在 scene.json 快照与绑定值）；
+ * - `"isolated"`：通过受限 Worker / 隔离宿主运行，屏蔽 DOM / 网络 / 宿主全局，强制执行超时与错误上限；
+ * - `"trusted"`：与 WE 同步 API 逐位兼容的本地全信任模式（仍受错误熔断与执行超时监控保护）。
+ */
+export type ScriptTrustMode = "off" | "isolated" | "trusted";
+
 /** 场景装配完成后的基本信息 */
 export type SceneInfo = {
   /** 场景逻辑分辨率（scene.json 的 general.orthogonalprojection） */
@@ -337,6 +345,8 @@ export type SceneInfo = {
   hasModels: boolean;
   hasParticles: boolean;
   hasText: boolean;
+  /** 生效的 SceneScript 信任模式（"off" | "isolated" | "trusted"） */
+  scriptTrust?: ScriptTrustMode;
 };
 
 /**
@@ -405,10 +415,27 @@ export type MountOptions = {
   properties?: Record<string, PropertyValue>;
 
   /**
-   * 是否执行壁纸自带的 SceneScript（对象字段 / 文字 / 效果开关 / 材质常量脚本）。默认 true。
-   * 传 `false` 时一律不求值，字段停在 scene.json 的快照值。沙箱并非安全边界
-   * （`Function` / `eval` 无法遮蔽），打开来路不明的壁纸、且与宿主页面同源时应关掉。
-   * 只影响场景壁纸；网页壁纸本身就是页面脚本，不受此项控制。
+   * SceneScript 信任模式（3.5.0 起公共入口默认 `"off"`，永不默认信任第三方脚本）：
+   *   - `"off"`（默认）：不求值 SceneScript，字段停在快照/用户属性绑定值；
+   *   - `"isolated"`：在隔离 Worker 沙箱执行（屏蔽 DOM/网络/宿主全局，限频与白名单通道 + 超时终止）；
+   *   - `"trusted"`：页内同步执行（完整 WE 兼容，仅限可信/本地壁纸；仍受超时监测与错误预算约束）。
+   */
+  scriptTrust?: ScriptTrustMode;
+
+  /**
+   * SceneScript 单次调用超时预算（ms，默认 120）。`"isolated"` 模式下超时将终止并重启隔离 Worker。
+   */
+  scriptTimeoutMs?: number;
+
+  /**
+   * 单个脚本挂点连续运行时错误上限（默认 5），超出后自动熔断该挂点。
+   */
+  maxScriptErrors?: number;
+
+  /**
+   * 兼容旧开关（已弃用，建议使用 `scriptTrust`）。
+   * 未传 `scriptTrust` 时：`scripts: true` 将映射为 `scriptTrust: "trusted"` 并打印安全提示；
+   * 缺省或 `false` 均保持 `scriptTrust: "off"`。
    */
   scripts?: boolean;
 
@@ -516,6 +543,13 @@ export type MountOptions = {
   occlusion?: OcclusionBands | false;
 
   /**
+   * WebGL 上下文丢失后的受控自愈开关（默认 `true`）。
+   * 开启时仅在频控窗口（60s 内最多 3 次）内单次受控重挂，并恢复 `fit`/`quality`/`properties`/`time`/静音与媒体状态；
+   * 设为 `false` 时宿主可自行监听 `onError`（`err.name === "ContextLostError"`）决定是否重挂。
+   */
+  autoRecover?: boolean;
+
+  /**
    * 诊断回调（msg + 级别）。级别由库声明，与旧的 GET /diag 像素上报**同源**：
    * 两条通道带同一个 `DiagnosticLevel`，`/diag` 的 query 里另有 `lvl=` 显式给出。
    */
@@ -538,6 +572,12 @@ export type FrameStats = {
   occluded?: boolean;
   /** 遮挡降帧中（可见比例处于中/重降载档，帧率上限被压低） */
   throttled?: boolean;
+  /** 首帧渲染完成耗时（ms，从挂载开始到首帧绘制结束） */
+  firstFrameMs?: number;
+  /** 最近一帧 GPU 耗时（ms，支持 WebGL2 disjoint timer query 时上报，否则 null） */
+  gpuMs?: number | null;
+  /** 当前在册 GL 资源计数（正常或异常卸载后均应归零） */
+  glResources?: number;
 };
 
 // ---- 遮挡感知降载（V5）：宿主推遮挡矩形，库内算覆盖率分档 ----

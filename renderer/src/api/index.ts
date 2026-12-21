@@ -28,6 +28,7 @@ export type {
   MediaControl,
   MediaPlaybackState,
   DiagnosticLevel,
+  ScriptTrustMode,
   AntiAliasingMode,
   ParticleQuality,
   PostQuality,

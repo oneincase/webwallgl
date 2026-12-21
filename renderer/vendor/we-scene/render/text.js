@@ -3150,7 +3150,6 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       }
       return ret
     },
-    hasCursorHook,
     /**
      * [we-scene patch] 派发指针回调。name ∈ cursorClick / cursorEnter /
      * cursorLeave / cursorDown / cursorUp / cursorMove。
@@ -3190,7 +3189,6 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
         return undefined
       }
     },
-    hasMediaHook,
     // [we-scene patch] 官方 AnimationEvent 消费口（见工厂表注释）：
     // 宿主按「图层级广播」派发——该层任一动画出事件，这层所有带 animationEvent
     // 的沙箱都被叫到，value 是各自属性的当前值，返回值可覆盖属性值

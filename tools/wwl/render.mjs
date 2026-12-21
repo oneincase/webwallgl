@@ -73,7 +73,7 @@ async function mountFrame(project, scripts = true, freezeEclipse = true, fit = "
     },
     volume: 0,
     properties: freezeEclipse ? { fxparticles: false, fxspeed: 0, fxparallax: 0 } : {},
-    scripts,
+    scriptTrust: scripts ? "trusted" : "off",
     localAssets: "off",
     audio: { snapshot: () => ({ left: row, right: row }) },
   });

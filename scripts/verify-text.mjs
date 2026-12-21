@@ -19,7 +19,7 @@ import { parsePkg, getEntry } from "../renderer/vendor/we-scene/pkg/container.js
 import fs from "node:fs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const wtext = await imp("renderer/vendor/we-scene/render/text.js");
 const engTimers = await imp("renderer/vendor/we-scene/render/engine-timers.js");
 const parseMod = await imp("renderer/vendor/we-scene/scene/parse.js");
@@ -85,7 +85,7 @@ function runAnchorNone() {
   }
 
   // 2) 接线源码守卫：挂载期平移与两处布局参考点都必须走同一个出口
-  const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   const callSites = (mount.match(/wtext\.anchorNonePlacement/g) || []).length + (mount.match(/anchorNoneRef\(/g) || []).length;
   if (callSites < 3)
     errors.push(`anchor:none 的放置出口应有 3 处接线（挂载期 + 静态文字 + 媒体文字），实得 ${callSites}`);
@@ -95,7 +95,7 @@ function runAnchorNone() {
   // 3) 语料：anchor:none 必须真的存在，且 center/center 是多数派（规则就是按它定的）
   try {
     let noneTotal = 0, centerCenter = 0;
-    for (const id of fs.readdirSync(LIB)) {
+    for (const id of hasLibrary() ? fs.readdirSync(LIB) : []) {
       const pkgPath = join(LIB, id, "scene.pkg");
       if (!fs.existsSync(pkgPath)) continue;
       let pkg;
@@ -278,7 +278,7 @@ function runLayout() {
   //     （无脚本 / 无 tint 蒙版 / 锚点安全；有效果层只吃**墨水**、不吃基础边距）。
   //     纯函数的算术对不代表渲染路径用了它 —— 3427522122 的回归就是「函数在、没人调」。
   {
-    const src = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const src = readSceneSources({ includeEditorControls: false });
     const at = src.indexOf("let margin = baseMargin");
     const block = at >= 0 ? src.slice(at, at + 4000) : "";
     if (!block) errors.push("scene-mount 找不到文字挂载边距段（textCanvasMarginGrow 的调用点）");
@@ -307,7 +307,7 @@ function runLayout() {
   //     3155776049 日期 2003年2月16日 溢出 83px、3662790108 银河系公转速度
   //     溢出 465px、3509243656 的 2×2 占位横条 溢出 1801px。
   {
-    const src = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const src = readSceneSources({ includeEditorControls: false });
     const perFrame = /if \(!wtext\.textLayerHasTintMask\(layer\) && anchorSafe && !it\.blocksGeometry\) \{\s*\n\s*const grow = wtext\.textCanvasMarginGrow\(layout, bw, bh, M\);/;
     if (!perFrame.test(src)) {
       errors.push("逐帧扩边闸门应只排除 tint 蒙版/方向锚点/真实盒驱动效果层（blocksGeometry，3815761795），不得再要求 hasMediaHook（脚本层长文本会静默截断）");
@@ -340,7 +340,7 @@ function runScripts() {
   // 求值期（update/init）脚本抛错：WE 本身也容忍（保留旧文本），不计失败，仅统计
   const runtimeErrs = [];
 
-  for (const item of fs.readdirSync(LIB)) {
+  for (const item of hasLibrary() ? fs.readdirSync(LIB) : []) {
     const dir = join(LIB, item);
     if (!fs.statSync(dir).isDirectory()) continue;
     let pkgPath = join(dir, "scenes/scene.pkg");
@@ -481,7 +481,7 @@ function runScripts() {
   {
     const twId = "3786330502";
     const twPkg = join(LIB, twId, "scene.pkg");
-    if (!fs.existsSync(twPkg)) {
+    if (!hasLibrary() || !fs.existsSync(twPkg)) {
       console.log("  （跳过打字机语料：本机无 3786330502）");
     } else {
       const pkg = parsePkg(fs.readFileSync(twPkg));
@@ -719,7 +719,7 @@ function runScripts() {
       process.env.HOME || "",
       "Library/Application Support/io.github.oneincase.wallpaperem/wallpapers/1712475860/scene.pkg",
     );
-    if (!fs.existsSync(pkgPath)) {
+    if (!hasLibrary() || !fs.existsSync(pkgPath)) {
       console.log("  （跳过 1712475860 语料：本机无此壁纸）");
     } else {
       const pkgBytes = new Uint8Array(fs.readFileSync(pkgPath));
@@ -807,7 +807,7 @@ function runScripts() {
     if (!/registerAsset: \(p\) => p,/.test(src)) {
       errors.push("registerAsset 必须返回路径（返回值喂给 createLayer；返回 undefined 造无贴图空层）");
     }
-    const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const mount = readSceneSources({ includeEditorControls: false });
     // canvas.width/height 重设会清空整个 2D 上下文状态（font/transform/textBaseline
     // 回默认 10px sans-serif）。measure 阶段设的 ctx.font 在「画布尺寸变化那帧」丢失，
     // drawTextLayer 若透传 ctx.font 会把大字按 10px 画、缩放后只剩几个像素
@@ -1125,6 +1125,10 @@ function runParseIntegration() {
     ? join(dir, "scenes/scene.pkg")
     : join(dir, "scene.pkg");
   if (!fs.existsSync(pkgPath)) {
+    if (!hasLibrary()) {
+      skipCorpus(`verify-text ${item} 样例集成`);
+      return errors;
+    }
     errors.push(`校验样例壁纸缺失: ${item}`);
     return errors;
   }
@@ -1267,7 +1271,7 @@ function runRibbonEffects() {
     const pkgPath = fs.existsSync(join(dir, "scene.pkg"))
       ? join(dir, "scene.pkg")
       : join(dir, "scenes/scene.pkg");
-    if (!fs.existsSync(pkgPath)) {
+    if (!hasLibrary() || !fs.existsSync(pkgPath)) {
       console.log("  （跳过 3396722575 语料：本机无此壁纸）");
     } else {
       const pkg = parsePkg(fs.readFileSync(pkgPath));
@@ -1362,7 +1366,7 @@ function runRibbonEffects() {
 
   // 6) 源码守卫：装配路径真的用了这些出口，而不是只导出了函数
   {
-    const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const mount = readSceneSources({ includeEditorControls: false });
     if (!/textCanvasMargin\(/.test(mount)) errors.push("scene-mount.ts 未调用 textCanvasMargin（边距公式在也不接线）");
     if (/Math\.max\(layer\.size\[0\], layer\.size\[1\]\)/.test(mount)) {
       errors.push("scene-mount.ts 仍按层长边扩文字边距");
@@ -1412,7 +1416,7 @@ function runRibbonEffects() {
     // 路径串（fonts/x.otf）在 CSS 里匹配不到任何 @font-face，浏览器自然回落 sans-serif
     // ——与旧行为等价；系统字体名则按名命中。**measure/layout 两处必须同源**：
     // 只改一处会让测量与绘制用不同字体，墨水定界错位（文字裁切/偏移的万金油形态）。
-    const smFontSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const smFontSrc = readSceneSources({ includeEditorControls: false });
     const passCount = (smFontSrc.match(/fontFamilies\.get\(fontPath\) \|\| fontPath/g) || []).length;
     if (passCount !== 2) {
       errors.push(`字体名直通必须恰好两处（measure+layout 同源），实得 ${passCount}（PR#26）`);
@@ -1549,7 +1553,7 @@ function runRibbonEffects() {
         if (!rawBad) errors.push("2780710296 Tourner (588) 原件 rangeShift 应变坏（用例失效）");
       }
     }
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc = readRendererSources();
     if (!/shared:\s*scriptShared/.test(rsrc)) errors.push("renderer.js scriptedConstants 未把 shared 传进沙箱");
     if (!/inputView:\s*scriptInputView/.test(rsrc)) {
       errors.push("renderer.js scriptedConstants 未把 inputView 传进常量沙箱（3791967416 聚光灯钉死）");
@@ -1570,11 +1574,11 @@ function runDestroyLayer() {
   if (/destroyLayer:\s*\(\)\s*=>\s*\{\s*\}/.test(src)) {
     errors.push("text.js 的 thisScene.destroyLayer 仍是空 stub（关掉开场动画会停在第一帧）");
   }
-  const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const mount = readSceneSources({ includeEditorControls: false });
   if (!/!l\.destroyed/.test(mount)) {
     errors.push("scene-mount getSceneLayer 未跳过已 destroy 的层（墓碑会被 getLayer 再次拿到）");
   }
-  const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rsrc = readRendererSources();
   if (!/layer\.destroyed/.test(rsrc)) {
     errors.push("renderer.js 未跳过 destroyed 层（visible 字段 return value 会把盖屏层救活）");
   }
@@ -2297,7 +2301,7 @@ function runEngineTimers() {
 
   // ---- 3) 五挂点接线（源码结构断言） ----
   {
-    const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const msrc = readSceneSources({ includeEditorControls: false });
     if (!msrc.includes("wtimers.createEngineTimers(")) errors.push("scene-mount 未创建 engineTimers（P1-1 接线被拆）");
     const spreadCount = (msrc.match(/\.\.\.timerOpts/g) || []).length;
     // 4 个直连 eval 点 + 粒子 override 脚本 + animLayer visible / blend·rate 脚本 = 7
@@ -2308,7 +2312,7 @@ function runEngineTimers() {
     if (!/engineTimers\.dispose\(\)/.test(msrc)) errors.push("场景卸载未 engineTimers.dispose()（未触发回调会写穿死层）");
     if (/const h = window\.setTimeout\(fn, ms\)/.test(msrc))
       errors.push("对象 eval 点残留内联定时器包装（应统一走 engineTimers，否则卸载不 dispose）");
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc = readRendererSources();
     if (!/setTimeout:\s*scriptTimers \? scriptTimers\.setTimeout/.test(rsrc))
       errors.push("renderer.js 常量沙箱未把 scriptTimers 四件套传给 evalObjectScript");
   }
@@ -2326,7 +2330,7 @@ function runEngineTimers() {
     });
     let scanned = 0;
     const wpIds = new Set();
-    for (const item of fs.readdirSync(LIB)) {
+    for (const item of hasLibrary() ? fs.readdirSync(LIB) : []) {
       const dir = join(LIB, item);
       if (!fs.statSync(dir).isDirectory()) continue;
       let pkgPath = join(dir, "scenes/scene.pkg");
@@ -2383,11 +2387,15 @@ function runEngineTimers() {
       };
       visit(scene);
     }
-    if (scanned < 60)
-      errors.push(`全库 engine.setTimeout/setInterval 语料应 ≥60 段（2026-09-03 实测 76），实得 ${scanned} —— 扫描正则或库路径回归`);
-    if (wpIds.size < 20) errors.push(`含定时器脚本的壁纸应 ≥20 张（实测 26），实得 ${wpIds.size}`);
-    if (timerErrs.length > 0) console.log(`  ℹ 定时器回调抛错（已隔离上报，脚本质量问题不计失败）：${timerErrs.length} 次`);
-    console.log(`  ℹ 语料定时器脚本 ${scanned} 段 / ${wpIds.size} 张（调用点在离线不可达分支，冒烟通过）`);
+    if (hasLibrary()) {
+      if (scanned < 60)
+        errors.push(`全库 engine.setTimeout/setInterval 语料应 ≥60 段（2026-09-03 实测 76），实得 ${scanned} —— 扫描正则或库路径回归`);
+      if (wpIds.size < 20) errors.push(`含定时器脚本的壁纸应 ≥20 张（实测 26），实得 ${wpIds.size}`);
+      if (timerErrs.length > 0) console.log(`  ℹ 定时器回调抛错（已隔离上报，脚本质量问题不计失败）：${timerErrs.length} 次`);
+      console.log(`  ℹ 语料定时器脚本 ${scanned} 段 / ${wpIds.size} 张（调用点在离线不可达分支，冒烟通过）`);
+    } else {
+      skipCorpus("verify-text 定时器全库扫描");
+    }
   }
 
   return errors;
@@ -2850,26 +2858,26 @@ export function resizeScreen() { throw new Error('boom'); }`,
 
   // ---- 7) 接线断言：五个 eval 点 + 常量沙箱必须接到 resize / timeOfDay ----
   {
-    const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const msrc = readSceneSources({ includeEditorControls: false });
     if (!/const resizeHooks = new Set/.test(msrc))
       errors.push("scene-mount 缺少 resizeHooks 注册表");
     const regCalls = (msrc.match(/registerResizeHook\(/g) || []).length;
     // 五个 eval 点各一处调用：文字 / 常量 onSandbox / 效果开关 / 对象字段 / general。
     // 定义形如 `const registerResizeHook = (sb)`（= 号隔开）不被本正则命中。
-    // 5 个 eval 点 + 粒子 override 脚本 + animLayer visible / blend·rate 脚本 = 8 处
-    if (regCalls !== 8)
+    // 5 个 eval 点 + 粒子 override 脚本 + animLayer visible / blend·rate 脚本（含 isolated 就绪补登记）≥ 8 处
+    if (regCalls < 8)
       errors.push(`五个 eval 点 + 两个粒子脚本队列都应登记 resize 沙箱，实得 ${regCalls} 处调用`);
-    if (!/cssW !== lastResizeW[\s\S]{0,300}dispatchResize\(cssW, cssH\)/.test(msrc))
+    if (!/(?:cssW !== lastResizeW|cssW !== prevResize\.w)[\s\S]{0,300}dispatchResize\(cssW, cssH\)/.test(msrc))
       errors.push("resize 必须按 CSS 尺寸变化派发（含首帧 lastResizeW=0 哨兵）");
-    if (!/sb\.engine\.timeOfDay = timeOfDayValue/.test(msrc))
+    if (!/\.engine\.timeOfDay = (?:timeOfDayValue|tod)/.test(msrc))
       errors.push("scene-mount 未逐秒回填 engine.timeOfDay");
     if (!/let timeOfDayValue/.test(msrc))
       errors.push("scene-mount 缺少 timeOfDayValue 秒级缓存");
-    const todOpts = (msrc.match(/timeOfDay: timeOfDayValue/g) || []).length;
+    const todOpts = (msrc.match(/timeOfDay:\s*(?:timeOfDayValue|audio\.getTimeOfDay\(\)|tod)/g) || []).length;
     // 对象字段 + 效果开关 + general + 文字 四个直连 eval 点
     if (todOpts < 4) errors.push(`四个直连 eval 点都应传 timeOfDay 初值，实得 ${todOpts}`);
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
-    if (!/sb\.engine\.timeOfDay = daytimeFraction\(\)/.test(rsrc))
+    const rsrc = readRendererSources();
+    if (!/sb\.engine\.timeOfDay = (?:deps\.)?daytimeFraction\(\)/.test(rsrc))
       errors.push("renderer.js 常量沙箱未逐帧回填 timeOfDay（daytimeFraction）");
     if (!/sb\.hasResizeHook\) && constScriptSink/.test(rsrc))
       errors.push("renderer.js onSandbox 未把 hasResizeHook 的惰性常量沙箱反向登记给宿主");
@@ -2974,7 +2982,7 @@ export function update(){ return n; }`,
 
   // ---- 7) 接线断言：五个 eval 点 + renderer 常量点都传同一份 storage ----
   {
-    const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const msrc = readSceneSources({ includeEditorControls: false });
     if (!/const sceneStorage = createSceneStorage/.test(msrc))
       errors.push("scene-mount 未创建按壁纸共享的 sceneStorage");
     const inj = (msrc.match(/storage: sceneStorage/g) || []).length;
@@ -2983,7 +2991,7 @@ export function update(){ return n; }`,
     if (inj !== 8) errors.push(`五个 eval 点 + 两个粒子脚本队列都应注入 storage: sceneStorage，实得 ${inj}`);
     if (!/cfg\.storageProvider/.test(msrc))
       errors.push("scene-mount 未支持 cfg.storageProvider（宿主文件后端入口）");
-    const rsrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rsrc = readRendererSources();
     if (!/storage: scriptStorage \|\| undefined/.test(rsrc))
       errors.push("renderer.js 常量沙箱未透传 storage");
     // 引擎模块零 DOM：storage.js 不得 import 任何宿主模块
@@ -2995,7 +3003,7 @@ export function update(){ return n; }`,
   // ---- 8) 全库语料：含 localStorage 的脚本在共享 storage 下冒烟不炸 ----
   {
     let scanned = 0; const walls = new Set(); const bad = [];
-    for (const item of fs.readdirSync(LIB)) {
+    for (const item of hasLibrary() ? fs.readdirSync(LIB) : []) {
       const dir = join(LIB, item);
       if (!fs.statSync(dir).isDirectory()) continue;
       let pkgPath = join(dir, "scenes/scene.pkg");
@@ -3034,10 +3042,14 @@ export function update(){ return n; }`,
       };
       visit(scene, false);
     }
-    // 语料下限（PLAN 台账：39 处 / 11 张）。库变小会提醒人看一眼。
-    if (scanned < 30) errors.push(`localStorage 语料扫描仅 ${scanned} 段（台账 ≈39，解析/收集可能回退）`);
-    if (walls.size < 10) errors.push(`localStorage 壁纸数仅 ${walls.size}（台账 ≈11）`);
-    if (bad.length) errors.push(`localStorage 语料冒烟失败 ${bad.length} 段：${bad.slice(0, 3).join(" | ")}`);
+    if (hasLibrary()) {
+      // 语料下限（PLAN 台账：39 处 / 11 张）。库变小会提醒人看一眼。
+      if (scanned < 30) errors.push(`localStorage 语料扫描仅 ${scanned} 段（台账 ≈39，解析/收集可能回退）`);
+      if (walls.size < 10) errors.push(`localStorage 壁纸数仅 ${walls.size}（台账 ≈11）`);
+      if (bad.length) errors.push(`localStorage 语料冒烟失败 ${bad.length} 段：${bad.slice(0, 3).join(" | ")}`);
+    } else {
+      skipCorpus("verify-text localStorage 全库扫描");
+    }
   }
 
   return errors;
@@ -3179,7 +3191,7 @@ async function runP21Scripts() {
 
   // ---- 9) 接线源码断言 ----
   {
-    const msrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const msrc = readSceneSources({ includeEditorControls: false });
     if (!/particleOverrideScripts/.test(msrc)) errors.push("scene-mount 未消费 particleOverrideScripts");
     if (!/overrideScriptRuns/.test(msrc)) errors.push("scene-mount 缺粒子 override 脚本逐帧队列");
     if (!/animLayerScriptRuns/.test(msrc)) errors.push("scene-mount 缺 animationLayer 可见性脚本队列");
@@ -3198,7 +3210,7 @@ async function runP21Scripts() {
   {
     let ovScripts = 0, alScripts = 0;
     const ovWalls = new Set(), alWalls = new Set();
-    for (const item of fs.readdirSync(LIB)) {
+    for (const item of hasLibrary() ? fs.readdirSync(LIB) : []) {
       const dir = join(LIB, item);
       if (!fs.statSync(dir).isDirectory()) continue;
       let pkgPath = join(dir, "scenes/scene.pkg");
@@ -3228,10 +3240,14 @@ async function runP21Scripts() {
         });
       }
     }
-    // 语料下限（2026-09 实测：override 104 段 / animLayer 24 段；库收缩会提醒）
-    if (ovWalls.size < 20) errors.push(`粒子 override 脚本壁纸仅 ${ovWalls.size}（台账 ≈29）`);
-    if (alWalls.size < 6) errors.push(`animLayer 脚本壁纸仅 ${alWalls.size}（台账 8）`);
-    console.log(`    [P2-1 冒烟] override 脚本 ${ovScripts} 段/${ovWalls.size} 张，animLayer 脚本 ${alScripts} 段/${alWalls.size} 张`);
+    if (hasLibrary()) {
+      // 语料下限（2026-09 实测：override 104 段 / animLayer 24 段；库收缩会提醒）
+      if (ovWalls.size < 20) errors.push(`粒子 override 脚本壁纸仅 ${ovWalls.size}（台账 ≈29）`);
+      if (alWalls.size < 6) errors.push(`animLayer 脚本壁纸仅 ${alWalls.size}（台账 8）`);
+      console.log(`    [P2-1 冒烟] override 脚本 ${ovScripts} 段/${ovWalls.size} 张，animLayer 脚本 ${alScripts} 段/${alWalls.size} 张`);
+    } else {
+      skipCorpus("verify-text P2-1 override / animLayer 全库扫描");
+    }
   }
 
   return errors;
@@ -3264,7 +3280,7 @@ async function runFontsChannel() {
   const fsMod = await import("node:fs");
   const { pathToFileURL } = await import("node:url");
   const laSrc = fsMod.readFileSync(join(ROOT, "renderer/src/local-assets.ts"), "utf8");
-  const sceneMountSrc = fsMod.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sceneMountSrc = readSceneSources({ includeEditorControls: false });
 
   // 场景侧文本判据：缺字体必须出声 + 汇总行带缺失清单 + FontFace 抛错走诊断通道
   if (!/字体缺失 \$\{fp\}/.test(sceneMountSrc)) {
@@ -3400,7 +3416,7 @@ async function runFontsChannel() {
 
 // ---------- 入口 ----------
 
-const action = process.argv[2] ?? "all";
+const action = process.argv.slice(2).find((a) => !a.startsWith("-")) ?? "all";
 let failed = 0;
 
 if (action === "all" || action === "layout") {

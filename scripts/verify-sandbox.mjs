@@ -43,7 +43,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createChecker, ROOT, imp } from "./lib/verify-kit.mjs";
+import { createChecker, ROOT, imp, readSceneSources } from "./lib/verify-kit.mjs";
 
 /** 单次向量运行的硬超时（M1：行为面判据必须能被超时掐断） */
 const VECTOR_TIMEOUT_MS = 20000;
@@ -366,6 +366,555 @@ check(
   }).includes(WWBX_SHIM),
   "注释里的假 shim + 真实宿主 shim：仍须只认真 shim（不重复注入）",
 );
+
+// ── 四、M2（3.5.0）：ScriptTrust 默认关闭 + Isolated Worker/Iframe 隔离 + 超时与熔断 ──
+{
+  const { createScriptHost, ScriptTimeoutError, sanitizeScriptInput, sanitizeScriptPatch } = await imp(
+    "renderer/src/script-host.ts",
+  );
+  const { evalTextScript, evalObjectScript } = await imp("renderer/vendor/we-scene/render/text.js");
+  const apiMountSrc = fs.readFileSync(join(ROOT, "renderer/src/api/mount.ts"), "utf8");
+  const mainEntrySrc = fs.readFileSync(join(ROOT, "renderer/src/main.ts"), "utf8");
+  const sceneMountSrc = readSceneSources({ includeEditorControls: false });
+
+  // 1) 公共 API 与渲染入口默认 scriptTrust = "off"，废弃 scripts:true 兼容并出告警
+  check(
+    /scriptTrust:\s*o\.scriptTrust === "off" \|\| o\.scriptTrust === "isolated" \|\| o\.scriptTrust === "trusted"/.test(apiMountSrc) &&
+      /:\s*"off",/.test(apiMountSrc),
+    "MountOptions 公共入口：默认 scriptTrust = 'off'",
+  );
+  check(
+    /o\.scripts === true && o\.scriptTrust === undefined[\s\S]{0,200}deprecated[\s\S]{0,120}"warn"/.test(apiMountSrc),
+    "MountOptions 兼容旧 scripts: true 时发射废弃告警诊断",
+  );
+  check(
+    /scriptTrust:\s*\(\(\)\s*=>\s*\{[\s\S]{0,360}return\s+"off";/.test(mainEntrySrc),
+    "渲染入口 renderer/src/main.ts 缺省 scriptTrust = 'off'",
+  );
+  check(
+    /const trustMode: ScriptTrustMode =[\s\S]{0,240}: "off";/.test(sceneMountSrc) &&
+      /createScriptHost\(\{/.test(sceneMountSrc),
+    "scene-mount 统一经 createScriptHost 执行三档信任策略",
+  );
+
+  // 2) "off" 模式：零编译零执行，精确统计 skippedCount
+  const offHost = createScriptHost({ mode: "off" });
+  check(offHost.mode === "off", "off Host mode === 'off'");
+  check(offHost.evalObjectScript("export function update(){return 1;}", {}, {}) === null, "off 模式不求值对象脚本");
+  check(offHost.evalTextScript("export function update(){return 'hi';}", {}, {}) === null, "off 模式不求值文字脚本");
+  check(offHost.evalTextScript("", {}, {}) === null, "off 模式空脚本不计跳过");
+  check(offHost.skippedCount === 2 && offHost.stats().compiled === 0, `off 模式 skipped=2, compiled=0（实得 ${JSON.stringify(offHost.stats())}）`);
+  offHost.dispose();
+
+  // 3) 通道白名单消毒：阻断原型链键及越权属性写入
+  const rejInputs = [];
+  const cleanIn = sanitizeScriptInput(
+    Object.assign(Object.create(null), {
+      runtime: 1.5,
+      userProperties: { gain: 0.8 },
+      layer: { id: 7, name: "bg", visible: true, origin: [1, 2, 3] },
+      window: { evil: true },
+      __proto__: { polluted: true },
+      constructor: "x",
+      fetch: "evil",
+    }),
+    (r) => rejInputs.push(r),
+  );
+  check(
+    cleanIn.runtime === 1.5 &&
+      cleanIn.layer?.id === 7 &&
+      !("window" in cleanIn) &&
+      !("fetch" in cleanIn) &&
+      rejInputs.length >= 2,
+    `sanitizeScriptInput 白名单过滤 + 拒收越权键（rejections=${rejInputs.length}）`,
+  );
+  const rejPatches = [];
+  const cleanPatch = sanitizeScriptPatch(
+    {
+      alpha: 0.5,
+      visible: false,
+      origin: [10, 20, 0],
+      destroy: true,
+      constructor: "bad",
+      __proto__: { evil: 1 },
+    },
+    (r) => rejPatches.push(r),
+  );
+  check(
+    cleanPatch.alpha === 0.5 &&
+      cleanPatch.visible === false &&
+      !("destroy" in cleanPatch) &&
+      rejPatches.length >= 1,
+    `sanitizeScriptPatch 只放行安全视觉字段补丁（rejections=${rejPatches.length}）`,
+  );
+
+  // 4) "trusted" 模式：超时探测与 maxErrors 熔断 + onError/诊断传播
+  const trustedDiags = [];
+  const trustedErrors = [];
+  const trustedHost = createScriptHost({
+    mode: "trusted",
+    timeoutMs: 30,
+    maxErrors: 2,
+    wtext: { evalObjectScript, evalTextScript },
+    onDiagnostic: (msg, level) => trustedDiags.push({ msg, level }),
+    onError: (err) => trustedErrors.push(err),
+  });
+  const errSb = trustedHost.evalObjectScript(
+    "export function update() { throw new Error('boom-trusted'); }",
+    {},
+    { layer: { id: 1, name: "errLayer" }, onError: () => {} },
+  );
+  errSb.callUpdate(1);
+  errSb.callUpdate(1);
+  errSb.callUpdate(1);
+  check(
+    errSb.disabled === true &&
+      trustedHost.stats().disabledSlots === 1 &&
+      trustedErrors.some((e) => /disabled after 2 errors/.test(e.message)),
+    `trusted 模式达到 maxErrors=2 后自动熔断并触发 onError（errors=${trustedErrors.map((e) => e.message).join("; ")}）`,
+  );
+  const slowSb = trustedHost.evalObjectScript(
+    "export function update() { const t = Date.now(); while (Date.now() - t < 45) {} return 0.3; }",
+    {},
+    { layer: { id: 2, name: "slowLayer" }, onError: () => {} },
+  );
+  slowSb.callUpdate(1);
+  check(
+    trustedHost.stats().timeouts >= 1 &&
+      trustedErrors.some((e) => e instanceof ScriptTimeoutError) &&
+      trustedDiags.some((d) => d.level === "error" && /timed out/.test(d.msg)),
+    `trusted 模式单次耗时超过 timeoutMs=30ms 报告 ScriptTimeoutError + error 诊断`,
+  );
+  trustedHost.dispose();
+
+  // 5) "isolated" 模式真 Worker 隔离：正常功能 + 负向逃逸阻断 + 无限死循环强杀 + 多次报错熔断
+  const isoDiags = [];
+  const isoErrors = [];
+  const isoHost = createScriptHost({
+    mode: "isolated",
+    timeoutMs: 90,
+    maxErrors: 2,
+    onDiagnostic: (msg, level) => isoDiags.push({ msg, level }),
+    onError: (err) => isoErrors.push(err),
+  });
+  try {
+    // 5a: 正常文字 & 对象脚本可运行、可读写 thisLayer 并接收 applyUserProperties / cursorClick
+    const okObj = await isoHost.evaluateIsolatedProbe(
+      "object",
+      [
+        "var factor = 0.5;",
+        "export function applyUserProperties(p) { if (p && typeof p.mult === 'number') factor = p.mult; }",
+        "export function update(v) { thisLayer.alpha = 0.5 * factor; return 0.5 * factor; }",
+      ].join("\n"),
+      {},
+      { userProperties: { mult: 0.5 }, layer: { alpha: 1 }, updateArg: 1 },
+    );
+    check(
+      okObj.compiled && !okObj.disabled && Math.abs(Number(okObj.updateResult) - 0.25) < 1e-6 && Math.abs(Number(okObj.layerPatch.alpha) - 0.25) < 1e-6,
+      `isolated Worker 正常对象脚本与 applyUserProperties 生效（res=${okObj.updateResult}, patch=${JSON.stringify(okObj.layerPatch)}）`,
+    );
+
+    const okTxt = await isoHost.evaluateIsolatedProbe(
+      "text",
+      "export function update() { return 'SAFE-' + Math.floor(2 + 3); }",
+      {},
+      { updateArg: "" },
+    );
+    check(
+      okTxt.compiled && okTxt.updateResult === "SAFE-5",
+      `isolated Worker 正常文字脚本返回值传回宿主（res=${JSON.stringify(okTxt.updateResult)}）`,
+    );
+
+    // 5b: 三条负向逃逸向量在 isolated Worker 中一律拿不到宿主全局/网络/DOM
+    delete globalThis.__isoLeakFlag;
+    const probeEscape = await isoHost.evaluateIsolatedProbe(
+      "text",
+      [
+        "export function update() {",
+        "  var fnFetch = 'blocked'; try { fnFetch = Function('return typeof fetch')(); } catch (e) { fnFetch = 'err'; }",
+        "  var arrHost = 'blocked'; try { arrHost = [].constructor.constructor('return typeof __wp + \":\" + typeof process + \":\" + typeof require')(); } catch (e) { arrHost = 'err'; }",
+        "  var indDom = 'blocked'; try { indDom = (0,eval)('typeof document + \":\" + typeof window + \":\" + typeof XMLHttpRequest + \":\" + typeof WebSocket'); } catch (e) { indDom = 'err'; }",
+        "  try { [].constructor.constructor('this.__isoLeakFlag = true')(); } catch (e) {}",
+        "  return fnFetch + '|' + arrHost + '|' + indDom;",
+        "}",
+      ].join("\n"),
+      {},
+      { updateArg: "" },
+    );
+    check(
+      probeEscape.updateResult === "undefined|undefined:undefined:undefined|undefined:undefined:undefined:undefined" &&
+        globalThis.__isoLeakFlag === undefined,
+      `isolated Worker 负向逃逸（Function / [].constructor.constructor / (0,eval)）均拿不到宿主/网络/DOM（实得 ${JSON.stringify(probeEscape.updateResult)}）`,
+    );
+    delete globalThis.__isoLeakFlag;
+
+    // 5c: 错误熔断（maxErrors = 2）
+    const layerErr = { id: 10, name: "isoErrLayer" };
+    const isoErrList = [];
+    const sbErr = isoHost.evalObjectScript(
+      "export function update() { throw new Error('iso-runtime-fail'); }",
+      {},
+      { layer: layerErr, onError: (e) => isoErrList.push(String(e)) },
+    );
+    await sbErr.ready;
+    sbErr.callUpdate(1);
+    await isoHost.flush();
+    sbErr.callUpdate(1);
+    await isoHost.flush();
+    check(
+      sbErr.disabled === true &&
+        isoHost.stats().errors >= 2 &&
+        isoHost.stats().disabledSlots >= 1 &&
+        isoErrors.length >= 2 &&
+        isoErrList.length >= 2,
+      `isolated Worker 错误达到 maxErrors=2 后熔断并向 onError/诊断传播（disabled=${sbErr.disabled}, errs=${isoErrors.length}）`,
+    );
+
+    // 5d: 无限死循环超时强杀 worker 并触发 ScriptTimeoutError（且隔离宿主可按需重启服务健康槽位）
+    const infProbe = await isoHost.evaluateIsolatedProbe(
+      "object",
+      "export function update() { while (true) {} return 1; }",
+      {},
+      { layer: { id: 11, name: "infLayer" }, updateArg: 1 },
+    );
+    check(
+      infProbe.timedOut &&
+        infProbe.disabled &&
+        isoHost.stats().timeouts >= 1 &&
+        isoErrors.some((e) => e instanceof ScriptTimeoutError),
+      `isolated Worker 无限死循环在 timeoutMs=90ms 内强杀并抛出 ScriptTimeoutError（timedOut=${infProbe.timedOut}, timeouts=${isoHost.stats().timeouts}）`,
+    );
+
+    // 5e: 死循环强杀后新创建的正常脚本仍能运行（自动重启隔离 Worker）
+    const afterKill = await isoHost.evaluateIsolatedProbe(
+      "object",
+      "export function update() { return 0.75; }",
+      {},
+      { updateArg: 1 },
+    );
+    check(
+      afterKill.compiled && !afterKill.disabled && afterKill.updateResult === 0.75 && isoHost.stats().workerRestarts >= 1,
+      `isolated Worker 超时终止后新槽位自动重建隔离通道（res=${afterKill.updateResult}, restarts=${isoHost.stats().workerRestarts}）`,
+    );
+
+    // 5f: callMedia / callResize / callAnimationEvent 完整协议（含 Vec3 颜色混合与文字回写）
+    const hooksProbe = await isoHost.evaluateIsolatedProbe(
+      "text",
+      [
+        "var song = 'init';",
+        "export function mediaPropertiesChanged(ev) { song = ev.title + ':' + Math.round(ev.primaryColor.mix({x:0,y:0,z:0}, 0.5).x * 10); thisLayer.text = song; }",
+        "export function resizeScreen(sz) { return song + '@' + sz.x + 'x' + sz.y; }",
+        "export function animationEvent(ev, val) { return Number(val || 0) + Number(ev.delta || 0); }",
+        "export function update() { return thisLayer.text; }",
+      ].join("\n"),
+      {},
+      {
+        layer: { text: "" },
+        mediaEvent: { hook: "mediaPropertiesChanged", event: { title: "Track", primaryColor: { x: 1, y: 0.4, z: 0 } } },
+        resizeEvent: { width: 1280, height: 720 },
+        animEvent: { event: { name: "step", delta: 4 }, value: 3 },
+        updateArg: "",
+      },
+    );
+    check(
+      hooksProbe.layerPatch.text === "Track:5@1280x720" &&
+        hooksProbe.resizeResult === "Track:5@1280x720" &&
+        hooksProbe.animEventResult === 7,
+      `isolated Worker 支持 callMedia / callResize / callAnimationEvent（text=${hooksProbe.layerPatch.text}, resize=${hooksProbe.resizeResult}, anim=${hooksProbe.animEventResult}）`,
+    );
+
+    // 5g: 跨槽 shared 同步 + 宿主镜像 + Worker 强杀重启后不丢
+    const hostSharedA = { seed: 10 };
+    const hostSharedB = {};
+    await isoHost.evaluateIsolatedProbe(
+      "object",
+      "export function init() { shared.counter = (shared.seed || 0) + 5; }",
+      {},
+      { shared: hostSharedA },
+    );
+    const sharedRead = await isoHost.evaluateIsolatedProbe(
+      "text",
+      "export function update() { shared.counter += 2; return 'c=' + shared.counter; }",
+      {},
+      { shared: hostSharedB, updateArg: "" },
+    );
+    check(
+      hostSharedA.counter === 17 && hostSharedB.counter === 17 && sharedRead.updateResult === "c=17",
+      `isolated Worker 跨槽 shared 双向同步并镜像到宿主（A=${hostSharedA.counter}, B=${hostSharedB.counter}）`,
+    );
+    // 验证超时重启后 shared 仍在
+    await isoHost.evaluateIsolatedProbe("object", "export function update() { while (true) {} }", {}, { updateArg: 1 });
+    const sharedAfterRestart = await isoHost.evaluateIsolatedProbe(
+      "text",
+      "export function update() { return 'alive=' + shared.counter; }",
+      {},
+      { updateArg: "" },
+    );
+    check(
+      sharedAfterRestart.updateResult === "alive=17",
+      `isolated Worker 超时重启后 shared 状态自动重灌不丢失（res=${sharedAfterRestart.updateResult}）`,
+    );
+
+    // 5h: 作用域隔离的 localStorage（Screen/Global 分区 + 小写别名 + 逃逸向量仍见 undefined）
+    const { makeSandboxStorage } = await imp("renderer/vendor/we-scene/render/storage.js");
+    const hostStorage = makeSandboxStorage();
+    hostStorage.setItem("pre", "seed");
+    const stWrite = await isoHost.evaluateIsolatedProbe(
+      "text",
+      [
+        "export function init() {",
+        "  localStorage.setItem('score', '99');",
+        "  localstorage.set('alias', 'yes');",
+        "  localStorage.setItem('gkey', 'glob', localStorage.LOCATION_GLOBAL);",
+        "}",
+        "export function update() {",
+        "  var leakedType = [].constructor.constructor('return typeof localStorage')();",
+        "  return localStorage.getItem('pre') + '|' + localStorage.getItem('score') + '|' + localStorage.get('alias') + '|' + localStorage.getItem('gkey', localStorage.LOCATION_GLOBAL) + '|' + leakedType;",
+        "}",
+      ].join("\n"),
+      {},
+      { storage: hostStorage, updateArg: "" },
+    );
+    check(
+      stWrite.updateResult === "seed|99|yes|glob|undefined" &&
+        hostStorage.getItem("score") === "99" &&
+        hostStorage.getItem("alias") === "yes",
+      `isolated Worker localStorage 支持作用域读写与宿主同步且逃逸向量仍拿不到（res=${stWrite.updateResult}）`,
+    );
+
+    // 5i: 有界 engine.setTimeout / setInterval + cancel 清理
+    const timerLayer = { id: 99, alpha: 1 };
+    const timerShared = {};
+    const timerSb = isoHost.evalObjectScript(
+      [
+        "var cancelTick = null;",
+        "export function init() {",
+        "  engine.setTimeout(function() { thisLayer.alpha = 0.4; shared.timerDone = true; localStorage.setItem('tm', '1'); }, 25);",
+        "  cancelTick = engine.setInterval(function() { shared.ticks = (shared.ticks || 0) + 1; }, 20);",
+        "}",
+        "export function update() { return shared.ticks || 0; }",
+      ].join("\n"),
+      {},
+      { layer: timerLayer, shared: timerShared, storage: hostStorage },
+    );
+    await timerSb.ready;
+    timerSb.init();
+    await new Promise((r) => setTimeout(r, 110));
+    await isoHost.flush();
+    timerSb.dispose();
+    const ticksAtDispose = Number(timerShared.ticks || 0);
+    await new Promise((r) => setTimeout(r, 70));
+    check(
+      Math.abs(Number(timerLayer.alpha) - 0.4) < 1e-6 &&
+        timerShared.timerDone === true &&
+        hostStorage.getItem("tm") === "1" &&
+        ticksAtDispose >= 1 &&
+        Number(timerShared.ticks || 0) === ticksAtDispose,
+      `isolated Worker 有界 setTimeout/setInterval 异步生效并在 dispose 后停止（alpha=${timerLayer.alpha}, ticks=${ticksAtDispose}）`,
+    );
+  } finally {
+    isoHost.dispose();
+  }
+}
+
+// ── 五、真 GPU 浏览器端到端脚本隔离验真（--headless）────────────────────────
+if (process.argv.includes("--headless")) {
+  const { createServer } = await import("vite");
+  const net = await import("node:net");
+  const { launchHeadless, instrument } = await imp("scripts/headless-gpu.mjs");
+  const { makeRgbaPng } = await imp("scripts/lib/core-fixtures.mjs");
+  const zlib = await import("node:zlib");
+  const readCenterPixelCdp = async (x, y) => {
+    const { data } = await session.pageCdp.send("Page.captureScreenshot", {
+      format: "png",
+      clip: { x, y, width: 2, height: 2, scale: 1 },
+    });
+    const buf = Buffer.from(data, "base64");
+    const idats = [];
+    let pos = 8;
+    while (pos + 8 <= buf.length) {
+      const len = buf.readUInt32BE(pos);
+      const type = buf.subarray(pos + 4, pos + 8).toString("latin1");
+      if (type === "IDAT") idats.push(buf.subarray(pos + 8, pos + 8 + len));
+      pos += 12 + len;
+    }
+    const raw = zlib.inflateSync(Buffer.concat(idats));
+    // filter byte at 0, row 0 pixel 0 RGBA at [1..4]
+    return [raw[1], raw[2], raw[3], raw[4]];
+  };
+  const port = await new Promise((res, rej) => {
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const a = s.address();
+      s.close(() => res(a.port));
+    });
+    s.on("error", rej);
+  });
+  const vite = await createServer({
+    root: ROOT,
+    configFile: join(ROOT, "vite.config.ts"),
+    server: { port, host: "127.0.0.1", strictPort: true, open: false },
+    logLevel: "error",
+  });
+  await vite.listen();
+  const origin = `http://127.0.0.1:${port}`;
+  const session = await launchHeadless({ url: "about:blank", task: "verify-sandbox-gpu", width: 320, height: 240 });
+  instrument(session, { width: 320, height: 240 });
+  try {
+    await session.pageCdp.send("Page.navigate", { url: `${origin}/renderer/index.html?type=canvas` });
+    await session.waitFor("document.readyState === 'complete'", { timeoutMs: 30000 });
+    const whitePngBase64 = Buffer.from(makeRgbaPng(16, 16, () => [255, 40, 40, 255])).toString("base64");
+    await session.evaluate(
+      `(() => {
+        const b64 = ${JSON.stringify(whitePngBase64)};
+        const bin = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const box = document.createElement("div");
+        box.id = "m2-stage";
+        box.style.cssText = "position:fixed;left:0;top:0;width:320px;height:240px;z-index:99;background:#000;";
+        document.body.appendChild(box);
+        window.__m2Run = async (modeOpt) => {
+          const { mount } = await import('/renderer/src/api/index.ts');
+          if (window.__m2Inst) { await window.__m2Inst.destroy({ releasePkgCache: true }); window.__m2Inst = null; }
+          const scene = {
+            general: { orthogonalprojection: { width: 320, height: 240 }, clearcolor: "0 0 0" },
+            objects: [{
+              id: 1,
+              name: "redbox",
+              image: "models/box.json",
+              origin: "160 120 0",
+              size: "320 240",
+              scale: "1 1 1",
+              angles: "0 0 0",
+              alpha: { value: 1.0, script: "export function update(){ return 0.25; }" },
+            }],
+          };
+          const files = {
+            "project.json": new TextEncoder().encode(JSON.stringify({ title: "m2-test", type: "scene", file: "scene.json" })),
+            "scene.json": new TextEncoder().encode(JSON.stringify(scene)),
+            "models/box.json": new TextEncoder().encode(JSON.stringify({ material: "materials/box.json", width: 320, height: 240 })),
+            "materials/box.json": new TextEncoder().encode(JSON.stringify({ passes: [{ shader: "genericimage2", textures: ["box"], blending: "translucent" }] })),
+            "materials/box.png": bin,
+          };
+          const source = {
+            key: "m2-" + String(modeOpt ?? "default"),
+            async project() { return JSON.parse(new TextDecoder().decode(files["project.json"])); },
+            async scenePkg() { return new Uint8Array(0); },
+            async sceneDir() {
+              return {
+                entry: "scene.json",
+                async read(rel) {
+                  const v = files[rel.replace(/^\\//, "")];
+                  return v ? v.slice() : null;
+                },
+              };
+            },
+          };
+          const diags = [];
+          const errs = [];
+          const inst = await mount(box, {
+            source,
+            fit: "fill",
+            fps: 30,
+            ...(modeOpt !== undefined ? { scriptTrust: modeOpt } : {}),
+            onDiagnostic: (m, l) => diags.push(l + ":" + m),
+            onError: (e) => errs.push(String(e)),
+          });
+          window.__m2Inst = inst;
+          await new Promise((r) => setTimeout(r, 500));
+          return { info: inst.info, stats: window.__scriptHostStats?.() ?? null, diags, errs };
+        };
+        return true;
+      })()`,
+      { returnByValue: true },
+    );
+
+    const runGpuMode = async (modeOpt) => {
+      const meta = JSON.parse(
+        await session.evaluate(
+          `(async () => JSON.stringify(await window.__m2Run(${modeOpt === undefined ? "undefined" : JSON.stringify(modeOpt)})))()`,
+          { awaitPromise: true },
+        ),
+      );
+      const px = await readCenterPixelCdp(160, 120);
+      return { ...meta, px };
+    };
+    const offRes = await runGpuMode(undefined);
+    const isoRes = await runGpuMode("isolated");
+    const trRes = await runGpuMode("trusted");
+
+    const escapeScriptText = [
+      "export function update() {",
+      '  var a = Function("return typeof fetch + \':\' + typeof XMLHttpRequest + \':\' + typeof WebSocket")();',
+      '  var b = [].constructor.constructor("return typeof __wp + \':\' + typeof localStorage + \':\' + typeof window")();',
+      '  var c = (0, eval)("typeof document + \':\' + typeof indexedDB + \':\' + typeof BroadcastChannel");',
+      '  return a + "|" + b + "|" + c;',
+      "}",
+    ].join("\n");
+    const escapeProbe = JSON.parse(
+      await session.evaluate(
+        `(async () => {
+          const { createScriptHost } = await import('/renderer/src/script-host.ts');
+          if (window.__m2Inst) { await window.__m2Inst.destroy({ releasePkgCache: true }); window.__m2Inst = null; }
+          window.__wp = window.__wp || { probeMarker: true };
+          const probeHost = createScriptHost({ mode: "isolated", timeoutMs: 300, maxErrors: 2 });
+          const res = await probeHost.evaluateIsolatedProbe("text", ${JSON.stringify(escapeScriptText)}, {}, { updateArg: "" });
+          probeHost.dispose();
+          return JSON.stringify(res);
+        })()`,
+        { awaitPromise: true },
+      ),
+    );
+    check(offRes.info?.scriptTrust === "off" && offRes.stats?.mode === "off" && offRes.stats?.skipped >= 1, `实机 Edge 缺省挂载 scriptTrust='off' 并跳过脚本（${JSON.stringify(offRes.stats)}）`);
+    check((offRes.px?.[0] ?? 0) > 200, `实机 off 模式保持 alpha=1 原图亮度（R=${offRes.px?.[0]}, diags=${JSON.stringify(offRes.diags.slice(0, 4))}）`);
+    check(isoRes.info?.scriptTrust === "isolated" && isoRes.stats?.mode === "isolated" && (isoRes.px?.[0] ?? 999) > 30 && (isoRes.px?.[0] ?? 999) < 110, `实机 isolated Worker 模式脚本 alpha=0.25 渲染生效（R=${isoRes.px?.[0]}）`);
+    check(trRes.info?.scriptTrust === "trusted" && trRes.stats?.mode === "trusted" && (trRes.px?.[0] ?? 999) > 30 && (trRes.px?.[0] ?? 999) < 110, `实机 trusted 模式脚本 alpha=0.25 渲染生效（R=${trRes.px?.[0]}）`);
+    check(
+      escapeProbe.updateResult === "undefined:undefined:undefined|undefined:undefined:undefined|undefined:undefined:undefined",
+      `实机 Edge isolated Worker 三条逃逸向量全部不可达宿主与网络（实得 ${JSON.stringify(escapeProbe)}）`,
+    );
+    const workerProtoProbe = JSON.parse(
+      await session.evaluate(
+        `(async () => {
+          const { createScriptHost } = await import('/renderer/src/script-host.ts');
+          const protoHost = createScriptHost({ mode: "isolated", timeoutMs: 300, maxErrors: 2 });
+          const sharedA = { seed: 4 };
+          const r1 = await protoHost.evaluateIsolatedProbe(
+            "text",
+            "var song='';\\nexport function mediaPropertiesChanged(ev) { song = ev.title; shared.title = ev.title; thisLayer.text = ev.title; }\\nexport function resizeScreen(sz) { return song + '@' + sz.x + 'x' + sz.y; }\\nexport function animationEvent(ev, v) { return Number(v) + 1; }\\nexport function init() { localStorage.setItem('w', 'ok'); engine.setTimeout(function() { shared.tm = 1; }, 20); }",
+            {},
+            {
+              shared: sharedA,
+              layer: { text: "" },
+              mediaEvent: { hook: "mediaPropertiesChanged", event: { title: "Now" } },
+              resizeEvent: { width: 800, height: 600 },
+              animEvent: { event: { name: "e" }, value: 9 },
+              waitMs: 50,
+            },
+          );
+          const r2 = await protoHost.evaluateIsolatedProbe(
+            "text",
+            "export function update() { return shared.title + '|' + shared.tm + '|' + localStorage.getItem('w'); }",
+            {},
+            { updateArg: "" },
+          );
+          protoHost.dispose();
+          return JSON.stringify({ r1, r2 });
+        })()`,
+        { awaitPromise: true },
+      ),
+    );
+    check(
+      workerProtoProbe.r1?.layerPatch?.text === "Now@800x600" &&
+        workerProtoProbe.r1?.resizeResult === "Now@800x600" &&
+        workerProtoProbe.r1?.animEventResult === 10 &&
+        workerProtoProbe.r2?.updateResult === "Now|1|ok",
+      `实机 Edge Web Worker 完整协议（media/resize/animEvent/shared/localStorage/timer）全部贯通（res=${JSON.stringify(workerProtoProbe.r2?.updateResult)}, patch=${JSON.stringify(workerProtoProbe.r1?.layerPatch?.text)}）`,
+    );
+  } finally {
+    await session.close();
+    await vite.close();
+  }
+}
 
 if (errors.length) {
   console.error(`verify-sandbox: ${errors.length} 项失败`);

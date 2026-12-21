@@ -23,7 +23,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ROOT, imp, createChecker } from "./lib/verify-kit.mjs";
+import { ROOT, imp, createChecker, readSceneSources } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker();
 
@@ -661,12 +661,12 @@ const D6A =
 }
 
 // D8：scene-mount.ts 接线 —— 时钟回填必须按沙箱（textWidgets），不得嵌在 hasUpdate 内
-const SCENE_MOUNT = "renderer/src/scene-mount.ts";
+const SCENE_MOUNT = "renderer/src/scene/puppets.ts";
 const mountSrc = readFileSync(join(ROOT, SCENE_MOUNT), "utf8");
 {
   const start = mountSrc.indexOf("const updateTexts = (t: number) => {");
   check(start >= 0, `D8 应能在 ${SCENE_MOUNT} 里定位 updateTexts`);
-  const end = start >= 0 ? mountSrc.indexOf("\n        };", start) : -1;
+  const end = start >= 0 ? mountSrc.indexOf("\n    };", start) : -1;
   check(end > start, "D8 应能定位 updateTexts 函数体结尾");
   const slice = start >= 0 && end > start ? mountSrc.slice(start, end) : "";
   // 只在**去注释后**的代码上判位置与名字：注释里引用 `propSandboxes` 或

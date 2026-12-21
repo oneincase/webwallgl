@@ -136,7 +136,7 @@ function mountDefaultWallpaper(rt: Runtime) {
   const blockIframe = () => {
     try {
       const doc = f.contentDocument;
-      if (doc) (window as any).__blockContextMenu?.(doc);
+      if (doc) (window as Window & { __blockContextMenu?: (d: Document) => void }).__blockContextMenu?.(doc);
     } catch {
       /* 忽略 */
     }
@@ -669,6 +669,21 @@ const initialCfg: WallpaperConfig = {
   webSandbox: (() => {
     const s = params.get("webSandbox");
     return s === "strict" || s === "legacy" ? s : undefined;
+  })(),
+  // 3.5.0 M2 SceneScript 信任模式（默认关闭 "off"；支持 ?scriptTrust=off|isolated|trusted 或兼容 ?scripts=1|on）
+  scriptTrust: (() => {
+    const t = params.get("scriptTrust");
+    if (t === "off" || t === "isolated" || t === "trusted") return t;
+    const s = params.get("scripts");
+    if (s === "1" || s === "on" || s === "true") return "trusted";
+    if (s === "0" || s === "off" || s === "false") return "off";
+    return "off";
+  })(),
+  scripts: (() => {
+    const t = params.get("scriptTrust");
+    if (t === "off" || t === "isolated" || t === "trusted") return t !== "off";
+    const s = params.get("scripts");
+    return s === "1" || s === "on" || s === "true";
   })(),
   clearColor: params.get("clearColor") ?? undefined,
   // 场景形态强制开关（调试 / A-B 用）：`?form=pkg` 强制 scene.pkg、`?form=loose`

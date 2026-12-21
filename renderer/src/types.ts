@@ -1,6 +1,6 @@
 // 壁纸类型、URL 协议字段与手动测试开关（从 main.ts 拆出）
 
-import type { Source } from "./api/types";
+import type { ScriptTrustMode, Source } from "./api/types";
 import type { QualityOptions } from "./quality";
 
 // 场景壁纸渲染开关（手动测试用）
@@ -214,7 +214,15 @@ export type WallpaperConfig = {
     global?: StorageProviderLike;
   };
 
-  /** 是否执行 SceneScript（见 MountOptions.scripts）。缺省 = 执行 */
+  /** 内部重挂恢复时间偏移（秒，context-loss recovery 使用） */
+  initialTime?: number;
+  /** SceneScript 信任模式（3.5.0 起公共默认 "off"）。 */
+  scriptTrust?: ScriptTrustMode;
+  /** SceneScript 单次执行超时阈值（ms，默认 120）。 */
+  scriptTimeoutMs?: number;
+  /** 单个脚本挂点错误熔断上限（默认 5）。 */
+  maxScriptErrors?: number;
+  /** @deprecated 请改用 scriptTrust；scripts: true 仅作兼容映射（"trusted"），缺省关闭 */
   scripts?: boolean;
 };
 
