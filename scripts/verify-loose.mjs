@@ -43,7 +43,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { locateDefaultProjects } from "./lib/default-projects.mjs";
-import { ROOT, LIB, itemDir, imp, readSceneSources } from "./lib/verify-kit.mjs";
+import { CORE_MODE, ROOT, LIB, itemDir, imp, skipCorpus, readSceneSources } from "./lib/verify-kit.mjs";
 
 const effMod = await imp("renderer/vendor/we-scene/scene/effects-parse.js");
 const mdlMod = await imp("renderer/vendor/we-scene/render/mdl.js");
@@ -322,7 +322,11 @@ function looseCandidates(root) {
     items.push(...looseCandidates(defaults));
   }
   console.log(`\n松散形态条目：${items.length} 个（${items.map((i) => i.id).join("、") || "无"}）`);
-  check(items.length > 0, "本地库必须有松散形态条目可审（语料空 = 判据空转）");
+  if (CORE_MODE && !items.length) {
+    skipCorpus("本地库松散形态条目审计（无本地壁纸库与 WE 安装目录）");
+  } else {
+    check(items.length > 0, "本地库必须有松散形态条目可审（语料空 = 判据空转）");
+  }
 
   for (const it of items) {
     const files = walk(it.dir);

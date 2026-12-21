@@ -47,7 +47,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ROOT, LIB, imp, createChecker } from "./lib/verify-kit.mjs";
+import { CORE_MODE, ROOT, LIB, imp, createChecker, skipCorpus } from "./lib/verify-kit.mjs";
 
 const ck = createChecker();
 let asserted = 0;
@@ -296,7 +296,8 @@ check(deep(variant.text.ScriptProperties, { a: 1 }) && variant.text.scriptproper
 console.log("\n[B] 引擎读点锁（vendor/官方脚本的形状仍在）");
 const parseJs = read("renderer/vendor/we-scene/scene/parse.js");
 const textJs = read("renderer/vendor/we-scene/render/text.js");
-const baseJs = read("local-assets/scripts/jsclasses/baseclasses.js");
+const baseJsPath = join(ROOT, "local-assets/scripts/jsclasses/baseclasses.js");
+const baseJs = fs.existsSync(baseJsPath) ? fs.readFileSync(baseJsPath, "utf8") : null;
 
 check(
   /o\.text\s*&&\s*typeof o\.text === 'object'\s*\?\s*\(o\.text\.scriptproperties \|\| null\)/.test(parseJs),
@@ -317,13 +318,19 @@ check(
 check(/const ADD_METHOD_RE = \/\^add\[A-Z\]\//.test(textJs), "text.js:38 ADD_METHOD_RE 必须是 /^add[A-Z]/（声明方法判定）");
 check(/if \(!\(def\.name in spValues\)\)/.test(textJs), "text.js:994 必须仍是严格大小写的 `def.name in spValues`（大小写命中原键的依据）");
 check(/typeof v\.user === 'string'/.test(textJs), "text.js:906 附近仍按 `typeof v.user === 'string'` 注册活绑定（包装只改 .value 的依据）");
-const baseMethods = [...baseJs.matchAll(/add(Slider|Checkbox|Text|Combo|Color):\s*function/g)].map((m) => m[1]);
-check(
-  json([...baseMethods].sort()) === json(["Checkbox", "Color", "Combo", "Slider", "Text"]),
-  `baseclasses.js:1423-1454 必须仍只有官方五个 add* 方法（实得 ${json(baseMethods)}）`,
-);
-check(/vars\[options\.name\] = options\.value;/.test(baseJs), "baseclasses.js 的 add* 仍是 `vars[options.name] = options.value`（默认值口径）");
-check(/vars\[options\.name\] = options\.options\[0\]\.value;/.test(baseJs), "baseclasses.js 的 addCombo 仍是 `options.options[0].value`");
+if (baseJs) {
+  const baseMethods = [...baseJs.matchAll(/add(Slider|Checkbox|Text|Combo|Color):\s*function/g)].map((m) => m[1]);
+  check(
+    json([...baseMethods].sort()) === json(["Checkbox", "Color", "Combo", "Slider", "Text"]),
+    `baseclasses.js:1423-1454 必须仍只有官方五个 add* 方法（实得 ${json(baseMethods)}）`,
+  );
+  check(/vars\[options\.name\] = options\.value;/.test(baseJs), "baseclasses.js 的 add* 仍是 `vars[options.name] = options.value`（默认值口径）");
+  check(/vars\[options\.name\] = options\.options\[0\]\.value;/.test(baseJs), "baseclasses.js 的 addCombo 仍是 `options.options[0].value`");
+} else if (CORE_MODE) {
+  skipCorpus("local-assets/scripts/jsclasses/baseclasses.js add* 声明锁");
+} else {
+  check(false, "找不到 local-assets/scripts/jsclasses/baseclasses.js（请传 --core 跳过）");
+}
 // 我们的常量必须与引擎的访问表达式是同一个小写字面量
 const engineKey = /o\.text\.(scriptproperties)/.exec(parseJs);
 check(engineKey !== null && engineKey[1] === M.TEXT_SCRIPT_PROPS_KEY, `模块的键常量必须等于 parse.js 实际访问的键（实得 ${engineKey?.[1]} vs ${M.TEXT_SCRIPT_PROPS_KEY}）`);

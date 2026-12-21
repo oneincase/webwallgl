@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, extname } from 'node:path';
 
 import { parseTex, TEXTURE_FORMATS } from '../renderer/vendor/we-scene/pkg/texture.js';
+import { CORE_MODE, skipCorpus } from './lib/verify-kit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
@@ -148,17 +149,20 @@ function compareFormats(text) {
 }
 {
   const doc = readDoc();
-  ok(!!doc, '文档存在：docs/re/we-native-tex-constants.md');
+  const synthDoc = 'TEXTURE_FORMATS = {' + Object.entries(TEXTURE_FORMATS).map(([k, v]) => `${k}:'${v}'`).join(',') + '}';
+  ok(compareFormats(synthDoc).length === 0, '正向对照：合成文档片段与代码一致时判 0 违规');
+  ok(compareFormats(synthDoc.replace("4:'DXT5'", "4:'DXT3'")).length > 0, "正向对照：合成片段 4:'DXT3' 必须被判违规");
+  ok([0, 4, 8, 9].every((v) => v in TEXTURE_FORMATS), '第一方实测的 format 子集 {0,4,8,9} 都在代码表里');
   if (doc) {
+    ok(true, '文档存在：docs/re/we-native-tex-constants.md');
     const bad = compareFormats(doc);
     ok(bad.length === 0, `文档 §2.2 表与代码 TEXTURE_FORMATS 一致（${Object.keys(TEXTURE_FORMATS).length} 项）${bad.length ? '：' + bad.join('; ') : ''}`);
     const mutated = doc.replace("4:'DXT5'", "4:'DXT3'");
-    // 正向对照用独立合成文本，不依赖文档字面（文档被改时这条也必须仍然有效）
-    const synthDoc = 'TEXTURE_FORMATS = {' + Object.entries(TEXTURE_FORMATS).map(([k, v]) => `${k}:'${v}'`).join(',') + '}';
-    ok(compareFormats(synthDoc).length === 0, '正向对照：合成文档片段与代码一致时判 0 违规');
-    ok(compareFormats(synthDoc.replace("4:'DXT5'", "4:'DXT3'")).length > 0, "正向对照：合成片段 4:'DXT3' 必须被判违规");
     ok(mutated !== doc && compareFormats(mutated).length > 0, "正向对照：真实文档 4:'DXT3' 必须被判违规");
-    ok([0, 4, 8, 9].every((v) => v in TEXTURE_FORMATS), '第一方实测的 format 子集 {0,4,8,9} 都在代码表里');
+  } else if (CORE_MODE) {
+    skipCorpus('docs/re/we-native-tex-constants.md §2.2（docs/ 未入库）');
+  } else {
+    ok(false, '文档存在：docs/re/we-native-tex-constants.md');
   }
 }
 
@@ -197,15 +201,19 @@ function undocumentedMasks(src, bits) {
 {
   const doc = readDoc();
   const docBits = doc ? bitsInDoc(doc) : null;
-  ok(!!docBits, `文档 §3 位域表可解析（${docBits ? Object.keys(docBits).length : 0} 行）`);
-  if (docBits) {
-    const missing = Object.keys(BITS_DECODED).filter((b) => !(Number(b) in docBits));
-    const extra = Object.keys(docBits).filter((b) => !(Number(b) in BITS_DECODED));
-    ok(missing.length === 0 && extra.length === 0, `文档位集合 = 第一方解码出的 7 位（缺 ${missing.join(',') || '无'}；多 ${extra.join(',') || '无'}）`);
-    const wrong = BITS_USED_IN_REPO.filter((b) => !/已使用/.test(docBits[b]?.stance || ''));
-    const wronglyUsed = Object.keys(docBits).map(Number).filter((b) => !BITS_USED_IN_REPO.includes(b) && !/未使用/.test(docBits[b].stance));
-    ok(wrong.length === 0, `代码已用的位在文档里标「已使用」：${BITS_USED_IN_REPO.map((b) => '0x' + b.toString(16)).join(',')}`);
-    ok(wronglyUsed.length === 0, `代码未用的位在文档里标「未使用」${wronglyUsed.length ? '，异常：' + wronglyUsed.map((b) => '0x' + b.toString(16)).join(',') : ''}`);
+  if (doc || !CORE_MODE) {
+    ok(!!docBits, `文档 §3 位域表可解析（${docBits ? Object.keys(docBits).length : 0} 行）`);
+    if (docBits) {
+      const missing = Object.keys(BITS_DECODED).filter((b) => !(Number(b) in docBits));
+      const extra = Object.keys(docBits).filter((b) => !(Number(b) in BITS_DECODED));
+      ok(missing.length === 0 && extra.length === 0, `文档位集合 = 第一方解码出的 7 位（缺 ${missing.join(',') || '无'}；多 ${extra.join(',') || '无'}）`);
+      const wrong = BITS_USED_IN_REPO.filter((b) => !/已使用/.test(docBits[b]?.stance || ''));
+      const wronglyUsed = Object.keys(docBits).map(Number).filter((b) => !BITS_USED_IN_REPO.includes(b) && !/未使用/.test(docBits[b].stance));
+      ok(wrong.length === 0, `代码已用的位在文档里标「已使用」：${BITS_USED_IN_REPO.map((b) => '0x' + b.toString(16)).join(',')}`);
+      ok(wronglyUsed.length === 0, `代码未用的位在文档里标「未使用」${wronglyUsed.length ? '，异常：' + wronglyUsed.map((b) => '0x' + b.toString(16)).join(',') : ''}`);
+    }
+  } else {
+    skipCorpus('docs/re/we-native-tex-constants.md §3（docs/ 未入库）');
   }
   // 真实源码扫描：任何新增的 flags 掩码必须在文档位表里
   const srcFiles = [];

@@ -47,7 +47,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { ROOT, LIB, imp, hasLibrary, readEditorSources, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
+import { CORE_MODE, ROOT, LIB, imp, hasLibrary, skipCorpus, readEditorSources, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 import { buildSyntheticModelTruthSet } from "./lib/core-fixtures.mjs";
 import { glslModule, minifyGlsl, normalizeTail, isPrefixBlock, withHeaderComments } from "./lib/glsl-plugin.mjs";
 
@@ -4373,15 +4373,22 @@ section("MF4. 片段叠增量逐帧对账（task-34）：mdlClipFrameTrs ≡ 引
   check(/mdl-skin\.js:429-436/.test(src), "预览增量口径标注与引擎同源（mdl-skin.js:429-436：k<6 相加、k≥6 相乘）");
 
   // 措辞勘误：W18a 不是「标尺 / 时间轴关键帧可视化」，而是「片段叠增量逐帧对账」（计划书与判据文案都得这么说）
-  const plan = fs.readFileSync(path.join(ROOT, "docs/EDITOR-PLAN.md"), "utf8");
-  const w18 = plan
-    .split("\n")
-    .filter((l) => /W18a/.test(l))
-    .join("\n");
-  check(
-    /片段叠增量逐帧对账/.test(w18) && !/标尺/.test(plan),
-    "措辞勘误：计划书 W18a 是「片段叠增量逐帧对账」，全文不出现「标尺关键帧」",
-  );
+  const planPath = path.join(ROOT, "docs/EDITOR-PLAN.md");
+  if (fs.existsSync(planPath)) {
+    const plan = fs.readFileSync(planPath, "utf8");
+    const w18 = plan
+      .split("\n")
+      .filter((l) => /W18a/.test(l))
+      .join("\n");
+    check(
+      /片段叠增量逐帧对账/.test(w18) && !/标尺/.test(plan),
+      "措辞勘误：计划书 W18a 是「片段叠增量逐帧对账」，全文不出现「标尺关键帧」",
+    );
+  } else if (CORE_MODE) {
+    skipCorpus("MF4: docs/EDITOR-PLAN.md W18a 措辞勘误（docs/ 未入库）");
+  } else {
+    check(false, "找不到 docs/EDITOR-PLAN.md（请传 --core 跳过本地文档核对）");
+  }
 
   // 真语料：逐骨逐时刻比引擎真实求值（编辑器九分量经引擎自己的 composeTRS 合成，两侧同一套矩阵数学）
   let pairs = 0;
@@ -12944,9 +12951,45 @@ section("task-27 ①. W16 贴图缩略图 + `.tex` 原图尺寸（editor/main.ts
     need(M.texSizeBranch("materials/a.png", new Uint8Array([1])) === "bitmap", "③png 没交浏览器解码");
     need(M.texSizeBranch("materials/a.tga", new Uint8Array([1])) === null, "③tga 没返回「未知」");
     need(M.texSizeBranch(null, null) === null, "③无文件没返回「未知」");
-    // ④ 真实语料固定样本
-    const bRgba = fs.readFileSync(path.join(ROOT, SAMPLE_RGBA));
-    const bEmb = fs.readFileSync(path.join(ROOT, SAMPLE_EMB));
+    // ④ 真实语料固定样本（CI 无 local-assets/ 时用同规格合成 .tex 兜底，保证 7 条变异依然带牙）
+    const rgbaFile = path.join(ROOT, SAMPLE_RGBA);
+    const embFile = path.join(ROOT, SAMPLE_EMB);
+    const haveLocalTexFixtures = fs.existsSync(rgbaFile) && fs.existsSync(embFile);
+    const makeSynthTex = (w, h, fif, payload) => {
+      const b = Buffer.alloc(96 + payload.length);
+      b.write("TEXV0005\0", 0, "latin1");
+      b.write("TEXI0001\0", 9, "latin1");
+      b.writeUInt32LE(0, 18); // format = 0 (RGBA8888)
+      b.writeUInt32LE(w, 26);
+      b.writeUInt32LE(h, 30);
+      b.writeUInt32LE(w, 34);
+      b.writeUInt32LE(h, 38);
+      let p = 46;
+      b.write("TEXB0003\0", p, "latin1");
+      p += 9;
+      b.writeUInt32LE(1, p); // imageCount
+      p += 4;
+      b.writeInt32LE(fif, p); // freeImageFormat
+      p += 4;
+      b.writeUInt32LE(1, p); // mipCount
+      p += 4;
+      b.writeUInt32LE(w, p);
+      b.writeUInt32LE(h, p + 4);
+      p += 8;
+      b.writeUInt32LE(0, p); // compression
+      b.writeInt32LE(payload.length, p + 4);
+      p += 8;
+      b.writeInt32LE(payload.length, p);
+      p += 4;
+      payload.copy(b, p);
+      return b.subarray(0, p + payload.length);
+    };
+    const bRgba = haveLocalTexFixtures
+      ? fs.readFileSync(rgbaFile)
+      : makeSynthTex(256, 256, -1, Buffer.alloc(256 * 256 * 4, 0xff));
+    const bEmb = haveLocalTexFixtures
+      ? fs.readFileSync(embFile)
+      : makeSynthTex(32, 32, 13, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]));
     need(bRgba.length > 0 && bEmb.length > 0, "④固定样本读不到（local-assets fixture 变了？）");
     need(j(M.texDeclaredSize(bRgba)) === "[256,256]", `④真实 .tex 的 TEXI 声明尺寸不对（got ${j(M.texDeclaredSize(bRgba))}）`);
     need(j(M.texSizeBranch(SAMPLE_RGBA, bRgba)) === "[256,256]", `④真实 .tex 未走声明尺寸（got ${j(M.texSizeBranch(SAMPLE_RGBA, bRgba))}，"bitmap" 表示退化成浏览器解码）`);
@@ -12963,39 +13006,45 @@ section("task-27 ①. W16 贴图缩略图 + `.tex` 原图尺寸（editor/main.ts
     const emb = M.texEmbeddedImage(bEmb);
     need(!!emb && emb.mime === "image/png", `④内嵌 PNG 没解出来（got ${emb ? emb.mime : "null"}）`);
     need(!!emb && emb.data[0] === 0x89 && emb.data[1] === 0x50 && emb.data[2] === 0x4e && emb.data[3] === 0x47, "④内嵌 PNG 的字节流不是 PNG 签名");
-    // ⑤ 全量语料：只断言不变量 + 基线地板（素材增长不会误红，但假绿一定红）
-    const texFiles = listTex();
-    need(texFiles.length >= 311, `⑤local-assets 里只扫到 ${texFiles.length} 张 .tex（基线 311）`);
-    let declared = 0;
-    let rgba = 0;
-    let nul = 0;
-    let zero = 0;
-    let embedded = 0;
-    const zeroList = [];
-    const odd = [];
-    for (const f of texFiles) {
-      const b = fs.readFileSync(f);
-      if (M.texDeclaredSize(b)) declared++;
-      const p2 = M.texThumbRgba(b);
-      if (p2) {
-        rgba++;
-        if (!p2.rgba.some((v) => v !== 0)) {
-          zero++;
-          if (zeroList.length < 3) zeroList.push(path.relative(ROOT, f));
+    // ⑤ 全量语料：仅在 local-assets 存在时扫描
+    if (haveLocalTexFixtures) {
+      const texFiles = listTex();
+      need(texFiles.length >= 311, `⑤local-assets 里只扫到 ${texFiles.length} 张 .tex（基线 311）`);
+      let declared = 0;
+      let rgba = 0;
+      let nul = 0;
+      let zero = 0;
+      let embedded = 0;
+      const zeroList = [];
+      const odd = [];
+      for (const f of texFiles) {
+        const b = fs.readFileSync(f);
+        if (M.texDeclaredSize(b)) declared++;
+        const p2 = M.texThumbRgba(b);
+        if (p2) {
+          rgba++;
+          if (!p2.rgba.some((v) => v !== 0)) {
+            zero++;
+            if (zeroList.length < 3) zeroList.push(path.relative(ROOT, f));
+          }
+          continue;
         }
-        continue;
+        nul++;
+        if (M.texEmbeddedImage(b)) embedded++;
+        else if (odd.length < 3) odd.push(path.relative(ROOT, f));
       }
-      nul++;
-      if (M.texEmbeddedImage(b)) embedded++;
-      else if (odd.length < 3) odd.push(path.relative(ROOT, f));
+      need(declared === texFiles.length, `⑤有 .tex 读不出 TEXI 声明尺寸（${declared}/${texFiles.length}）`);
+      need(rgba + nul === texFiles.length, "⑤缩略图路线计数不自洽");
+      need(rgba >= 276, `⑤CPU 直出缩略图的 .tex 少于基线 276（got ${rgba}）`);
+      need(nul >= 35, `⑤内嵌图 .tex 少于基线 35（got ${nul}）`);
+      need(zero === 0, `⑤有 .tex 解出全零像素（假绿，${zero} 张：${zeroList.join("、")}）`);
+      need(embedded === nul, `⑤解不出像素的 .tex 里有不是内嵌 PNG/JPEG 的（${embedded}/${nul}${odd.length ? "，例：" + odd.join("、") : ""}）`);
+      corpusInfo = `${texFiles.length} 张 .tex：CPU 直出 ${rgba}（全零 ${zero}）、内嵌 PNG/JPEG ${embedded}、声明尺寸 ${declared}/${texFiles.length}`;
+    } else if (!CORE_MODE) {
+      need(false, "⑤缺少 local-assets/ .tex 语料（请传 --core 跳过本地语料）");
+    } else {
+      corpusInfo = "synthetic core fixtures (local-assets 未入库，跳过 311 张全库扫)";
     }
-    need(declared === texFiles.length, `⑤有 .tex 读不出 TEXI 声明尺寸（${declared}/${texFiles.length}）`);
-    need(rgba + nul === texFiles.length, "⑤缩略图路线计数不自洽");
-    need(rgba >= 276, `⑤CPU 直出缩略图的 .tex 少于基线 276（got ${rgba}）`);
-    need(nul >= 35, `⑤内嵌图 .tex 少于基线 35（got ${nul}）`);
-    need(zero === 0, `⑤有 .tex 解出全零像素（假绿，${zero} 张：${zeroList.join("、")}）`);
-    need(embedded === nul, `⑤解不出像素的 .tex 里有不是内嵌 PNG/JPEG 的（${embedded}/${nul}${odd.length ? "，例：" + odd.join("、") : ""}）`);
-    corpusInfo = `${texFiles.length} 张 .tex：CPU 直出 ${rgba}（全零 ${zero}）、内嵌 PNG/JPEG ${embedded}、声明尺寸 ${declared}/${texFiles.length}`;
     return bad;
   };
   const wireBad27 = (src, i18n, css) => {

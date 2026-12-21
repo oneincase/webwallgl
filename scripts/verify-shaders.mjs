@@ -29,7 +29,7 @@ import fs from "node:fs";
 import { stripComments as stripCommentsShared } from "./lib/source-scan.mjs";
 import { join } from "node:path";
 
-import { LIB, ROOT, imp, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
+import { CORE_MODE, LIB, ROOT, imp, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { hlsl2glsl } = await imp("renderer/vendor/we-scene/render/hlsl2glsl.js");
 const { WE_SHADER_HEADERS } = await imp("renderer/vendor/we-scene/headers.ts");
 const { WE_BUILTIN_SHADERS } = await imp("renderer/vendor/we-scene/shaders-builtin.ts");
@@ -2046,9 +2046,13 @@ const wireErrors = [];
   // 语料事实（本仓库自带官方效果预览 = 编辑器原生输出）：键确实是大写
   {
     const previewScene = join(ROOT, "local-assets/effects/shake/preview/scene.json");
-    const sceneText = fs.readFileSync(previewScene, "utf8");
-    if (!/"Strength"\s*:/.test(sceneText)) {
-      cErr.push("官方 shake 预览应含大写键 Strength（证据文件被改动，此判据失效）");
+    if (fs.existsSync(previewScene)) {
+      const sceneText = fs.readFileSync(previewScene, "utf8");
+      if (!/"Strength"\s*:/.test(sceneText)) {
+        cErr.push("官方 shake 预览应含大写键 Strength（证据文件被改动，此判据失效）");
+      }
+    } else if (!CORE_MODE) {
+      cErr.push("找不到 local-assets/effects/shake/preview/scene.json（请传 --core 跳过本地语料）");
     }
   }
   // 源码守卫：bindConstants 必须走小写索引 + 小写「已提供」集合（两条缺一条，
@@ -2439,13 +2443,21 @@ const wireErrors = [];
     "local-assets/effects/perspective/shaders/effects/perspective.vert",
     "local-assets/effects/shake/shaders/effects/shake.vert",
   ];
+  const synthHit = "varying vec2 v_TexCoord;\nvoid main() {\n  vec4 position = vec4(a_Position, 1.0);\n  position.xy += offset;\n  gl_Position = u_ViewProj * position;\n}";
+  const synthMiss = "varying vec4 v_TexCoord;\nvoid main() {\n  vec3 position = a_Position;\n  gl_Position = mul(vec4(position, 1.0), g_ModelViewProjectionMatrix);\n}";
+  if (!detectVtx(synthHit)) wireErrors.push("vertexDisplace 正则未命中合成位移 shader");
+  if (detectVtx(synthMiss)) wireErrors.push("vertexDisplace 正则误报合成直通 shader");
   for (const f of mustHit) {
-    if (!detectVtx(readText(fs.readFileSync(join(ROOT, f))))) {
+    const p = join(ROOT, f);
+    if (!fs.existsSync(p)) continue;
+    if (!detectVtx(readText(fs.readFileSync(p)))) {
       wireErrors.push(`vertexDisplace 检测漏报 ${f}（位移家族必须被识别，否则 #23 诊断失明）`);
     }
   }
   for (const f of mustMiss) {
-    if (detectVtx(readText(fs.readFileSync(join(ROOT, f))))) {
+    const p = join(ROOT, f);
+    if (!fs.existsSync(p)) continue;
+    if (detectVtx(readText(fs.readFileSync(p)))) {
       wireErrors.push(`vertexDisplace 检测误报 ${f}（声明行/纯 UV 不得命中，否则每层刷诊断）`);
     }
   }
