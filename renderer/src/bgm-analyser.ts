@@ -101,7 +101,8 @@ export function createBgmAnalyser(): BgmAnalyser {
   };
 
   const flush = (): void => {
-    if (!pending.length) return;
+    // 零增益仍会占用系统播放设备。静音时保留队列，等解除静音再绑定。
+    if (!masterVolume || !pending.length) return;
     if (!ensureCtx() || !ctx || !analyser) {
       // 无 AudioContext：放弃分析，元素保持未路由（声音照常，属性语义不变）
       pending.length = 0;
@@ -125,12 +126,21 @@ export function createBgmAnalyser(): BgmAnalyser {
   const routes = (audio: HTMLAudioElement) => routed.has(audio);
 
   const setVolume = (v: number) => {
+    const wasMuted = masterVolume === 0;
     masterVolume = Math.max(0, Math.min(1, Number(v) || 0));
     if (masterGain) masterGain.gain.value = masterVolume;
+    if (!wasMuted && masterVolume === 0) {
+      // 同一元素只能绑定一次，挂起保留路由。主增益置零仍负责立即静音。
+      if (ctx) void ctx.suspend().catch(() => {});
+    } else if (wasMuted && masterVolume > 0) {
+      flush();
+      // 即使上一次 suspend 尚未完成，也要排入恢复请求。
+      if (ctx) void ctx.resume().catch(() => {});
+    }
   };
 
   const resume = () => {
-    if (ctx && ctx.state === "suspended") void ctx.resume().catch(() => {});
+    if (masterVolume > 0 && ctx && ctx.state === "suspended") void ctx.resume().catch(() => {});
   };
 
   const readBands = (): Float32Array | null => {

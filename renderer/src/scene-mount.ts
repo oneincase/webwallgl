@@ -4162,6 +4162,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
       // 按旧行为直接写属性。
       const setSceneVolume = (vol: number) => {
         const v = Math.max(0, Math.min(1, vol));
+        // 解除静音可能刚刚建立路由，先更新主增益再决定元素音量。
+        bgm.setVolume(v);
         for (const au of soundAudios) {
           if (bgm.routes(au)) {
             au.volume = 1;
@@ -4183,7 +4185,6 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             unloadSound(au);
           }
         }
-        bgm.setVolume(v);
       };
       rt.sceneAudio = {
         setVolume: setSceneVolume,
