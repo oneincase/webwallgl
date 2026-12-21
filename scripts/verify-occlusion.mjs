@@ -21,6 +21,7 @@ import { build } from "esbuild";
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -285,10 +286,10 @@ const cfg = oc.DEFAULT_OCCLUSION_CONFIG;
 // ---------- 3) 接线断言（防「实现了但没人调」） ----------
 
 const shellSrc = fs.readFileSync(join(ROOT, "renderer/src/shell.ts"), "utf8");
-const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+const mountSrc = readSceneSources({ includeEditorControls: false });
 const apiMountSrc = fs.readFileSync(join(ROOT, "renderer/src/api/mount.ts"), "utf8");
 const mainSrc = fs.readFileSync(join(ROOT, "renderer/src/main.ts"), "utf8");
-const rendererSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+const rendererSrc = readRendererSources();
 const webSrc = fs.readFileSync(join(ROOT, "renderer/src/web.ts"), "utf8");
 const mediaSrc = fs.readFileSync(join(ROOT, "renderer/src/media.ts"), "utf8");
 const typesSrc = fs.readFileSync(join(ROOT, "renderer/src/api/types.ts"), "utf8");
@@ -314,8 +315,10 @@ const mathSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/math
 {
   // renderLoop 三件套：遮挡守卫 / fps 收敛 / 守门挂起
   check(/tickOcclusion\(rt, now\);/.test(mountSrc), "scene 渲染循环逐帧 tick 遮挡维护");
-  check(/if \(disposed \|\| rt\.paused \|\| occlPaused\(rt\)\) return;/.test(mountSrc),
-    "渲染循环早退含遮挡暂停（occlPaused）");
+  check(
+    /if \(bridge\.isDisposed\(\) \|\| \(!forced && \(rt\.paused \|\| occlPaused\(rt\)\)\)\) return;/.test(mountSrc),
+    "渲染循环早退含遮挡暂停（occlPaused）",
+  );
   check(/occlActive[\s\S]{0,400}adaptive && !occlActive/.test(mountSrc),
     "遮挡期间挂起帧率守门（R1：误降档 + 暂停时长毒化 accum 双防护）");
   check(/occlusionFpsCap\(occlBand, occlusionCfgOf\(rt\), baseFps\)/.test(mountSrc) &&
@@ -334,13 +337,13 @@ const mathSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/math
 {
   check(/function isLayerOutsideRoi/.test(rendererSrc), "renderer 有 isLayerOutsideRoi（ROI 裁剪）");
   check(/function layerCullBounds/.test(rendererSrc), "AABB+余量抽成 layerCullBounds 共享（单一真源）");
-  check(/roiRectsLocal && isLayerOutsideRoi\(layer, cam, roiRectsLocal\)/.test(rendererSrc), "主循环真的做 ROI 裁剪");
+  check(/roiRectsLocal && (?:camCtrl\.)?isLayerOutsideRoi\(layer, cam, roiRectsLocal\)/.test(rendererSrc), "主循环真的做 ROI 裁剪");
   check(/roiCullStats: function/.test(rendererSrc), "roiCullStats 可观测出口存在");
   // 两条禁改区：ROI 裁剪不得写 visible；不得进合成源预渲染路径
   const roiFn = rendererSrc.slice(rendererSrc.indexOf("function isLayerOutsideRoi"), rendererSrc.indexOf("function isLayerOutsideRoi") + 1400);
   check(!/visible/.test(roiFn.replace(/visible\/\s*visibleSelf/g, "").replace(/\/\/[^\n]*/g, "")),
     "ROI 裁剪是纯渲染期跳过（不写 visible —— 注释除外）");
-  check(rendererSrc.indexOf("roiRectsLocal && isLayerOutsideRoi") < rendererSrc.indexOf("async function renderCompositeSources") + 200,
+  check(rendererSrc.search(/roiRectsLocal && (?:camCtrl\.)?isLayerOutsideRoi/) < rendererSrc.indexOf("async function renderCompositeSources") + 200,
     "ROI 裁剪位于主循环（renderLayer 之前），不在合成源预渲染路径里生效");
   check(/const roiRectsLocal = roiRects && roiRects\.length \? roiRects : null/.test(rendererSrc) &&
     /roiCullLastFrame = 0\s*\n\s*roiGateLastFrame = 0/.test(rendererSrc) &&
@@ -414,10 +417,10 @@ const mathSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/math
   check(/if \(rt\.sceneCtl\?\.setOccluded\) return;/.test(apiMountSrc) &&
     /if \(rt\.sceneCtl\?\.setOccluded\) return;/.test(mainSrc),
     "包装层媒体停启仅限无 sceneCtl 钩子路径（评审 P0-2，mount + __wp 两处）");
-  const pauseImplIdx = mountSrc.indexOf("pauseImpl = () => {");
+  const pauseImplIdx = mountSrc.indexOf("const pauseImpl = () => {");
   const pauseImplBody = mountSrc.slice(pauseImplIdx, pauseImplIdx + 700);
-  check(pauseImplIdx >= 0 && /if \(pauseStarted\) return;/.test(pauseImplBody) &&
-    !/playingVideos\.length = 0;/.test(pauseImplBody.slice(0, pauseImplBody.indexOf("if (pauseStarted) return;"))),
+  check(pauseImplIdx >= 0 && /if \(hasPauseStarted\(\)\) return;/.test(pauseImplBody) &&
+    !/playingVideos\.length = 0;/.test(pauseImplBody.slice(0, pauseImplBody.indexOf("if (hasPauseStarted()) return;"))),
     "scene pauseImpl 重入幂等：守卫在清单清空之前（评审 P0-3）");
   const mediaPauseIdx = mediaSrc.indexOf("pauseImpl = () => {");
   const mediaPauseBody = mediaSrc.slice(mediaPauseIdx, mediaPauseIdx + 500);
@@ -429,10 +432,10 @@ const mathSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/math
 
 {
   // 4a) 主循环 ROI 裁剪门被短路：接线断言用的原样式必须从变异体里消失
-  const m1 = rendererSrc.replace("if (roiRectsLocal && isLayerOutsideRoi(layer, cam, roiRectsLocal)) {", "if (false && roiRectsLocal && isLayerOutsideRoi(layer, cam, roiRectsLocal)) {");
-  check(m1 !== rendererSrc && !/if \(roiRectsLocal && isLayerOutsideRoi\(layer, cam, roiRectsLocal\)\) \{/.test(m1),
+  const m1 = rendererSrc.replace("if (roiRectsLocal && camCtrl.isLayerOutsideRoi(layer, cam, roiRectsLocal)) {", "if (false && roiRectsLocal && camCtrl.isLayerOutsideRoi(layer, cam, roiRectsLocal)) {");
+  check(m1 !== rendererSrc && !/if \(roiRectsLocal && (?:camCtrl\.)?isLayerOutsideRoi\(layer, cam, roiRectsLocal\)\) \{/.test(m1),
     "变异红测样本：ROI 裁剪门被短路后会被主循环断言抓住");
-  check(/if \(roiRectsLocal && isLayerOutsideRoi\(layer, cam, roiRectsLocal\)\) \{/.test(rendererSrc),
+  check(/if \(roiRectsLocal && (?:camCtrl\.)?isLayerOutsideRoi\(layer, cam, roiRectsLocal\)\) \{/.test(rendererSrc),
     "变异红测：主循环 ROI 裁剪门断言有效");
   // 4b) 守门挂起被删（遮挡期间继续喂守门）
   const m2 = mountSrc.replace("if (adaptive && !occlActive) {", "if (adaptive) {");
@@ -455,10 +458,10 @@ const mathSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/math
   check(m5 !== apiMountSrc && !/if \(rt\.sceneCtl\?\.setOccluded\) return;/.test(m5),
     "变异红测样本：包装层门控被删后会被断言抓住");
   // 4f) pauseImpl 重入守卫被删（重捕获清空清单 → 恢复失忆）
-  const m6 = mountSrc.replace("if (pauseStarted) return;", "");
+  const m6 = mountSrc.replace("if (hasPauseStarted()) return;", "");
   {
-    const i = m6.indexOf("pauseImpl = () => {");
-    check(m6 !== mountSrc && i >= 0 && !/if \(pauseStarted\) return;/.test(m6.slice(i, i + 700)),
+    const i = m6.indexOf("const pauseImpl = () => {");
+    check(m6 !== mountSrc && i >= 0 && !/if \(hasPauseStarted\(\)\) return;/.test(m6.slice(i, i + 700)),
       "变异红测样本：pauseImpl 重入守卫被删后会被断言抓住");
   }
   // 4g) shell 的 setOcclusionBand 推送被删（web 降帧失效回 pause-only）
@@ -849,7 +852,8 @@ function loadShell() {
   // 与用户 pause 双双失效（现象：窗口全遮后 A/B 对继续解码、继续出声）。
   {
     const i = mediaSrc.indexOf("const fallbackToAb = (");
-    const body = i >= 0 ? mediaSrc.slice(i, i + 1600) : "";
+    const end = i >= 0 ? mediaSrc.indexOf("\n    };", i) : -1;
+    const body = i >= 0 && end > i ? mediaSrc.slice(i, end) : "";
     check(i >= 0 && /mountAbPair\(\);[\s\S]*?rt\.sceneCtl = undefined;/.test(body),
       "fallbackToAb 在挂起 A/B 对后清掉 sceneCtl（悬垂钩子不再挡住宿主的 A/B 兜底）");
     check(!/rt\.sceneCtl = \{/.test(body),

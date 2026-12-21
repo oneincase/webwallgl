@@ -21,7 +21,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { LIB, ROOT, imp, createChecker } from "./lib/verify-kit.mjs";
+import { LIB, ROOT, imp, createChecker, hasLibrary, skipCorpus, readSceneSources } from "./lib/verify-kit.mjs";
 const {
   MEDIA_PLAYBACK,
   createSimulatedMedia,
@@ -383,12 +383,7 @@ const { check, errors } = createChecker();
   let withUpdate = 0;
   let skipped = 0;
 
-  let ids = [];
-  try {
-    ids = fs.readdirSync(LIB);
-  } catch {
-    ids = [];
-  }
+  const ids = hasLibrary() ? fs.readdirSync(LIB) : [];
   for (const id of ids) {
     const pkgPath = join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
@@ -577,8 +572,7 @@ const { check, errors } = createChecker();
   let totalBound = 0;
   let mergedOk = 0;
   let niulaiCover = null;
-  let ids5b = [];
-  try { ids5b = fs.readdirSync(LIB); } catch { ids5b = []; }
+  const ids5b = hasLibrary() ? fs.readdirSync(LIB) : [];
   for (const id of ids5b) {
     const pkgPath = join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
@@ -638,8 +632,7 @@ const { check, errors } = createChecker();
     "3155776049": 2,   // 两个 Album（200 / 300）
   };
   let totalPending = 0;
-  let ids5c = [];
-  try { ids5c = fs.readdirSync(LIB); } catch { ids5c = []; }
+  const ids5c = hasLibrary() ? fs.readdirSync(LIB) : [];
   for (const id of ids5c) {
     const pkgPath = join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
@@ -660,10 +653,14 @@ const { check, errors } = createChecker();
         `${id} 应有 ${expected[id]} 个实例层绑 $media 保留名，实得 ${n}`);
     }
   }
-  check(totalPending >= 5,
-    `全库应至少有 5 个实例层封面绑定（迟到绑定的语料前提），实得 ${totalPending}`);
+  if (hasLibrary()) {
+    check(totalPending >= 5,
+      `全库应至少有 5 个实例层封面绑定（迟到绑定的语料前提），实得 ${totalPending}`);
+  } else {
+    skipCorpus("verify-media 实例层封面迟到绑定语料");
+  }
 
-  const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   check(/const pendingInstanceMedia/.test(smSrc), "scene-mount 必须有 pendingInstanceMedia 登记表");
   // 装配循环：绑不到时必须登记（旧实现直接什么都不做）
   check(/else if \(instUtName\) \{\s*pendingInstanceMedia\.push/.test(smSrc),
@@ -690,8 +687,7 @@ const { check, errors } = createChecker();
   const expected3151 = "3151551777";
   let totalBaseReserved = 0;
   let wall3151 = 0;
-  let ids5d = [];
-  try { ids5d = fs.readdirSync(LIB); } catch { ids5d = []; }
+  const ids5d = hasLibrary() ? fs.readdirSync(LIB) : [];
   for (const id of ids5d) {
     const pkgPath = join(LIB, id, "scene.pkg");
     if (!fs.existsSync(pkgPath)) continue;
@@ -716,12 +712,16 @@ const { check, errors } = createChecker();
     totalBaseReserved += wall;
     if (id === expected3151) wall3151 = wall;
   }
-  check(totalBaseReserved >= 20,
-    `全库应至少有 20 处图层自身材质的保留名绑定（5d 语料前提），实得 ${totalBaseReserved}`);
-  check(wall3151 === 1,
-    `3151551777 的 models/album.json 应有 1 处材质级 $mediaThumbnail，实得 ${wall3151}`);
+  if (hasLibrary()) {
+    check(totalBaseReserved >= 20,
+      `全库应至少有 20 处图层自身材质的保留名绑定（5d 语料前提），实得 ${totalBaseReserved}`);
+    check(wall3151 === 1,
+      `3151551777 的 models/album.json 应有 1 处材质级 $mediaThumbnail，实得 ${wall3151}`);
+  } else {
+    skipCorpus("verify-media 图层自身材质 $media 保留名语料");
+  }
 
-  const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   // 自身材质保留名：就绪即切 / 未就绪登记 pending，守卫要落在「!layer.solid」材质处理块
   check(/图层\*\*自身材质\*\*的 usertextures 保留名/.test(smSrc),
     "scene-mount 必须处理图层自身材质的 usertextures 保留名");
@@ -843,7 +843,7 @@ const { check, errors } = createChecker();
 
   // 宿主源码：startsilent 不得一律 au.play；getVideoTexture 不得恒 null
   {
-    const mount = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const mount = readSceneSources({ includeEditorControls: false });
     const textSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/text.js"), "utf8");
     check(
       /soundprops\?\.startsilent/.test(mount),
@@ -1082,7 +1082,7 @@ const { check, errors } = createChecker();
 
   // 接线：soundCtl.play/stop 必须带 markPlayed/markStopped；自动开播路径不得带；
   // currentMediaDriver 的回落链必须包含壁纸音频
-  const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   const shellSrc = fs.readFileSync(join(ROOT, "renderer/src/shell.ts"), "utf8");
   check(
     (smSrc.match(/wallpaperAudio\.markPlayed\(au\)/g) || []).length === 1,
@@ -1372,7 +1372,7 @@ function sniffMediaType(url) {
 {
   const mountTs = fs.readFileSync(join(ROOT, "renderer/src/api/mount.ts"), "utf8");
   const typesTs = fs.readFileSync(join(ROOT, "renderer/src/api/types.ts"), "utf8");
-  const sceneTs = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sceneTs = readSceneSources({ includeEditorControls: false });
   const mainTs = fs.readFileSync(join(ROOT, "renderer/src/main.ts"), "utf8");
 
   // --- 音频 ---
@@ -1544,14 +1544,14 @@ function sniffMediaType(url) {
   // --- 9d. 接线面（这几条查的是「有没有接」，行为由上面的真执行覆盖）---
   const mountTs = fs.readFileSync(join(ROOT, "renderer/src/api/mount.ts"), "utf8");
   const typesTs = fs.readFileSync(join(ROOT, "renderer/src/api/types.ts"), "utf8");
-  const sceneTs = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sceneTs = readSceneSources({ includeEditorControls: false });
   const webTs = fs.readFileSync(join(ROOT, "renderer/src/web.ts"), "utf8");
   const mediaTs = fs.readFileSync(join(ROOT, "renderer/src/media.ts"), "utf8");
 
   // scene 与 web 必须读同一个 rt.mediaSource（"只维护一套 driver"），
   // 且必须**每次读取时重新选**——装配期定死会让 mount() 之后的 setMedia() 永不生效
   // （web 侧一直是逐帧 pick，scene 侧 1.3.3 才补上）。
-  check(/const currentMediaDriver = \(\)[\s\S]{0,160}rt\.mediaSource/.test(sceneTs),
+  check(/const currentMediaDriver = \(\)(?::\s*any)?[\s\S]{0,160}rt\.mediaSource/.test(sceneTs),
     "scene-mount.ts 必须以「每次读取重新选」的方式取 rt.mediaSource（装配期定死会让 setMedia 在场景壁纸上无效）");
   check(!/let mediaDriver[^\n]*=[^\n]*rt\.mediaSource/.test(sceneTs),
     "scene-mount.ts 不得把 rt.mediaSource 一次性捕获进局部变量");
@@ -1603,7 +1603,8 @@ function sniffMediaType(url) {
   const mountTs = fs.readFileSync(join(ROOT, "renderer/src/api/mount.ts"), "utf8");
   const shellTs = fs.readFileSync(join(ROOT, "renderer/src/shell.ts"), "utf8");
   const mediaTs = fs.readFileSync(join(ROOT, "renderer/src/media.ts"), "utf8");
-  const sceneTs = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sceneTs = fs.readFileSync(join(ROOT, "renderer/src/scene/loop.ts"), "utf8");
+  const sceneAudioSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/audio.ts"), "utf8");
   const webTs = fs.readFileSync(join(ROOT, "renderer/src/web.ts"), "utf8");
 
   // --- autoplay:false 不得在装配前置 paused ---
@@ -1618,14 +1619,14 @@ function sniffMediaType(url) {
   // 调用方拿到实例时画布还是空的；autoplay:false 紧接着 pause()，画面就永远
   // 停在一片 clearcolor（实测暂停时整幅读数是均匀的 178，没有任何内容）。
   // 还必须排在 `if (disposed || rt.paused) return` 早退之前，否则同样漏掉。
-  for (const [name, src] of [["scene-mount.ts", sceneTs], ["media.ts", mediaTs]]) {
+  for (const [name, src] of [["scene/loop.ts", sceneTs], ["media.ts", mediaTs]]) {
     const ff = src.indexOf("rt.onFirstFrame) {");
     // 从 ff 反查：包含它的那个 .then( 与其前置 .render( —— 不能正向 indexOf，
     // 装配区新增的异步 .then(（loadTex 等）会把「第一个 .then」抢走，让 early
     // 误命中渲染循环起始的那句早退（1.3.7 挂过一次）。
     const then = src.lastIndexOf(".then(", ff);
     const render = src.lastIndexOf(".render(", then);
-    const earlyRe = /if \(disposed \|\| rt\.paused[^)]*\)\) return;|if \(disposed \|\| rt\.paused\) return;/g;
+    const earlyRe = /if \(!forced && \(rt\.paused \|\| occlPaused\(rt\)\)\)|if \(disposed \|\| rt\.paused[^)]*\)\) return;|if \(disposed \|\| rt\.paused\) return;/g;
     earlyRe.lastIndex = ff;
     const em = earlyRe.exec(src);
     const early = em ? em.index : -1;
@@ -1658,7 +1659,7 @@ function sniffMediaType(url) {
   // --- 异步启动期间被拆掉：实况句柄必须仍被释放 ---
   // startLiveSystem 是异步的（首轮轮询 + SSE 建立），时长不可控；释放槽必须
   // **同步登记**，等 await 回来再挂的清理，在"启动期间换了壁纸"这一路上没人会调
-  for (const [name, src] of [["scene-mount.ts", sceneTs], ["web.ts", webTs]]) {
+  for (const [name, src] of [["scene/audio.ts", sceneAudioSrc], ["web.ts", webTs]]) {
     check(/liveSlot/.test(src),
       `${name} 的 liveSystem 释放必须同步登记（启动期间换壁纸会漏掉 dispose，句柄跨壁纸泄漏）`);
     check(/liveSlot\.dead/.test(src),
@@ -1689,7 +1690,7 @@ function sniffMediaType(url) {
 
 // ---------- 6c. 封面/元数据优先级：外部真实 > 模拟测试 > 壁纸内置（2388299037） ----------
 {
-  const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   // ① mip 链：真实封面上传只写 level 0 而 mipmap 不重建时，缩小的封面 quad 会
   // 三线性采到挂载期占位封面的旧 mip —— 真实封面已上传、画面却一直是占位图
   // （「歌曲封面不显示」的真身，实机手工 generateMipmap 后立刻显形）。
@@ -1708,11 +1709,11 @@ function sniffMediaType(url) {
   // ② 媒体源门槛：外部源没在播（hasMedia=false）时不占用驱动位 → 按优先级回落测试源
   check(/const hasLiveMedia = \(drv: any\)/.test(smSrc), "外部媒体源应按 hasMedia 门控");
   check(
-    /hasLiveMedia\(liveMediaOverride\) \? liveMediaOverride/.test(smSrc),
+    /hasLiveMedia\(liveMediaOverride\)\s*\?\s*liveMediaOverride/.test(smSrc),
     "currentMediaDriver 必须对 liveMediaOverride 做 hasMedia 门控",
   );
   check(
-    /hasLiveMedia\(rt\.mediaSource\) \? \(rt\.mediaSource as any\)/.test(smSrc),
+    /hasLiveMedia\(rt\.mediaSource\)\s*\?\s*\(rt\.mediaSource as [^)]+\)/.test(smSrc),
     "currentMediaDriver 必须对 rt.mediaSource 做 hasMedia 门控",
   );
   // ③ 测试封面只在媒体启用时注册：禁用媒体 → 保留名无内容 → 回落内置封面
@@ -1803,12 +1804,12 @@ function sniffMediaType(url) {
     /userTextureNames\[i\] = name/.test(parseSrc),
     "parse 必须记录被 usertextures 顶掉的槽名（装配期靠它认用户图片槽）",
   );
-  const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   // ① 装配期：先把宿主已下发的值并进属性表，再排贴图预载任务
   const earlyMerge = smSrc.indexOf("if (pendingWire) {");
   const firstPreload = smSrc.indexOf("texJobs.push(loadTex(");
   check(
-    earlyMerge >= 0 && /mergeUserPropertyValues\(\(scene as any\)\.properties/.test(smSrc),
+    earlyMerge >= 0 && /mergeUserPropertyValues\(\(scene as [^)]+\)\.properties/.test(smSrc),
     "装配期必须先把 pendingWire 并进属性表（否则带覆盖启动按空值加载贴图）",
   );
   check(
@@ -2024,7 +2025,7 @@ function sniffMediaType(url) {
 
   // --- ③ 接线：scene-mount 真的把推断与控制源接上了 ---
   {
-    const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const smSrc = readSceneSources({ includeEditorControls: false });
     check(
       /for \(const l of plan\.click\) \{/.test(smSrc) &&
         /mediaButtons\.mediaButtonActionForLayer\(l\)/.test(smSrc),

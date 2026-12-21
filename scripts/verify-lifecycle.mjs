@@ -28,7 +28,9 @@ function check(ok, msg) {
 
 // 剥注释用**字符串感知**的实现（朴素正则会吞掉字符串里含 /* 的真代码，实测踩过）。
 import { stripComments } from "./lib/source-scan.mjs";
+import { readSceneSources } from "./lib/verify-kit.mjs";
 const read = (rel) => stripComments(fs.readFileSync(join(ROOT, rel), "utf8"));
+const readSceneStripped = () => stripComments(readSceneSources({ includeEditorControls: false }));
 
 // ───────────────────── 真行为子进程模式（`--child <name>`，见文末 [8]/[9]） ─────────────────────
 // 真行为用例一律在**独立子进程**里跑，父进程只解析它吐出的 JSON 行：
@@ -371,17 +373,24 @@ console.log("\n[3] SceneInstance：终态 + 代际 + 挂起收尾");
 
 console.log("\n[4] 旧代在飞的帧不得触发新代首帧（disposed 与 paused 必须分开）");
 {
-  for (const [file, tag] of [
-    ["renderer/src/scene-mount.ts", "scene-mount"],
-    ["renderer/src/media.ts", "media"],
-  ]) {
-    const src = read(file);
+  {
+    const src = stripComments(read("renderer/src/scene/loop.ts"));
+    const idx = src.indexOf("if (bridge.isDisposed()) {");
+    const fire = src.indexOf("if (rt.onFirstFrame) {");
+    check(idx >= 0 && fire >= 0 && idx < fire, "scene/loop：触发 rt.onFirstFrame 之前必须有 disposed 早退");
+    check(
+      /if \(!forced && \(rt\.paused \|\| occlPaused\(rt\)\)\)/.test(src),
+      "scene/loop：disposed/paused 的早退仍在（paused 只是本代停着，首帧仍要落地）",
+    );
+  }
+  {
+    const src = read("renderer/src/media.ts");
     const idx = src.indexOf("if (disposed) return;");
     const fire = src.indexOf("if (rt.onFirstFrame) {");
-    check(idx >= 0 && fire >= 0 && idx < fire, `${tag}：触发 rt.onFirstFrame 之前必须有 disposed 早退`);
+    check(idx >= 0 && fire >= 0 && idx < fire, "media：触发 rt.onFirstFrame 之前必须有 disposed 早退");
     check(
       /if \(disposed \|\| rt\.paused \|\| occlPaused\(rt\)\) return;/.test(src),
-      `${tag}：disposed/paused 的合并早退仍在（paused 只是本代停着，首帧仍要落地）`,
+      "media：disposed/paused 的合并早退仍在（paused 只是本代停着，首帧仍要落地）",
     );
   }
 }
@@ -409,12 +418,12 @@ console.log("\n[6] 多实例隔离：探针归属 / 补丁幂等 / 调试钩子�
     "clearSceneDebugGlobals 必须按归属删（无条件全局 delete 会删掉还活着的实例的探针）",
   );
   check(/export function ownSceneDebugGlobals\(rt: Runtime\)/.test(shell), "必须导出归属登记入口");
-  const sm = read("renderer/src/scene-mount.ts");
+  const sm = readSceneStripped();
   check(/ownSceneDebugGlobals\(rt\);/.test(sm), "scene-mount 装配末尾必须登记探针归属");
 
   // console.warn 补丁：栈顶判定 + 已卸载层透传
   check(/if \(console\.warn === myWarn\) console\.warn = prevWarn;/.test(sm), "console.warn 补丁只在栈顶仍是自己时还原（否则会摘掉别的实例的补丁）");
-  check(/if \(disposed\) return prevWarn\(\.\.\.args\);/.test(sm), "已卸载的那层补丁必须透传（不能把别人的日志上报到旧 rt）");
+  check(/if \(bridge\.isDisposed\(\)\) return prevWarn\(\.\.\.args\);/.test(sm), "已卸载的那层补丁必须透传（不能把别人的日志上报到旧 rt）");
 
   // 调试钩子门控：三个语义钩子都要过 hooksOn()
   check(
@@ -422,7 +431,7 @@ console.log("\n[6] 多实例隔离：探针归属 / 补丁幂等 / 调试钩子�
     "必须有 hooksOn（页面形态默认开、库实例默认关）",
   );
   check(/const noMaterialProps = hooksOn\(\) && /.test(sm), "__noMaterialProps 必须过门控");
-  check(/if \(hooksOn\(\) && \(globalThis as any\)\.__noBuiltinMatTint\) return;/.test(sm), "__noBuiltinMatTint 必须过门控");
+  check(/const tintEnabled = \(\) => !\(hooksOn\(\) && debugGlobals\(\)\.__noBuiltinMatTint\);/.test(sm), "__noBuiltinMatTint 必须过门控");
   check(/const patch = hooksOn\(\) \? /.test(sm), "__shaderPatch 必须过门控");
   const m = read("renderer/src/api/mount.ts");
   check(/rt\.debugHooks = o\.debugHooks === true;/.test(m), "库侧必须把 MountOptions.debugHooks 接到 rt（默认关）");
@@ -440,7 +449,7 @@ console.log("\n[7] GL 资源所有权（M3 作用域）：puppet 侧也要能枚
     /dispose\(\) \{[\s\S]{0,600}?gl\.deleteVertexArray\(m\.vao\)[\s\S]{0,300}?gl\.deleteProgram\(prog\)/.test(mdl),
     "mdl 必须提供 dispose（删 VAO/VBO + program）",
   );
-  const sm = read("renderer/src/scene-mount.ts");
+  const sm = readSceneStripped();
   check(/thisMdl\.dispose\?\.\(\)/.test(sm), "装配层必须在 sceneCleanup 里调 mdlRenderer.dispose()");
 }
 

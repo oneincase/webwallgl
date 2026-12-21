@@ -18,9 +18,23 @@ import { entryDirUrl, hasBlockingCsp, rewriteHtml } from "./web-rewrite";
 import { createMediaSource } from "./api/media-source";
 import shimSource from "./web-shim.js?raw";
 
-export function weShimCall(rt: Runtime, call: (win: any) => void) {
+type ShimWindow = Window & {
+  __weSetPaused?: (v: boolean) => void;
+  __weSetVolume?: (v: number) => void;
+  __weSetFps?: (n: number) => void;
+  __weApplyProps?: (props: unknown) => void;
+  __wePushPointer?: (x: number, y: number, b: number, m: number) => void;
+  __wePointerLeave?: () => void;
+  __wePushWheel?: (dx: number, dy: number, mode: number, mods: number, u: number, v: number) => void;
+  __weSetTime?: (t: number) => void;
+  __wePushAudio?: (a: Float32Array | number[]) => void;
+  __wePushMedia?: (ev: Record<string, unknown>) => void;
+  requestAnimationFrame: Window["requestAnimationFrame"] & { __weThrottled?: boolean };
+};
+
+export function weShimCall(rt: Runtime, call: (win: ShimWindow) => void) {
   try {
-    const win = (rt.iframe as HTMLIFrameElement | null)?.contentWindow as any;
+    const win = (rt.iframe as HTMLIFrameElement | null)?.contentWindow as ShimWindow | null;
     if (win) call(win);
   } catch {
     /* 非同源 iframe 不可访问则忽略 */
@@ -80,7 +94,7 @@ export function weShimSend(rt: Runtime, op: string, payload?: Record<string, unk
   const f = rt.iframe as HTMLIFrameElement | null;
   if (!f) return;
   try {
-    const w = f.contentWindow as any;
+    const w = f.contentWindow as ShimWindow | null;
     // 同源且 shim 已就绪 → 直接调用（保持既有语义与零延迟）
     if (w && typeof w.__weSetPaused === "function") {
       switch (op) {
@@ -196,7 +210,7 @@ export function captureWebFrame(rt: Runtime, maxWidth = 0, timeoutMs = 2000): Pr
     /* 跨源（严格沙箱）：落到 postMessage */
   }
   const pending: Map<string, PendingWebCapture> =
-    ((rt as any).webCapturePending ??= new Map<string, PendingWebCapture>());
+    (rt.webCapturePending ??= new Map<string, PendingWebCapture>());
   const id = `c${++webCaptureSeq}`;
   return new Promise((resolve) => {
     const timer = window.setTimeout(() => {
@@ -216,7 +230,7 @@ export function captureWebFrame(rt: Runtime, maxWidth = 0, timeoutMs = 2000): Pr
  */
 let webAudioLastPost = 0;
 function pushWebAudio(rt: Runtime, arr: Float32Array | number[]) {
-  if ((rt as any).webBridge !== "post") {
+  if (rt.webBridge !== "post") {
     weShimCall(rt, (w) => w.__wePushAudio?.(arr));
     return;
   }
@@ -225,7 +239,7 @@ function pushWebAudio(rt: Runtime, arr: Float32Array | number[]) {
   webAudioLastPost = now;
   const a = new Array(arr.length);
   for (let i = 0; i < arr.length; i++) {
-    const v = Number((arr as any)[i]) || 0;
+    const v = Number(arr[i]) || 0;
     a[i] = Math.max(0, Math.min(255, Math.round(v * 255)));
   }
   postToShim(rt, "audio", { a });
@@ -233,7 +247,7 @@ function pushWebAudio(rt: Runtime, arr: Float32Array | number[]) {
 
 /** 媒体事件推送（仅变化时调用，载荷小，跨源直接 postMessage）。 */
 function pushWebMedia(rt: Runtime, ev: Record<string, unknown>) {
-  if ((rt as any).webBridge === "post") postToShim(rt, "media", { ev });
+  if (rt.webBridge === "post") postToShim(rt, "media", { ev });
   else weShimCall(rt, (w) => w.__wePushMedia?.(ev));
 }
 
@@ -315,9 +329,9 @@ export function webSetMediaControl(rt: Runtime, controls: Record<string, unknown
 
 /** 向网页壁纸 iframe 注入 GPU 降级（shim 已接管则跳过） */
 export function injectGpuThrottle(rt: Runtime, f: HTMLIFrameElement, _doc: Document) {
-  const win = f.contentWindow;
+  const win = f.contentWindow as ShimWindow | null;
   if (!win) return;
-  if ((win.requestAnimationFrame as any)?.__weThrottled) return;
+  if (win.requestAnimationFrame?.__weThrottled) return;
   const fps = rt.cfg.sceneFps || 30;
   if (fps >= 60) return;
   const interval = 1000 / fps;
@@ -325,7 +339,7 @@ export function injectGpuThrottle(rt: Runtime, f: HTMLIFrameElement, _doc: Docum
     const origRaf = win.requestAnimationFrame.bind(win);
     const rafMap = new Map<number, number>();
     let counter = 0;
-    (win as any).requestAnimationFrame = (cb: FrameRequestCallback) => {
+    win.requestAnimationFrame = ((cb: FrameRequestCallback) => {
       const id = ++counter;
       const to = win.setTimeout(() => {
         rafMap.delete(id);
@@ -339,8 +353,8 @@ export function injectGpuThrottle(rt: Runtime, f: HTMLIFrameElement, _doc: Docum
       }, interval);
       rafMap.set(id, to as unknown as number);
       return id;
-    };
-    (win as any).cancelAnimationFrame = (id: number) => {
+    }) as ShimWindow["requestAnimationFrame"];
+    win.cancelAnimationFrame = (id: number) => {
       const to = rafMap.get(id);
       if (to !== undefined) {
         win.clearTimeout(to);
@@ -780,18 +794,18 @@ function attachIframe(
   );
   // 跨源桥判定 + 就绪状态记录：宿主心跳读它（__wp.getState）。网页壁纸很多没有
   // rAF 帧打点（setTimeout 主循环/纯静态），「iframe 已 load」才是可靠的就绪信号。
-  (rt as any).webBridge = opts.strictSandbox ? "post" : "direct";
+  rt.webBridge = opts.strictSandbox ? "post" : "direct";
   // 存活探针状态（见 WEB_LIVENESS_PROBE_MS）：pongs > 0 = shim 真的应答过，
   // 之后判活只认探针；pongs === 0 = 没装 shim（裸 iframe / 作者把注入短路了），
   // 由音频泵的兜底打点保证 frameStats 仍如实反映「宿主还在跑」。
   const live = { probes: 0, pongs: 0, lastPong: 0, warned: false };
-  (rt as any).webLiveness = live;
-  (rt as any).webState = { loaded: false, error: null };
+  rt.webLiveness = live;
+  rt.webState = { loaded: false, error: null };
   f.addEventListener("load", () => {
-    (rt as any).webState = { loaded: true, error: null };
+    rt.webState = { loaded: true, error: null };
   });
   f.addEventListener("error", () => {
-    (rt as any).webState = { loaded: false, error: "iframe load error" };
+    rt.webState = { loaded: false, error: "iframe load error" };
   });
   f.style.cssText =
     "position:absolute;inset:0;width:100%;height:100%;border:none;background:transparent;";
@@ -825,7 +839,7 @@ function attachIframe(
     // ③ 抓帧应答：宿主请求的像素回来了（严格沙箱下唯一通道，见 captureWebFrame）
     // 只认本 iframe 发来的（上面的 ev.source 校验已挡住其它窗口），且只认挂起的 id
     if (data.op === "we-capture") {
-      const pending = (rt as any).webCapturePending as Map<string, PendingWebCapture> | undefined;
+      const pending = rt.webCapturePending;
       const id = String(data.id ?? "");
       const p = pending?.get(id);
       if (p) {
@@ -871,7 +885,7 @@ function attachIframe(
   rt.sceneCleanup = () => {
     if (probeTimer) window.clearInterval(probeTimer);
     // 拆帧时把挂起的抓帧请求一并了结：旧 iframe 的应答永远不会来了
-    const pending = (rt as any).webCapturePending as Map<string, PendingWebCapture> | undefined;
+    const pending = rt.webCapturePending;
     if (pending) {
       for (const [, p] of pending) {
         window.clearTimeout(p.timer);
@@ -890,7 +904,7 @@ function attachIframe(
   f.addEventListener("load", () => {
     try {
       const doc = f.contentDocument;
-      if (doc) (window as any).__blockContextMenu?.(doc);
+      if (doc) (window as Window & { __blockContextMenu?: (d: Document) => void }).__blockContextMenu?.(doc);
       if (!opts.injected) injectGpuThrottle(rt, f, doc!);
     } catch {
       /* 跨源忽略 */
@@ -913,6 +927,9 @@ function attachIframe(
     if (rt.paused || occlPaused(rt)) weShimSend(rt, "setPaused", { v: true });
     // 首帧钩子：网页没有 GL 提交，load 即视为就绪
     try {
+      if (rt.firstFrameMs === undefined && rt.mountStartedAt !== undefined) {
+        rt.firstFrameMs = Math.round((performance.now() - rt.mountStartedAt) * 10) / 10;
+      }
       rt.onFirstFrame?.();
       rt.onFirstFrame = undefined;
     } catch {
@@ -1492,7 +1509,7 @@ export function mountWeb(rt: Runtime, cfg: WallpaperConfig) {
           let hasShim = false;
           let reachable = true;
           try {
-            const w = f.contentWindow as any;
+            const w = f.contentWindow as ShimWindow | null;
             if (!w) reachable = false;
             else hasShim = typeof w.__weSetPaused === "function";
           } catch {

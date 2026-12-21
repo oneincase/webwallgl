@@ -16,6 +16,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { readSceneSources } from "./lib/verify-kit.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -206,14 +207,14 @@ console.log("\n[2] jpegExifOrientation 合成夹具");
 
 console.log("\n[3] 接线：scene-mount 的 .tex 分支必须走 decodeTexImageBitmap");
 {
-  const src = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const src = readSceneSources({ includeEditorControls: false });
   check(
     /const bmp = await decodeTexImageBitmap\(/.test(src),
     ".tex JPEG/PNG 分支应调用 decodeTexImageBitmap",
   );
   check(
-    /import \{ decodeTexImageBitmap(, resampleRgba)? \} from "\.\/tex-decode"/.test(src),
-    "scene-mount 应从 ./tex-decode 导入",
+    /import \{ decodeTexImageBitmap(, resampleRgba)? \} from "\.\.?\/tex-decode"/.test(src),
+    "scene/textures 应从 ../tex-decode 导入",
   );
   const decode = fs.readFileSync(join(ROOT, "renderer/src/tex-decode.ts"), "utf8");
   check(/imageOrientation: "none"/.test(decode), "解码应请求 imageOrientation:'none'");
@@ -424,7 +425,7 @@ console.log("\n[4] 系统内置 util 贴图（materials/util/* 程序化复刻�
   }
 
   // 接线：scene-mount 遍历系统贴图名单注册、全部 REPEAT 环绕
-  const src = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const src = readSceneSources({ includeEditorControls: false });
   check(/SYSTEM_UTIL_TEXTURES/.test(src) && /buildSystemUtilTexture/.test(src), "scene-mount 应遍历注册系统内置 util 贴图");
   check(
     /const opts = \{ wrap: "repeat" \}/.test(src),
@@ -941,7 +942,7 @@ async function stockTexFormats() {
   // 转换与真帧表永远轮不到 —— 这正是接入原版素材后仍然「效果太差」的第二个坑）。
   // 2026-10-03：「pkg 命中」的说法随松散目录形态（LIBRARY-PLAN §4.3）改成 readAsset ——
   // 包形态是 pkg 条目（零拷贝视图）、松散形态是按名取散装文件，两者都算「来源命中」。
-  const sm = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = readSceneSources({ includeEditorControls: false });
   const wiring = [
     [/ptex\.convertParticleTexFormat\(gen, gen\.format\)/, "反照率必须过 convertParticleTexFormat"],
     [/ptex\.convertParticleNormalFormat\(gen, gen\.format\)/, "法线槽必须过 convertParticleNormalFormat"],
@@ -1117,7 +1118,7 @@ async function builtinGradients() {
   }
   // 接线两处：loadTexInner 的 pkg 缺项分支（ensureLocalAsset 之后）、vendor 出口、
   // local-assets provider。少一处：官方像素或程序化兜底整条断链、静默落白。
-  const sm = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = readSceneSources({ includeEditorControls: false });
   const smWiring = [
     [/gtex\.isBuiltinGradientTextureName\(name\)/, "loadTexInner 必须在 pkg 缺项时问内置渐变登记表"],
     [/gtex\.buildBuiltinGradientTexture\(name\)/, "命中登记表必须调 buildBuiltinGradientTexture 生成兜底像素"],
@@ -1508,7 +1509,7 @@ async function builtinPatterns() {
 
   // ---- 接线三处：loadTexInner 兜底（pkg 缺项分支的 return null 之前）、vendor 出口、
   //      local-assets provider。少一处：官方像素或程序化兜底整条断链、静默落白。----
-  const sm = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = fs.readFileSync(join(ROOT, "renderer/src/scene/textures.ts"), "utf8");
   check(/patTex\.isBuiltinPatternTextureName\(name\)/.test(sm), "接线：loadTexInner 必须在 pkg 缺项时问内置纹样登记表");
   check(/patTex\.buildBuiltinPatternTexture\(name\)/.test(sm), "接线：命中登记表必须调 buildBuiltinPatternTexture 生成兜底像素");
   check(
@@ -2124,9 +2125,9 @@ async function loadTexIsolationResult(srcText) {
 }
 
 async function texFailureIsolation() {
-  const srcText = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const srcText = fs.readFileSync(join(ROOT, "renderer/src/scene/textures.ts"), "utf8");
   const slice = loadTexSlice(srcText);
-  check(!!slice, `必须能在 scene-mount.ts 里定位到 loadTex 切片（\`${LOADTEX_START}\` … \`${LOADTEX_END}\`）`);
+  check(!!slice, `必须能在 scene/textures.ts 里定位到 loadTex 切片（\`${LOADTEX_START}\` … \`${LOADTEX_END}\`）`);
   const real = await loadTexIsolationResult(srcText);
   check(real.ok, `loadTex 必须把 reject 折成 null + 带名 warn，并保留缓存/在途去重（${real.why}）`);
   // 接线：texJobs 仍统一 await；隔离在源头而不是漏掉某个 push 点。
@@ -2139,7 +2140,7 @@ async function texFailureIsolation() {
   );
   // [B] 变异红测：删 catch / 删 return null ⇒ 上面那条必须转红
   const noCatch = srcText.replace(".catch((e) => {", ".then((e) => {");
-  const noNull = srcText.replace(/return null;\n        \}\);/, "});");
+  const noNull = srcText.replace(/return null;\n\s*\}\);/, "});");
   const mutations = [
     ["M1 去掉 .catch（reject 原样外泄）", noCatch],
     ["M2 catch 里不返回 null", noNull],

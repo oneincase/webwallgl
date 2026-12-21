@@ -16,7 +16,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ROOT, createChecker } from "./lib/verify-kit.mjs";
+import { ROOT, createChecker, readSceneSources } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker({ echo: true });
 
@@ -78,14 +78,20 @@ try {
 
 // ---- ③ 不变量：源码守卫（函数搬家时必须跟着更新）
 {
-  const sm = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = readSceneSources({ includeEditorControls: false });
   check(/premultiplyAlpha: "none"/.test(sm), "命中路径必须带 premultiplyAlpha:'none'（否则半透明像素被预乘，细线变刻线）");
   check(/cfg\.bake !== false/.test(sm), "烘焙开关必须接到 cfg.bake（默认开、可关）");
   // 队列开跑必须在**纹理装配之后**（不许在加载期抢主线程）。用装配完成点比用
   // rAF 更稳：`requestAnimationFrame(renderLoop)` 在源里出现多次（暂停/恢复路径都有）。
+  const smOrch = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const texStageAt = smOrch.indexOf("mountTexturesStage(");
+  const loopStageAt = smOrch.indexOf("mountLoopStage(");
   const arm = sm.indexOf("bakeQueue.arm()");
-  const assembled = sm.indexOf("await Promise.all(texJobs)");
-  check(arm > 0 && assembled > 0 && arm > assembled, "bakeQueue.arm() 必须在纹理装配完成之后（不许在加载期编码）");
+  const assembled = sm.indexOf("await Promise.all(texJobs");
+  check(
+    arm > 0 && assembled > 0 && texStageAt > 0 && loopStageAt > texStageAt,
+    "bakeQueue.arm() 必须在纹理装配完成之后（不许在加载期编码）",
+  );
   // 未命中必须仍走现状解码路径
   check(/decodeTexImageBitmap\(/.test(sm), "未命中路径必须保留 decodeTexImageBitmap（现状语义）");
   check(/bitmapToPngBlob\(/.test(sm), "未命中路径必须排进后台烘焙");

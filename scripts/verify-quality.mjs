@@ -14,6 +14,7 @@ import { build } from "esbuild";
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -119,10 +120,10 @@ const q = await loadQuality();
 
 // ---------- 2) 接线断言 ----------
 
-const rendererSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+const rendererSrc = readRendererSources();
 const glslSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer-glsl.js"), "utf8");
 const particlesSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/particles.js"), "utf8");
-const mountSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+const mountSrc = readSceneSources({ includeEditorControls: false });
 const mainSrc = fs.readFileSync(join(ROOT, "renderer/src/main.ts"), "utf8");
 const apiMountSrc = fs.readFileSync(join(ROOT, "renderer/src/api/mount.ts"), "utf8");
 const benchSrc = fs.readFileSync(join(ROOT, "editor/ui/render-settings.ts"), "utf8");
@@ -155,13 +156,13 @@ const indexSrc = fs.readFileSync(join(ROOT, "editor/index.html"), "utf8");
     check(!/gl\.bindFramebuffer\(gl\.DRAW_FRAMEBUFFER, null\)\s*\n\s*gl\.blitFramebuffer/.test(fn), "resolve 不得直接 blit 到默认帧缓冲（WebKit INVALID_OPERATION 静默冻结）");
     check(/bindTexture\(gl\.TEXTURE_2D, dst\.tex\)/.test(fn) && /gl\.drawArrays\(gl\.TRIANGLES, 0, 6\)/.test(fn), "resolve 末段把 resolve 纹理全屏合成回画布");
   }
-  check(/if \(aaMode === 'msaa2'\) return 2/.test(rendererSrc) && /if \(aaMode === 'msaa4'\) return 4/.test(rendererSrc), "MSAA 档位 → 2/4 采样（renderer 内联）");
+  check(/(?:aaMode|mode) === 'msaa2'[\s\S]{0,30}return 2/.test(rendererSrc) && /(?:aaMode|mode) === 'msaa4'[\s\S]{0,30}return 4/.test(rendererSrc), "MSAA 档位 → 2/4 采样（renderer 内联）");
   check(/aaMode === 'fxaa'/.test(rendererSrc), "FXAA pass 只在 fxaa 档执行");
   check(/const bloom = effectsEnabled \? bloomPostParams/.test(rendererSrc), "Bloom 受后处理总开关门控");
   check(/effectsEnabled \? \(layer\.effects \|\| \[\]\)\.filter/.test(rendererSrc), "后处理关档效果列表置空（直通既有无效果路径）");
   check(/!effectsEnabled && layer\.isPostProcess/.test(rendererSrc), "后处理关档跳过整屏后期层");
-  check(/ensureMsaaTarget\(width, height\)/.test(rendererSrc), "renderScene 帧首按尺寸/档位重建 MSAA 目标");
-  check(/resolveMsaa\(width, height\)/.test(rendererSrc), "bloom 前 resolve MSAA → 默认帧缓冲");
+  check(/(?:fboSys\.)?ensureMsaaTarget\(width, height\)/.test(rendererSrc), "renderScene 帧首按尺寸/档位重建 MSAA 目标");
+  check(/(?:fboSys\.)?resolveMsaa\(width, height\)/.test(rendererSrc), "bloom 前 resolve MSAA → 默认帧缓冲");
   // FXAA 与 MSAA 互斥：FXAA pass 画到默认帧缓冲（在 resolve 之后），不是 bindFinal
   const fxaaBlock = rendererSrc.slice(rendererSrc.indexOf("aaMode === 'fxaa'"));
   check(/gl\.bindFramebuffer\(gl\.FRAMEBUFFER, null\)/.test(fxaaBlock.slice(0, 1200)), "FXAA pass 输出到默认帧缓冲（resolve 之后的单采样路径）");
@@ -187,7 +188,10 @@ const indexSrc = fs.readFileSync(join(ROOT, "editor/index.html"), "utf8");
   check(/setParticleQualityScale\?\.\(particleQualityScale\(q\.particles\)\)/.test(mountSrc), "scene-mount 应用粒子倍率");
   check(/setParticleDensityTier\?\.\(q\.particles === "off" \? "high" : q\.particles\)/.test(mountSrc), "scene-mount 应用粒子密度档（超大 count 倍率封顶）");
   check(/particles\.js/.test("particles.js") && /MAX_POOL_BY_QUALITY/.test(particlesSrc), "particles 有按质量档的池容量上限");
-  check(/particleQualityOff = q\.particles === "off"/.test(mountSrc), "粒子 off 档走推进/渲染跳过");
+  check(
+    /setParticleQualityOff\(q\.particles === "off"\)/.test(mountSrc) && /if \(particleQualityOff\) return;/.test(mountSrc),
+    "粒子 off 档走推进/渲染跳过",
+  );
   check(/setQualityImpl = applyQuality/.test(mountSrc), "sceneCtl.setQuality 热更已接线");
   // 挂载初值：cfg.quality 仍是唯一来源，只是现在**经过自动降档**再应用
   // （软件渲染预设 / 帧率守门，见 verify-quality-auto）。守卫跟着切口搬家而不是删掉。

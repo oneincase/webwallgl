@@ -64,49 +64,30 @@ export function disabledSandbox(): Record<string, unknown> {
   return d;
 }
 
-/**
- * 登记表去重（热替换专用）：同一挂点（`match` 命中的旧条目）只保留最新一条。
- *
- * 为什么必须去重：`swap` 每次都重跑 `activate`，而 `activate` 会往逐帧求值队列 /
- * 回调广播表里登记。若这里是 `push`，热替换后同一沙箱会出现**两份**条目 ——
- * 同一字段的 update 每帧跑两遍（脚本内部累计的时间/相位双倍推进），
- * `animationEvent` 也会被派发两次。旧代码只有一次装配，所以这个坑只在
- * 换源码时才显形。
- *
- * @returns 是否替换掉了旧条目（true = 本次是热替换，false = 首次登记）
- */
-export function upsertRun<T>(list: T[], match: (item: T) => boolean, entry: T): boolean {
-  let replaced = false;
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (match(list[i])) {
-      list.splice(i, 1);
-      replaced = true;
-    }
-  }
-  list.push(entry);
-  return replaced;
-}
+// 停用态与转发句柄实现
 
 /** 转发句柄：属性读写与调用一律透到最新一代；函数调用每次都重新取，
  *  这样「热替换后旧引用还能调到新实现」不需要任何登记表配合。 */
-export function forwardSandbox(get: () => any): any {
+export function forwardSandbox<T extends object>(get: () => T | null): T {
   return new Proxy(
-    {},
+    {} as T,
     {
       get: (_t, k) => {
         const cur = get();
         if (!cur) return undefined;
-        const v = cur[k as any];
+        const v = Reflect.get(cur, k);
         if (typeof v !== "function") return v;
         return (...args: unknown[]) => {
           const now = get();
-          if (!now || typeof now[k as any] !== "function") return undefined;
-          return now[k as any](...args);
+          if (!now) return undefined;
+          const fn = Reflect.get(now, k);
+          if (typeof fn !== "function") return undefined;
+          return (fn as (...a: unknown[]) => unknown).apply(now, args);
         };
       },
       set: (_t, k, v) => {
         const cur = get();
-        if (cur) cur[k as any] = v;
+        if (cur) Reflect.set(cur, k, v);
         return true;
       },
       has: (_t, k) => {

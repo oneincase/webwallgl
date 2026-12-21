@@ -16,6 +16,7 @@ import { build } from "esbuild";
 import fs from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { readSceneSources } from "./lib/verify-kit.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -314,7 +315,7 @@ function env(dpr, w, h) {
     check(rs.isSmallTexture(2048, 1024) === false, "2048×1024（RGBA 8MB）不算小图");
     check(rs.isSmallTexture(1024, 512) === false, "1024×512 的 DXT/R8（上传 2MB）不算小图 —— 压缩/R8 直传要覆盖到它");
     check(rs.isSmallTexture(0, 0) === true, "尺寸未知 → 当小图处理（保守）");
-    const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const smSrc = readSceneSources({ includeEditorControls: false });
     check(/parsedTex\?\.[\s\S]{0,40}frames\?\.list\?\.length/.test(smSrc) && /noScale = pngSkip/.test(smSrc) && /noScale = rawSkip/.test(smSrc),
       "带帧表的图集必须**绝对**跳过（含 S4 足迹），不能只把倍率设成 1");
   }
@@ -322,7 +323,7 @@ function env(dpr, w, h) {
   }
 
   // 接线断言：scene-mount 必须真的用这套（防「实现了但没接上」）
-  const smSrc = fs.readFileSync(join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   check(/resourceScaleFor\(rt, cfg\)/.test(smSrc), "scene-mount 读基础资源倍率");
   check(/texResScale\(name, resScaleBase, resScaleNormal\)/.test(smSrc), "scene-mount 按白名单取每张贴图倍率");
   check(/decodeMipLevel\(parsedTex, baseLevel\)/.test(smSrc), "scene-mount 用 decodeMipLevel 取 mip 级");
@@ -348,7 +349,7 @@ function env(dpr, w, h) {
   // compressedTexImage2D，GL 按裁后尺寸期望 → INVALID_VALUE → 纹理不完整 → 采样恒黑
   // （用户报「整张壁纸基本全黑」；全库 31 张走压缩直传的壁纸 22 张命中）。
   check(
-    /bw === m\.width && bh === m\.height\s*\?\s*m\.data/.test(smSrc),
+    /bw === c?m\.width && bh === c?m\.height\s*\?\s*c?m\.data/.test(smSrc),
     "压缩直传原样上传必须**宽高两轴**都等于画布（只看宽度会把填充块行一起传 → GL 拒收 → 恒黑）",
   );
   check(
@@ -370,7 +371,7 @@ function env(dpr, w, h) {
     "压缩链每级必须严格 floor÷2（round/ceil4 会造出 272≠270 的断裂金字塔 → 不完整 → 恒黑）",
   );
   check(
-    /if \(bw > m\.width \|\| bh > m\.height\) break;/.test(smSrc),
+    /if \(bw > c?m\.width \|\| bh > c?m\.height\) break;/.test(smSrc),
     "文件画布盖不住某级时必须**截断链**（MAX_LEVEL 收到末级仍完整），而不是放弃压缩或硬传",
   );
   check(

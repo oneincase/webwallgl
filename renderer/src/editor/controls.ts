@@ -1,12 +1,21 @@
-// 编辑器控制面出口（docs/EDITOR-PLAN.md E0）。实现本体在 scene-mount 的渲染循环
-// 闭包里（时钟/帧/相机都只在那里可得），这里只做「公共实例 → 当前装配代」的转发：
+// 编辑器控制面出口（docs/EDITOR-PLAN.md E0）。实现本体在 scene/editor-controls 里
+// 按需安装（基础播放包不含编辑器代码），这里注册工厂并做「公共实例 → 当前装配代」的转发：
 // setRenderDpr / restore / load 会重建装配代，返回的控制面每次调用都取最新那一代。
 import type { EditorControls, SceneInstance } from "../api/types";
 import { runtimeOf } from "../runtime-link";
+import { createSceneEditorFactory } from "../scene/editor-controls";
+import { registerSceneEditorFactory } from "../shell";
+
+const editorFactory = createSceneEditorFactory();
+registerSceneEditorFactory(editorFactory);
 
 export function editorOf(instance: SceneInstance): EditorControls | null {
   const rt = runtimeOf(instance);
-  if (!rt?.sceneCtl?.editor) return null;
+  if (!rt?.sceneCtl) return null;
+  if (!rt.sceneCtl.editor && rt.sceneEditorCtx && rt.attachSceneEditor) {
+    rt.attachSceneEditor(editorFactory.install(rt.sceneEditorCtx));
+  }
+  if (!rt.sceneCtl.editor) return null;
   const cur = (): EditorControls => {
     const ed = rt.sceneCtl?.editor;
     if (!ed) throw new Error("editor controls unavailable: scene not mounted");

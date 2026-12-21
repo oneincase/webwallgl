@@ -25,6 +25,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 /** 仓库根（scripts/lib/ 的上两级） */
 export const ROOT = resolve(here, "..", "..");
 
+/** 测试分层模式：--core 仅跑随仓确定性检查；--corpus 聚焦本机素材库语料检查 */
+export const CORE_MODE = process.argv.includes("--core") || process.env.WWL_TEST_TIER === "core";
+export const CORPUS_MODE = process.argv.includes("--corpus") || process.env.WWL_TEST_TIER === "corpus";
+export const STRICT_CORPUS = process.argv.includes("--strict") || process.env.WWL_STRICT_CORPUS === "1";
+
 /** 壁纸素材库目录：WE_LIBRARY 覆盖，否则 macOS 应用默认路径（仅本地存在，不入库） */
 export const LIB = process.env.WE_LIBRARY
   ? resolve(process.env.WE_LIBRARY)
@@ -70,4 +75,60 @@ export function readProjectJson(itemId) {
   } catch {
     return null;
   }
+}
+
+/** 安全列出目录，不存在/非目录返回 [] */
+export function safeReadDir(dir) {
+  try {
+    return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 判断素材库或特定 item 是否可用于当前检查 */
+export function hasLibrary(root = LIB) {
+  return !CORE_MODE && fs.existsSync(root);
+}
+
+/** 读取场景装配链路源码（scene-mount.ts 及 renderer/src/scene/*.ts 模块汇总） */
+export function readSceneSources({ includeEditorControls = true } = {}) {
+  const parts = [];
+  const mountPath = join(ROOT, "renderer/src/scene-mount.ts");
+  if (fs.existsSync(mountPath)) parts.push(fs.readFileSync(mountPath, "utf8"));
+  const sceneDir = join(ROOT, "renderer/src/scene");
+  for (const name of safeReadDir(sceneDir).sort()) {
+    if (!name.endsWith(".ts") || name.endsWith(".d.ts")) continue;
+    if (!includeEditorControls && name === "editor-controls.ts") continue;
+    parts.push(fs.readFileSync(join(sceneDir, name), "utf8"));
+  }
+  return parts.join("\n");
+}
+
+/** 读取编辑器入口源码（editor/main.ts 及拆分后的 editor/page-*.ts 模块汇总） */
+export function readEditorSources() {
+  const parts = [];
+  const edDir = join(ROOT, "editor");
+  const mainPath = join(edDir, "main.ts");
+  if (fs.existsSync(mainPath)) parts.push(fs.readFileSync(mainPath, "utf8"));
+  for (const name of safeReadDir(edDir).sort()) {
+    if (name.startsWith("page-") && name.endsWith(".ts") && !name.endsWith(".d.ts")) {
+      parts.push(fs.readFileSync(join(edDir, name), "utf8"));
+    }
+  }
+  return parts.join("\n");
+}
+
+/** 打印语料段跳过说明，区分环境缺失与代码回归 */
+export function skipCorpus(scope, reason = "未启用语料模式或本机素材缺失") {
+  console.log(`  - [skipped: corpus] ${scope}（${reason}）`);
+}
+
+/** 读取模块化后的 render/renderer.js 与 render/renderer-*.js 全部源码（供源码结构/接线校验使用）。 */
+export function readRendererSources() {
+  const renderDir = join(ROOT, "renderer/vendor/we-scene/render");
+  const files = safeReadDir(renderDir)
+    .filter((f) => f === "renderer.js" || /^renderer-[a-z0-9-]+\.js$/.test(f))
+    .sort((a, b) => (a === "renderer.js" ? -1 : b === "renderer.js" ? 1 : a.localeCompare(b)));
+  return files.map((f) => fs.readFileSync(join(renderDir, f), "utf8")).join("\n");
 }

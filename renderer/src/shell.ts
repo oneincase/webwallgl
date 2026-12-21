@@ -167,6 +167,8 @@ export type Runtime = {
      * （实现各自复用本路径的 pauseImpl/resumeImpl 或等价通道）。
      */
     setOccluded?(on: boolean): void;
+    /** 当前场景时间（秒）；用于上下文丢失受控重挂恢复 */
+    getTime?(): number;
     /**
      * 编辑器控制面（E0：可控时钟 / 单帧出图 / 拾取 / 活层快照）。实现在
      * scene-mount 渲染循环闭包内；场景装配完成前为空，经 api/editor 的 editorOf 透出。
@@ -277,6 +279,19 @@ export type Runtime = {
   onSceneInfo?: (info: unknown) => void;
   /** pause() 置位；渲染循环 then 里看到它就不再排下一帧 */
   paused?: boolean;
+  /** 上下文丢失前快照的场景时间（秒，用于受控重挂恢复时间位置） */
+  savedSceneTime?: number;
+  /** 挂载启动时间（ms，用于统计 firstFrameMs） */
+  mountStartedAt?: number;
+  /** 首帧完成耗时（ms） */
+  firstFrameMs?: number;
+  /** 最近一帧 GPU 耗时（ms，不支持时 null） */
+  gpuMs?: number | null;
+  /** 上次 renderer.dispose() 后的 glStats().total（用于确认卸载归零） */
+  glResourcesAfterDispose?: number;
+  /** 内部桥接：场景上下文数据，供 @webwallgl/editor 按需挂载 EditorControls（播放包不含编辑器代码） */
+  sceneEditorCtx?: Record<string, any>;
+  attachSceneEditor?: (ext: SceneEditorExtensionHandle) => void;
 
   // ---- 实例私有运行时 ----
   /** 全屏运行时的画布容器（公共 API 实例画在调用方 canvas 上，不用它） */
@@ -352,6 +367,11 @@ export type Runtime = {
   wallpaperDisposers?: Array<() => void>;
   /** cover 窥视的对齐动画 rAF 句柄 */
   peekRaf?: number;
+  /** 网页壁纸跨源控制桥接模式与探针/就绪状态（web.ts 写入） */
+  webBridge?: "post" | "direct";
+  webLiveness?: { probes: number; pongs: number; lastPong: number; warned: boolean };
+  webState?: { loaded: boolean; error: string | null };
+  webCapturePending?: Map<string, { resolve: (dataUrl: string | null) => void; timer: number }>;
   // ---- 非核心类型的能力钩子（库化第 5 步）----
   // scene/video/gif/image/web 是核心能力；canvas 演示动画、降级页是壁纸页
   // （适配层）的职责，经这两个钩子注入。库实例不设置：未知类型安全地不渲染。
@@ -360,6 +380,33 @@ export type Runtime = {
   /** 场景装配失败且调用方没给 onError 时的兜底（壁纸页挂降级页；库实例不需要） */
   fallbackPage?: () => void;
 };
+
+const EDITOR_FACTORY_KEY = Symbol.for("webwallgl.sceneEditorFactory");
+
+export type SceneEditorExtensionHandle = {
+  controls: EditorControls;
+  makeScriptSlot?: (...args: any[]) => any;
+  teardownLayer?: (ids: Set<unknown>, effects: Set<unknown>) => void;
+  onFrameRendered?: (c: HTMLCanvasElement) => void;
+  prepareCaptureSize?: (c: HTMLCanvasElement) => boolean;
+  hasCaptureReq?: () => boolean;
+  renderOnce?: () => Promise<void>;
+  flushWaiters?: () => void;
+  failWaiters?: (err: Error) => void;
+  dispose?: () => void;
+};
+
+export type SceneEditorExtensionFactory = {
+  install(ctx: Record<string, any>): SceneEditorExtensionHandle;
+};
+
+export function registerSceneEditorFactory(factory: SceneEditorExtensionFactory | null) {
+  (globalThis as Record<PropertyKey, unknown>)[EDITOR_FACTORY_KEY] = factory;
+}
+
+export function getSceneEditorFactory(): SceneEditorExtensionFactory | null {
+  return ((globalThis as Record<PropertyKey, unknown>)[EDITOR_FACTORY_KEY] as SceneEditorExtensionFactory | null) ?? null;
+}
 
 /**
  * 当前应生效的宿主音量：setVolume 下发过的精确值优先；从未设置过则按
@@ -533,6 +580,7 @@ export function clear(rt: Runtime) {
   // 释放旧场景渲染器（loseContext → 归还 WebGL 上下文与全部纹理/FBO/program/buffer）
   if (rt.renderer) {
     rt.renderer.dispose?.();
+    rt.glResourcesAfterDispose = rt.renderer.glStats?.()?.total ?? 0;
     rt.renderer = undefined;
   }
   // 暂停并移除场景内视频纹理元素（避免后台继续解码占用内存）
@@ -666,13 +714,31 @@ export function resetFrameMeter(rt: Runtime) {
  * 即恢复）；`throttled` = 遮挡降帧中（帧率上限被压低）。宿主看门狗靠这两个
  * 字段把「主动降载」与「故障停帧」区分开（评估报告 R6）。
  */
-export function frameStats(rt: Runtime): { fps: number; running: boolean; idle: boolean; occluded?: boolean; throttled?: boolean } {
+export function frameStats(rt: Runtime): {
+  fps: number;
+  running: boolean;
+  idle: boolean;
+  occluded?: boolean;
+  throttled?: boolean;
+  firstFrameMs?: number;
+  gpuMs?: number | null;
+  glResources?: number;
+} {
   const occ = rt.occlusion;
   const throttled = !!occ && occ.band !== "run";
+  const diagExtra = {
+    ...(rt.firstFrameMs !== undefined ? { firstFrameMs: rt.firstFrameMs } : {}),
+    ...(rt.gpuMs !== undefined ? { gpuMs: rt.gpuMs } : {}),
+    glResources: rt.renderer?.glStats?.()?.total ?? rt.glResourcesAfterDispose ?? 0,
+  };
   // 遮挡暂停优先上报：循环确实停着（running=false），但 occluded=true 表明
   // 这是主动降载而非故障 —— 宿主看门狗据此免报假警。
-  if (occ && occ.band === "pause") return { fps: 0, running: false, idle: false, occluded: true, throttled: false };
-  if (!rt.frameMeter.last || rt.paused) return { fps: 0, running: false, idle: false, occluded: false, throttled };
+  if (occ && occ.band === "pause") {
+    return { fps: 0, running: false, idle: false, occluded: true, throttled: false, ...diagExtra };
+  }
+  if (!rt.frameMeter.last || rt.paused) {
+    return { fps: 0, running: false, idle: false, occluded: false, throttled, ...diagExtra };
+  }
   const now = performance.now();
   // 静止位带心跳：按需渲染期间循环每帧刷新它，所以「活着但不出帧」是有时效的。
   // 循环一旦死掉（渲染出错熔断 / 释放），心跳过期，这里自动落回「没在跑」——
@@ -680,9 +746,9 @@ export function frameStats(rt: Runtime): { fps: number; running: boolean; idle: 
   const idle = !!rt.renderIdleAt && now - rt.renderIdleAt < Math.max(FPS_WINDOW_MS, 400);
   if (now - rt.frameMeter.last > Math.max(FPS_WINDOW_MS, 400)) {
     // 静止待命期间本就没有帧提交，不能因此判成没在跑；fps 如实为 0
-    return { fps: 0, running: idle, idle, occluded: false, throttled };
+    return { fps: 0, running: idle, idle, occluded: false, throttled, ...diagExtra };
   }
-  return { fps: rt.frameMeter.fps, running: true, idle, occluded: false, throttled };
+  return { fps: rt.frameMeter.fps, running: true, idle, occluded: false, throttled, ...diagExtra };
 }
 
 // ---- 遮挡感知降载（V5）：推送管线（setOcclusion 的实现层，api/mount 转发到这里）----
@@ -1045,7 +1111,7 @@ const SCENE_DEBUG_GLOBALS = [
   // [we-scene patch] 2026-10 补漏：这 6 个同样往 window 写（实测逐点核对过），
   // 原先不在表里 ⇒ 卸载后它们把场景图/沙箱/资源列表钉在宿主页上，
   // 要等下一次同类壁纸挂载才被覆盖。
-  "__shared", "__effectScripts", "__memStats",
+  "__shared", "__effectScripts", "__memStats", "__scriptHostStats",
   "__animEventsFired", "__animEventLog", "__localAssets",
 ] as const;
 

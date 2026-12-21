@@ -154,6 +154,14 @@ console.log('\n[6] 调用点逐处声明级别（级别由发送端声明，而�
     'renderer/src/api/mount.ts',
     'renderer/src/media.ts',
     'renderer/src/scene-mount.ts',
+    'renderer/src/scene/assets.ts',
+    'renderer/src/scene/audio.ts',
+    'renderer/src/scene/textures.ts',
+    'renderer/src/scene/particles.ts',
+    'renderer/src/scene/puppets.ts',
+    'renderer/src/scene/scripts.ts',
+    'renderer/src/scene/loop.ts',
+    'renderer/src/scene/editor-controls.ts',
     'renderer/src/web.ts',
     'renderer/src/shell.ts',
   ]
@@ -203,13 +211,13 @@ console.log('\n[8] issue #13 点名的调用点，声明值就是它表格里想
     const got = declared(rel, needle)
     check(got === level, `「${needle.slice(0, 26)}…」声明为 ${level}（实得 ${got ?? '（找不到）'}）`)
   }
-  want('renderer/src/scene-mount.ts', 'object script', '"warn"')
-  want('renderer/src/scene-mount.ts', '后台补烘完成', 'bakeStats.failed > 0 ? "warn" : "info"')
+  want('renderer/src/scene/scripts.ts', 'object script', '"warn"')
+  want('renderer/src/scene/assets.ts', '后台补烘完成', 'bakeStats.failed > 0 ? "warn" : "info"')
   want('renderer/src/web.ts', 'shim 注入失败', '"warn"')
   want('renderer/src/web.ts', '系统音频不可用', '"warn"')
-  want('renderer/src/scene-mount.ts', 'renderLoop 异常', '"error"')
+  want('renderer/src/scene/loop.ts', 'renderLoop 异常', '"error"')
   want('renderer/src/media.ts', 'WEBGL2_UNAVAILABLE', 'embedded ? "error" : "warn"')
-  want('renderer/src/scene-mount.ts', '文字被画布裁切', '"warn"')
+  want('renderer/src/scene/puppets.ts', '文字被画布裁切', '"warn"')
 }
 
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过')

@@ -20,6 +20,7 @@ import { linkRuntime } from "../runtime-link";
 import type { WallpaperConfig, WallpaperFit } from "../types";
 import { normalizeQuality, normalizeVideoTexScale } from "../quality";
 import { normalizeOcclusionConfig, occlusionFpsCap } from "../occlusion";
+import { allowRecover, isContextLostError } from "../recover";
 import type { QualityOptions, ResolvedQuality } from "./types";
 import { captureCanvasDataUrl, captureWebFrame, weShimCall, weShimSend } from "../web";
 import { sniffMediaType, workshopIdFromSourceKey } from "./source";
@@ -114,7 +115,19 @@ async function resolveMountConfig(
     autoQuality: o.autoQuality,
     // 渐显开关同样必须穿过白名单（#20 的同类坑：漏了 mountScene 就永远收不到）。
     fadeIn: o.fadeIn,
-    scripts: o.scripts !== false,
+    // 3.5.0 M2 安全默认值：公共入口默认关闭 SceneScript，仅在显式 scriptTrust（或兼容 scripts: true）时开启
+    scriptTrust:
+      o.scriptTrust === "off" || o.scriptTrust === "isolated" || o.scriptTrust === "trusted"
+        ? o.scriptTrust
+        : o.scripts === true
+          ? "trusted"
+          : "off",
+    scriptTimeoutMs: o.scriptTimeoutMs,
+    maxScriptErrors: o.maxScriptErrors,
+    scripts:
+      o.scriptTrust === "off" || o.scriptTrust === "isolated" || o.scriptTrust === "trusted"
+        ? o.scriptTrust !== "off"
+        : o.scripts === true,
     // [issue #21] 网页壁纸沙箱档位也必须原样透传：此前白名单重建漏了它，
     // web.ts 读到的 cfg.webSandbox 恒 undefined → 内层 iframe 永远只剩
     // allow-scripts（Origin: null），显式 legacy 的同源素材一律 401。
@@ -272,6 +285,11 @@ export function createScene(
    * 没人关心，而新的一代自带自己的 Promise；调用方想确定收尾就 await 每一次 load。
    */
   let settlePending: (() => void) | null = null;
+  const recoverStamps: number[] = [];
+  let recoverNonce = 0;
+  let recoveringSeq: number | null = null;
+  let recoverLostCanvas: HTMLCanvasElement | null = null;
+  let cancelRecoveryWait: ((err?: Error) => void) | null = null;
 
   const emitError = (err: Error) => {
     for (const fn of events.error) {
@@ -300,7 +318,41 @@ export function createScene(
         }
       }
     };
+    if (o.scripts === true && o.scriptTrust === undefined) {
+      rt.onDiagnostic?.(
+        "[security] MountOptions.scripts=true is deprecated and resolves to scriptTrust='trusted' (unsandboxed host JS); migrate to scriptTrust='isolated' or 'off'.",
+        "warn",
+      );
+    }
     rt.onError = (err) => {
+      if (
+        isContextLostError(err) &&
+        currentOptions.autoRecover !== false &&
+        !destroyed &&
+        rt.cfg?.type !== "web" &&
+        rt.cfg?.type !== "video" &&
+        !(el instanceof HTMLCanvasElement)
+      ) {
+        if (recoveringSeq !== null && rt.canvas === recoverLostCanvas) {
+          return;
+        }
+        if (recoveringSeq !== null && rt.canvas !== recoverLostCanvas) {
+          cancelRecoveryWait?.(err);
+          return;
+        }
+        if (recoveringSeq === null) {
+          if (allowRecover(recoverStamps, Date.now())) {
+            void recoverFromContextLoss();
+            return;
+          }
+          reportDiag(
+            rt,
+            rt.cfg,
+            "WebGL context recovery rate limit exceeded (max 3/60s); stopped auto-recovery",
+            "error",
+          );
+        }
+      }
       try {
         o.onError?.(err);
       } catch {
@@ -474,6 +526,118 @@ export function createScene(
     mountWallpaper(rt, rt.cfg);
   };
 
+  /**
+   * 受控单次重挂（3.5.0 M3）：限频（60s 最多 3 次）与并发互斥下恢复上下文，
+   * 并在新首帧就绪后按快照恢复 fit / quality / videoTexScale / properties / time / volume / media / paused。
+   */
+  const recoverFromContextLoss = async () => {
+    if (destroyed || recoveringSeq !== null || el instanceof HTMLCanvasElement) return;
+    const seq = ++recoverNonce;
+    recoveringSeq = seq;
+    recoverLostCanvas = rt.canvas ?? null;
+    const targetGen = gen;
+
+    const savedFit = rt.cfg.fit;
+    const savedQuality = currentOptions.quality
+      ? { ...currentOptions.quality }
+      : rt.cfg.quality
+        ? { ...rt.cfg.quality }
+        : undefined;
+    const savedScale = normalizeVideoTexScale(currentOptions.videoTexScale ?? rt.cfg.videoTexScale);
+    const savedProps = { ...(currentOptions.properties ?? {}), ...(rt.liveUserProps ?? {}) } as Record<string, PropertyValue>;
+    const savedTime = Number.isFinite(rt.savedSceneTime)
+      ? Math.max(0, Number(rt.savedSceneTime))
+      : Math.max(0, rt.sceneCtl?.getTime?.() ?? 0);
+    const savedPaused = rt.paused === true;
+    const savedVolume = rt.userVolume;
+    const savedMuted = rt.cfg.muted;
+    const savedMedia = rt.mediaSource;
+    const savedMediaDisabled = rt.mediaDisabled;
+    const savedMediaHostCtl = rt.mediaHostCtl;
+    const savedAudioBridge = rt.audioBridge;
+    const savedAudioDisabled = rt.audioDisabled;
+
+    rt.savedSceneTime = undefined;
+    rt.paused = false;
+    rt.cfg = {
+      ...rt.cfg,
+      initialTime: savedTime,
+      fit: savedFit,
+      quality: savedQuality,
+      videoTexScale: savedScale,
+      muted: savedMuted,
+    };
+    reportDiag(
+      rt,
+      rt.cfg,
+      `WebGL context lost: starting controlled recovery (time=${savedTime.toFixed(2)}s, paused=${savedPaused})`,
+      "warn",
+    );
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finish = (err?: Error) => {
+          if (done) return;
+          done = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          cancelRecoveryWait = null;
+          if (err) reject(err);
+          else resolve();
+        };
+        cancelRecoveryWait = (err?: Error) => finish(err);
+
+        const prevFirst = rt.onFirstFrame;
+        rt.onFirstFrame = () => {
+          rt.onFirstFrame = undefined;
+          prevFirst?.();
+          if (destroyed || gen !== targetGen) {
+            finish();
+            return;
+          }
+          rt.cfg.initialTime = undefined;
+          if (Object.keys(savedProps).length) instance.setProperties(savedProps);
+          if (savedQuality) instance.setQuality(savedQuality);
+          if (savedScale > 0) instance.setVideoTexScale(savedScale);
+          if (typeof savedVolume === "number") instance.setVolume(savedVolume);
+          if (savedMedia !== undefined) rt.mediaSource = savedMedia;
+          rt.mediaDisabled = savedMediaDisabled;
+          if (savedMediaHostCtl !== undefined) rt.mediaHostCtl = savedMediaHostCtl;
+          if (savedAudioBridge !== undefined) rt.audioBridge = savedAudioBridge;
+          rt.audioDisabled = savedAudioDisabled;
+          if (savedPaused) instance.pause();
+          reportDiag(rt, rt.cfg, `WebGL context recovered cleanly (time=${savedTime.toFixed(2)}s)`, "info");
+          finish();
+        };
+
+        timer = setTimeout(() => {
+          finish(new Error("WebGL context recovery timed out"));
+        }, 15000);
+
+        remountCurrent();
+      });
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      if (!destroyed && gen === targetGen) {
+        try {
+          currentOptions.onError?.(err);
+        } catch { /* ignore */ }
+        emitError(err);
+      }
+    } finally {
+      cancelRecoveryWait = null;
+      rt.cfg.initialTime = undefined;
+      if (recoveringSeq === seq) {
+        recoveringSeq = null;
+        recoverLostCanvas = null;
+      }
+    }
+  };
+
   const instance: SceneInstance = {
     get canvas() {
       return boundEl as HTMLCanvasElement;
@@ -622,6 +786,7 @@ export function createScene(
     },
 
     setProperties(props: Record<string, PropertyValue>) {
+      rt.liveUserProps = { ...(rt.liveUserProps ?? {}), ...props };
       const wire: Record<string, { value: unknown }> = {};
       for (const [k, v] of Object.entries(props)) wire[k] = { value: v };
       rt.sceneCtl?.applyUserProperties(wire);
@@ -720,6 +885,9 @@ export function createScene(
         throw new Error("实例已销毁：实例是终态，load 不会复活它（请重新 mount()）");
       }
       const g = beginGen();
+      cancelRecoveryWait?.();
+      recoveringSeq = null;
+      recoverLostCanvas = null;
       currentOptions = { ...currentOptions, source };
       wireOptions(currentOptions);
       const cfg = await resolveMountConfig(boundEl, currentOptions);
@@ -738,6 +906,9 @@ export function createScene(
       rt.cfg = cfg;
       rt.paused = false;
       rt.info = undefined;
+      rt.firstFrameMs = undefined;
+      rt.gpuMs = undefined;
+      rt.mountStartedAt = performance.now();
       resetCoverAlign(rt);
       if (currentOptions.properties) {
         rt.liveUserProps = { ...currentOptions.properties };
@@ -783,10 +954,17 @@ export function createScene(
       // destroyRuntime 与 gen++ 之间的窗口里继续往下走（复活）。
       destroyed = true;
       gen++;
+      cancelRecoveryWait?.();
+      recoveringSeq = null;
+      recoverLostCanvas = null;
       const pending = settlePending;
       settlePending = null;
       pending?.(); // 挂起中的 mount()/load() 明确 reject，不留悬空 Promise
       destroyRuntime(rt);
+      releaseOwnCanvas(rt.cfg, el);
+      if (!(el instanceof HTMLCanvasElement)) {
+        for (const c of el.querySelectorAll(":scope > canvas[data-webwallgl]")) c.remove();
+      }
       if (opts?.releasePkgCache) {
         dropPkgCache(rt.cfg.source?.key ?? currentOptions.source?.key);
       }
@@ -840,14 +1018,11 @@ export function createScene(
       boundEl = cfg.canvas;
     }
     rt.cfg = cfg;
-    // autoplay:false 不能在装配前就置 paused —— scene/media 的 kickLoop 会直接
-    // 掉头返回，渲染循环一帧都不跑，唯一触发 onFirstFrame 的地方永远到不了，
-    // 于是 mount() 的 Promise 既不 resolve 也不 reject，**永久挂起**
-    // （web 路径不受影响：它在 iframe load 时无条件触发首帧）。
-    // 正解是照常装配、出完首帧再暂停：调用方拿到的是"已就绪但静止在第一帧"，
-    // 这也正是 autoplay:false 的语义。
     rt.paused = false;
     rt.info = undefined;
+    rt.firstFrameMs = undefined;
+    rt.gpuMs = undefined;
+    rt.mountStartedAt = performance.now();
     resetCoverAlign(rt);
     if (o.properties && Object.keys(o.properties).length) {
       rt.liveUserProps = { ...o.properties };

@@ -28,16 +28,8 @@ import {
  * WebProcess 直接崩溃（整页白屏，JS 层无从防御）。逐条兜底不如整体绕开：
  * 该平台一律回退 A/B <video>（GStreamer 管线直出，久经考验）。
  */
-function isWebKitGtk(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent;
-  return /Linux/.test(ua) && /AppleWebKit/.test(ua) && !/Chrome|Chromium|Edg\//.test(ua);
-}
-
-export function supportsWebCodecsVideo(): boolean {
-  if (isWebKitGtk()) return false;
-  return typeof VideoDecoder === "function" && typeof VideoFrame === "function";
-}
+import { supportsWebCodecsVideo } from "./webcodecs-support";
+export { supportsWebCodecsVideo };
 
 export type WebCodecsVideoOpts = {
   src: string;

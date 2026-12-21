@@ -19,11 +19,13 @@
 //
 // capture 无需改动：本路径保留 preserveDrawingBuffer:true（实测它对 CPU 无影响，
 // 见提交记录），画布在静止期间也不被 clear，所以 toDataURL 仍拿到最后一帧。
-import { clear, effectiveDpr, fitObjectFit, FrameGate, markFrame, normalizeFit, occlPaused, occlusionCfgOf, reapplyVolume, reportDiag, syncCanvasSize, type Runtime } from "./shell";
+import { clear, effectiveDpr, fitObjectFit, FrameGate, markFrame, normalizeFit, occlPaused, occlusionCfgOf, reapplyVolume, reportDiag, resetFrameMeter, syncCanvasSize, type Runtime } from "./shell";
 import { classifyDiag } from "./diag-level";
 import { occlusionFpsCap } from "./occlusion";
+import { isContextLostError } from "./recover";
 import { createLoopingVideo } from "./video-loop";
-import { mountWebCodecsVideo, supportsWebCodecsVideo } from "./video-webcodecs";
+import { supportsWebCodecsVideo } from "./webcodecs-support";
+import type { WebCodecsVideoPlayer } from "./video-webcodecs";
 import type { WallpaperConfig } from "./types";
 import { rnd } from "./vendor";
 
@@ -73,12 +75,27 @@ export function buildMediaScene(width: number, height: number, textureName: stri
  * ImageDecoder 解 GIF 帧（`<img>`/`texImage2D` 只会拿到首帧）。
  * 全帧位图常驻内存；失败则回退静态首帧。
  */
+type ImageDecoderLike = {
+  tracks: { ready: Promise<void>; selectedTrack: { frameCount: number } | null };
+  completed: Promise<void>;
+  decode: (o: { frameIndex: number }) => Promise<{ image: VideoFrame }>;
+  close?: () => void;
+};
+
+type MediaWindow = Window & {
+  ImageDecoder?: new (init: { data: ArrayBuffer; type: string }) => ImageDecoderLike;
+  AudioContext?: typeof AudioContext;
+  webkitAudioContext?: typeof AudioContext;
+};
+
 export async function decodeGifFrames(
   src: string,
 ): Promise<{ width: number; height: number; frames: { bitmap: ImageBitmap; durationMs: number }[] } | null> {
   const resp = await fetch(src);
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const dec = new (window as any).ImageDecoder({
+  const Ctor = (window as MediaWindow).ImageDecoder;
+  if (!Ctor) return null;
+  const dec = new Ctor({
     data: await resp.arrayBuffer(),
     type: "image/gif",
   });
@@ -123,7 +140,7 @@ export async function decodeGifFrames(
 function attachVideoSpectrum(rt: Runtime, cfg: WallpaperConfig, v: HTMLVideoElement) {
   if (rt.audioBridge) return; // 宿主已注入，不接管
   const AC: typeof AudioContext | undefined =
-    (window as any).AudioContext || (window as any).webkitAudioContext;
+    (window as MediaWindow).AudioContext || (window as MediaWindow).webkitAudioContext;
   if (!AC) return;
   let ctx: AudioContext;
   let analyser: AnalyserNode;
@@ -204,7 +221,7 @@ function attachPairSpectrum(
 ): ((active: HTMLVideoElement) => void) | undefined {
   if (rt.audioBridge) return undefined; // 宿主已注入，不接管
   const AC: typeof AudioContext | undefined =
-    (window as any).AudioContext || (window as any).webkitAudioContext;
+    (window as MediaWindow).AudioContext || (window as MediaWindow).webkitAudioContext;
   if (!AC) return undefined;
   let ctx: AudioContext;
   const nodes = new Map<HTMLVideoElement, AnalyserNode>();
@@ -363,6 +380,7 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
   };
   let pauseImpl: (() => void) | undefined;
   let resumeImpl: (() => void) | undefined;
+  let getTimeImpl: (() => number) | undefined;
   /** 遮挡暂停实现（装配后赋值；与 scene 路径同三种交织语义） */
   let setOccludedImpl: ((on: boolean) => void) | undefined;
   let videoWasPlaying = false;
@@ -400,6 +418,9 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
     applyUserProperties() {
       /* 媒体壁纸没有效果链用户属性 */
     },
+    getTime() {
+      return getTimeImpl?.() ?? 0;
+    },
   };
 
   const fail = (why: string) => {
@@ -428,7 +449,7 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
       {
         // GIF 优先走 ImageDecoder 逐帧解码（见下），失败或非 GIF 才用 <img> 位图。
         let decoded = false;
-        if (isGif && typeof (window as any).ImageDecoder === "function") {
+        if (isGif && typeof (window as MediaWindow).ImageDecoder === "function") {
           try {
             const gifFrames = await decodeGifFrames(cfg.src!);
             if (gifFrames && gifFrames.frames.length > 1) {
@@ -511,9 +532,65 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
 
       if (disposed) return;
       const scene = buildMediaScene(mediaW, mediaH, TEX);
+      const timeOffset = Number.isFinite(cfg.initialTime) ? Math.max(0, Number(cfg.initialTime)) : 0;
       const start = performance.now();
       let pauseAccum = 0;
       let pauseStarted = 0;
+      const pausedTotal = (now: number) => pauseAccum + (pauseStarted ? now - pauseStarted : 0);
+      const currentTime = () => Math.max(0, timeOffset + (performance.now() - start - pausedTotal(performance.now())) / 1000);
+      getTimeImpl = currentTime;
+
+      const handleMediaContextLost = () => {
+        if (disposed) return;
+        const err = new Error("WebGL 上下文丢失：画面已冻结且不再更新，需要重挂载");
+        err.name = "ContextLostError";
+        try {
+          rt.savedSceneTime = currentTime();
+        } catch { /* 忽略 */ }
+        if (rt.raf !== undefined) {
+          cancelAnimationFrame(rt.raf);
+          rt.raf = undefined;
+        }
+        resetFrameMeter(rt);
+        reportDiag(rt, cfg, `上下文丢失：渲染已停止更新（引擎不重建 GL 资源）`, "error");
+        disposed = true;
+        const cleanup = rt.sceneCleanup;
+        rt.sceneCleanup = undefined;
+        try {
+          cleanup?.();
+        } catch { /* 清理不阻断错误上抛 */ }
+        if (rt.renderer) {
+          try {
+            rt.renderer.dispose?.();
+            rt.glResourcesAfterDispose = rt.renderer.glStats?.()?.total ?? 0;
+          } catch { /* 忽略 */ }
+          rt.renderer = undefined;
+        }
+        if (rt.onError) rt.onError(err);
+        else rt.fallbackPage?.();
+      };
+
+      const onMediaContextLost = () => {
+        setTimeout(() => {
+          if (!disposed && renderer.contextLost?.()) handleMediaContextLost();
+        }, 0);
+      };
+      c.addEventListener("webglcontextlost", onMediaContextLost, { once: true });
+      {
+        const prevTexCleanup = rt.sceneCleanup;
+        rt.sceneCleanup = () => {
+          c.removeEventListener("webglcontextlost", onMediaContextLost);
+          for (const t of textures.values()) {
+            if (t?.glTex) {
+              try {
+                renderer.gl.deleteTexture(t.glTex);
+              } catch { /* 上下文已丢 */ }
+            }
+          }
+          textures.clear();
+          prevTexCleanup?.();
+        };
+      }
       // 帧率上限门：相位累加调度（见 shell.ts FrameGate），替代会误丢整帧的死重闸门
       const frameGate = new FrameGate(rt.cfg.sceneFps || 60);
       let gateFps = rt.cfg.sceneFps || 60;
@@ -527,9 +604,13 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
       let lastCanvasW = c.width;
       let lastCanvasH = c.height;
       // A/B 钩子：__noMediaIdle=true 关掉按需渲染跑基线（对照跑法见提交说明）
-      const mediaIdleOff = (globalThis as any).__noMediaIdle === true;
+      const mediaIdleOff = (globalThis as { __noMediaIdle?: boolean }).__noMediaIdle === true;
       const renderLoop = (now: number) => {
         if (disposed || rt.paused || occlPaused(rt)) return;
+        if (renderer.contextLost?.()) {
+          handleMediaContextLost();
+          return;
+        }
         // 静止心跳按 **rAF 节奏**刷新，不按出帧节奏：帧率门会把大部分 rAF 拦在
         // shouldRender 之外，只在放行的帧上刷新的话，心跳会随 sceneFps 上限一起变慢
         // ——sceneFps 调到 1~2 时心跳就超时，静止待命被误报成「没在跑」。
@@ -584,28 +665,32 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
           lastPeekY = peek.y;
           lastCanvasW = c.width;
           lastCanvasH = c.height;
+          if (renderer.contextLost?.()) {
+            handleMediaContextLost();
+            return;
+          }
           void renderer
             .render(
               scene,
               textures,
               c.width,
               c.height,
-              (now - start - pauseAccum) / 1000,
+              timeOffset + (now - start - pauseAccum) / 1000,
               fit,
               peek.x,
               peek.y,
             )
             .then(() => {
               renderedOnce = true;
-              // [we-scene patch] 与 scene-mount 同款：本代已拆就不再触发首帧回调，
-              // 免得旧代在飞的帧把新代的 mount() 提前 resolve（paused 不在此列，
-              // 那只是「本代停着」，首帧仍要落地）。
               if (disposed) return;
-              // 库化桥接：首帧**画完之后**才 resolve mount()（一次性）。
-              // 放在 render() 之前会早一帧落地，调用方拿到实例时画布还是空的；
-              // autoplay:false 紧接着 pause()，画面就永远停在一片 clearcolor。
-              // 也要排在 disposed/paused 早退之前，否则同样漏掉。
+              if (renderer.contextLost?.()) {
+                handleMediaContextLost();
+                return;
+              }
               if (rt.onFirstFrame) {
+                if (rt.firstFrameMs === undefined && rt.mountStartedAt !== undefined) {
+                  rt.firstFrameMs = Math.round((performance.now() - rt.mountStartedAt) * 10) / 10;
+                }
                 const first = rt.onFirstFrame;
                 rt.onFirstFrame = undefined;
                 try {
@@ -615,7 +700,13 @@ export function mountMedia(rt: Runtime, cfg: WallpaperConfig) {
               if (disposed || rt.paused || occlPaused(rt)) return;
               rt.raf = requestAnimationFrame(renderLoop);
             })
-            .catch((e: Error) => fail(String(e.message || e).slice(0, 200)));
+            .catch((e: Error) => {
+              if (renderer.contextLost?.() || isContextLostError(e)) {
+                handleMediaContextLost();
+                return;
+              }
+              fail(String(e.message || e).slice(0, 200));
+            });
         } else if (!rt.paused && !occlPaused(rt)) {
           rt.raf = requestAnimationFrame(renderLoop);
         }
@@ -896,10 +987,7 @@ export function mountVideoDom(rt: Runtime, cfg: WallpaperConfig) {
   // 有声（需要音轨）、不循环、WebCodecs 不可用或初始化/解码失败时回退 A/B。
   if (wantLoop && muted && supportsWebCodecsVideo()) {
     let pathActive = true;
-    let player: ReturnType<typeof mountWebCodecsVideo> | null = null;
-    /** 销毁 WebCodecs 实例并回退 A/B 路径（rt 已 clear 时静默作废）。
-     *  allowReturn=false（解码/初始化失败）时禁止再切回 WebCodecs，
-     *  否则音量每次归 0 都会重挂一次再失败，画面反复闪 */
+    let player: WebCodecsVideoPlayer | null = null;
     const fallbackToAb = (why: string, allowReturn = true) => {
       if (!pathActive) return;
       pathActive = false;
@@ -907,67 +995,59 @@ export function mountVideoDom(rt: Runtime, cfg: WallpaperConfig) {
       player = null;
       reportDiag(rt, cfg, `media video: ${why}，回退 A/B <video>`, "warn");
       mountAbPair();
-      // [遮挡审计 P1 修复] 下面（mountWebCodecsVideo 之后）会把 rt.sceneCtl 换成
-      // 「只认闭包 player」的 WebCodecs 实现；player 已在上面销毁 → 它的
-      // pause/resume/setOccluded 全成 no-op。而宿主的包装器正是靠
-      //「rt.sceneCtl?.setOccluded 是否存在」决定要不要自己接管 A/B 对
-      //（main.ts / api/mount.ts 的 `if (rt.sceneCtl?.setOccluded) return;`），
-      // 于是遮挡暂停与用户 pause() 双双静默失效 —— 现象是窗口被完全遮住后
-      // A/B 对继续解码、**继续出声**。开声音的视频壁纸走的正是这条路：
-      // setVolume(>0) → fallbackToAb。
-      // A/B 路径的不变量是「没有 sceneCtl」：直接走 mountAbPair 的那条分支
-      // （wantLoop && muted && supportsWebCodecsVideo 为假）本来就不设它，
-      // 宿主包装器里那套 rt.videoPairs 停启逻辑正是为这个状态写的。
-      // 这里恢复不变量，而不是再手写一份 ctl（避免第二份实现漂移）。
       rt.sceneCtl = undefined;
       if (!allowReturn) rt.webcodecsPreferred = false;
     };
-    player = mountWebCodecsVideo({
-      src: cfg.src,
-      container,
-      cssText: css,
-      fit: () => normalizeFit(rt.cfg.fit),
-      // fps 按当前遮挡档收敛（V5）：本路径逐帧调度有能力降帧，此前漏接（DOM
-      // <video> 直显才真只能 pause）。pause 档映射回 base —— 整页暂停归
-      // player.pause() 管，cap=0 会被调度器当「不限帧」。
-      fps: () => occlusionFpsCap(
-        rt.occlusion?.band === "pause" ? undefined : rt.occlusion?.band,
-        occlusionCfgOf(rt),
-        rt.cfg.sceneFps || 60,
-      ),
-      paused: () => !!rt.paused,
-      renderDpr: cfg.renderDpr,
-      onFirstFrame: signalFirstFrame,
-      onFrame: () => markFrame(rt, performance.now()),
-      onDiag: (m) => reportDiag(rt, cfg, `media video(webcodecs): ${m}`, classifyDiag(m)),
-      onFatal: (why) => fallbackToAb(`WebCodecs 路径失败（${why}）`, false),
-    });
-    // 暂停/恢复走 sceneCtl（与场景路径同一套钩子，mount.ts 统一调用）
+    const cleanupWebcodecs = () => {
+      pathActive = false;
+      player?.destroy();
+      player = null;
+    };
+    (rt.wallpaperDisposers ??= []).push(cleanupWebcodecs);
     rt.sceneCtl = {
       pause: () => player?.pause(),
       resume: () => player?.resume(),
-      // 遮挡暂停（V5）：player.pause 幂等；解除时用户暂停仍生效就不恢复
       setOccluded: (on: boolean) => {
         if (on) player?.pause();
         else if (!rt.paused) player?.resume();
       },
       applyUserProperties() {},
     };
-    // 取消静音需要音轨（本路径整体忽略音轨）：回退 A/B 让声音回来。
-    // mount.ts 的 setVolume 先更新 rt.cfg.muted 再调这里，回退挂载读到 false
     rt.sceneAudio = {
       setVolume: (v) => {
         if (v > 0) fallbackToAb("取消静音（需要音轨）");
       },
       audios: [],
     };
-    (rt.wallpaperDisposers ??= []).push(() => {
-      pathActive = false;
-      player?.destroy();
-      player = null;
-    });
-    rt.canvas = player.canvas;
-    reportDiag(rt, cfg, "media video → WebCodecs 逐帧调度（静音循环）", "info");
+    void import("./video-webcodecs")
+      .then(({ mountWebCodecsVideo }) => {
+        if (!pathActive) return;
+        player = mountWebCodecsVideo({
+          src: cfg.src!,
+          container,
+          cssText: css,
+          fit: () => normalizeFit(rt.cfg.fit),
+          fps: () => occlusionFpsCap(
+            rt.occlusion?.band === "pause" ? undefined : rt.occlusion?.band,
+            occlusionCfgOf(rt),
+            rt.cfg.sceneFps || 60,
+          ),
+          paused: () => !!rt.paused,
+          renderDpr: cfg.renderDpr,
+          onFirstFrame: signalFirstFrame,
+          onFrame: () => markFrame(rt, performance.now()),
+          onDiag: (m) => reportDiag(rt, cfg, `media video(webcodecs): ${m}`, classifyDiag(m)),
+          onFatal: (why) => fallbackToAb(`WebCodecs 路径失败（${why}）`, false),
+        });
+        if (!pathActive) {
+          player.destroy();
+          player = null;
+          return;
+        }
+        rt.canvas = player.canvas;
+        reportDiag(rt, cfg, "media video → WebCodecs 逐帧调度（静音循环）", "info");
+      })
+      .catch((e) => fallbackToAb(`WebCodecs 模块加载失败（${String(e?.message || e)}）`, false));
     return;
   }
 

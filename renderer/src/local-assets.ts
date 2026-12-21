@@ -104,7 +104,7 @@ function queryMode(): LocalAssetsMode {
   if (la === "all") return "all";
   if (la === "fonts" || q.get("fonts") === "1" || q.get("fonts") === "true") return "fonts";
   if (la === "1" || la === "on" || la === "true") return "lazy";
-  const dev = typeof import.meta !== "undefined" && (import.meta as any).env?.DEV;
+  const dev = typeof import.meta !== "undefined" && (import.meta as { env?: { DEV?: boolean } }).env?.DEV;
   return dev ? "lazy" : "off";
 }
 
@@ -171,10 +171,20 @@ async function loadMaterialNames(): Promise<boolean> {
   }
 }
 
+type DecodedMip = {
+  width: number;
+  height: number;
+  rgba?: Uint8Array;
+  png?: Uint8Array;
+  image?: Uint8Array;
+  fif?: number;
+};
+
 /** 把 .tex 的 mip 解成 RGBA。内嵌 PNG/JPEG（Mirage 素材几乎全是这种）走位图解码。 */
-async function mipToRgba(m: any): Promise<Pixel | null> {
-  if (m && m.rgba) return { width: m.width, height: m.height, rgba: m.rgba };
-  const blobData: Uint8Array | undefined = m && (m.png || m.image);
+async function mipToRgba(m: DecodedMip | undefined): Promise<Pixel | null> {
+  if (!m) return null;
+  if (m.rgba) return { width: m.width, height: m.height, rgba: m.rgba };
+  const blobData: Uint8Array | undefined = m.png || m.image;
   if (!blobData) return null;
   const isPng = !!m.png;
   if (!isPng && m.fif !== tex.FIF?.JPEG && m.fif !== tex.FIF?.PNG) return null;
@@ -202,7 +212,7 @@ async function fetchTex(url: string): Promise<Pixel | null> {
   if (!res.ok) return null;
   const buf = new Uint8Array(await res.arrayBuffer());
   const parsed = tex.parseTex(buf);
-  const mips = tex.decodeMips(parsed) as any[];
+  const mips = tex.decodeMips(parsed) as DecodedMip[];
   if (!mips.length) return null;
   // mip0 即可：消费方（util 注册 / 粒子贴图）本来就用单级 + generateMipmap
   const px = await mipToRgba(mips[0]);

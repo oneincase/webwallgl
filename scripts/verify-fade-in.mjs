@@ -22,7 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ROOT, imp, createChecker } from "./lib/verify-kit.mjs";
+import { ROOT, imp, createChecker, readSceneSources } from "./lib/verify-kit.mjs";
 
 const { check, errors } = createChecker();
 const argv = process.argv.slice(2);
@@ -73,7 +73,7 @@ console.log("verify-fade-in: [A] 纯函数行为（esbuild 真编译）");
 
 // ---------------------------------------------------------------- §B 接线断言
 console.log("verify-fade-in: [B] 接线断言（scene-mount / api 白名单 / query / 类型面）");
-const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+const smSrc = readSceneSources({ includeEditorControls: false });
 const mountApiSrc = fs.readFileSync(path.join(ROOT, "renderer/src/api/mount.ts"), "utf8");
 const mainSrc = fs.readFileSync(path.join(ROOT, "renderer/src/main.ts"), "utf8");
 const typesSrc = fs.readFileSync(path.join(ROOT, "renderer/src/types.ts"), "utf8");
@@ -100,10 +100,10 @@ function assertWiring(src, label, sink = check) {
   sink(stopIdx >= 0 && bindIdx > stopIdx, `${label}：预览循环必须在 Promise.all 返回后、后续装配前停摆`);
   // 6) 终点 = 首帧：真循环首帧清内联样式交回自然态（包 onFirstFrame，不改 renderLoopImpl 语义）
   sink(/const fadeFirst = rt\.onFirstFrame;[\s\S]{0,240}c\.style\.opacity = "";[\s\S]{0,120}fadeFirst\?\.\(\);/.test(src), `${label}：真循环首帧必须清内联样式并链回原 onFirstFrame（mount() 契约不变）`);
-  // 7) 失败出口还原：catch 里 fadeRestore 必须在 disposed/AbortError 早退**之前**
-  sink(src.indexOf("fadeRestore?.();\n      if (disposed) return;") >= 0, `${label}：外层 catch 必须在最前还原可见性（放在 disposed 早退之后就漏了）`);
-  // 8) fadeRestore 声明在函数级（try 内声明 catch 够不着）
-  sink(/let disposed = false;[\s\S]{0,240}let fadeRestore: \(\(\) => void\) \| null = null;/.test(src), `${label}：fadeRestore 必须声明在函数级（catch 可见）`);
+  // 7) 失败出口还原：catch 里 fadeRestore 必须在 wasDisposed/AbortError 早退**之前**
+  sink(/bridge\.runFadeRestore\(\);\s*cleanup\.runAll\(\);\s*if \(wasDisposed\) return;/.test(src), `${label}：外层 catch 必须在最前还原可见性（放在 disposed 早退之后就漏了）`);
+  // 8) fadeRestore 声明在编排函数级（try 内声明 catch 够不着）
+  sink(/let disposed = false;[\s\S]{0,360}let fadeRestore: \(\(\) => void\) \| null = null;/.test(src), `${label}：fadeRestore 必须声明在函数级（catch 可见）`);
 }
 
 /** api/query 接线断言（#20 的同类坑：白名单漏字段 = 特性永远开不了）。 */
@@ -158,20 +158,20 @@ console.log("verify-fade-in: [C] 变异红测（改坏必红，局部 sink 不�
     {
       name: "catch 不还原（失败留透明）",
       target: "sm",
-      apply: (x) => x.replace("fadeRestore?.();\n      if (disposed) return;", "if (disposed) return;"),
+      apply: (x) => x.replace("bridge.runFadeRestore();\n      cleanup.runAll();\n      if (wasDisposed) return;", "cleanup.runAll();\n      if (wasDisposed) return;"),
       recheck: (x, l, sink) => assertWiring(x, l, sink),
     },
     {
       name: "handover 不停摆（双循环）",
       target: "sm",
-      apply: (x) => x.replace("fadeStop?.();\n        c.style.opacity = \"1\";", "c.style.opacity = \"1\";"),
+      apply: (x) => x.replace('fadeStop?.();\n    c.style.opacity = "1";', 'c.style.opacity = "1";'),
       recheck: (x, l, sink) => assertWiring(x, l, sink),
     },
     {
       name: "首帧不清内联样式",
       target: "sm",
       apply: (x) => x.replace(
-        "c.style.opacity = \"\";\n          c.style.transition = \"\";\n          fadeFirst?.();",
+        'c.style.opacity = "";\n      c.style.transition = "";\n      fadeFirst?.();',
         "fadeFirst?.();",
       ),
       recheck: (x, l, sink) => assertWiring(x, l, sink),
