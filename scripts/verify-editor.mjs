@@ -13925,6 +13925,203 @@ section("WORKSHOP-ID-MENU. 壁纸库右键复制工坊 ID");
   );
 }
 
+section("LIB-RESELECT. 壁纸库滚动重绘后切回原壁纸与切换仅预览重击");
+{
+  async function runReselectSequence(lpMod) {
+    const makeEl = (tag = "div") => {
+      const attrs = new Map();
+      const classes = new Set();
+      const children = [];
+      let text = "";
+      const el = {
+        tagName: tag.toUpperCase(),
+        children,
+        dataset: {},
+        style: {},
+        hidden: false,
+        disabled: false,
+        value: "",
+        scrollTop: 0,
+        clientHeight: 400,
+        tabIndex: -1,
+        title: "",
+        onclick: null,
+        onkeydown: null,
+        oninput: null,
+        oncontextmenu: null,
+        classList: {
+          toggle(k, force) {
+            const on = force === undefined ? !classes.has(k) : !!force;
+            if (on) classes.add(k);
+            else classes.delete(k);
+            return on;
+          },
+          contains(k) {
+            return classes.has(k);
+          },
+        },
+        set className(v) {
+          classes.clear();
+          for (const part of String(v).split(/\s+/).filter(Boolean)) classes.add(part);
+        },
+        get className() {
+          return [...classes].join(" ");
+        },
+        set textContent(v) {
+          text = String(v ?? "");
+          if (text === "") children.length = 0;
+        },
+        get textContent() {
+          return text;
+        },
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return attrs.get(k) ?? null;
+        },
+        append(...nodes) {
+          children.push(...nodes);
+        },
+        appendChild(node) {
+          children.push(node);
+          return node;
+        },
+        addEventListener() {},
+        querySelectorAll(sel) {
+          if (sel === "li[data-id]") return children.filter((c) => c.dataset?.id !== undefined);
+          if (sel === ".seg-btn") return [];
+          return [];
+        },
+      };
+      return el;
+    };
+
+    const items = [
+      { itemId: "1444077782", title: "rain", type: "scene", hasScene: true, preview: "preview.jpg" },
+      { itemId: "1522352870", title: "NARUTO", type: "scene", hasScene: true, preview: "preview.jpg" },
+    ];
+    const store = new Map([["webwallgl-library-preview-only", "1"]]);
+    const list = makeEl("ul");
+    const previewToggle = makeEl("button");
+    const opened = [];
+
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    const prevStorage = globalThis.localStorage;
+    try {
+      globalThis.document = {
+        createElement: (tag) => makeEl(tag),
+        createElementNS: (_ns, tag) => makeEl(tag),
+      };
+      globalThis.window = { addEventListener() {}, prompt: () => null };
+      globalThis.localStorage = {
+        getItem: (k) => store.get(k) ?? null,
+        setItem: (k, v) => void store.set(k, String(v)),
+        removeItem: (k) => void store.delete(k),
+      };
+      globalThis.fetch = async (url) => {
+        if (String(url).startsWith("/api/library")) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({ dir: "/tmp/lib", items }),
+          };
+        }
+        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({}) };
+      };
+
+      const panel = lpMod.mountLibraryPanel({
+        list,
+        filter: makeEl("input"),
+        typeFilter: makeEl("div"),
+        path: makeEl("p"),
+        count: makeEl("span"),
+        refresh: makeEl("button"),
+        pickDir: makeEl("button"),
+        previewToggle,
+        mediaBase: "/media/dev",
+        t: (k) => k,
+        log() {},
+        open: (it) => opened.push({ id: it.itemId, previewOnly: panel.previewOnly }),
+        play() {},
+      });
+      await panel.load();
+      const row = (id) => list.children.find((c) => c.dataset?.id === id);
+
+      // 1) 点 rain 预览 → active=1444077782
+      row("1444077782").onclick();
+      panel.setActive("1444077782", true);
+      // 2) 激活态下列表因滚动/语言重绘（真实触发条件）
+      panel.render();
+      // 3) 点 NARUTO 预览 → active=1522352870
+      row("1522352870").onclick();
+      panel.setActive("1522352870", true);
+      // 4) 点回 rain：旧实现闭包冻结 shouldTrigger=false 导致完全无反应
+      row("1444077782").onclick();
+      panel.setActive("1444077782", true);
+      // 5) 切去 NARUTO 再按 Enter 点回 rain
+      row("1522352870").onclick();
+      panel.setActive("1522352870", true);
+      row("1444077782").onkeydown({ key: "Enter" });
+      panel.setActive("1444077782", true);
+      // 6) 在激活项为 rain 时关闭「仅预览」开关再点同一行：应触发切回编辑态
+      previewToggle.onclick();
+      row("1444077782").onclick();
+      return opened;
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevFetch === undefined) delete globalThis.fetch;
+      else globalThis.fetch = prevFetch;
+      if (prevStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = prevStorage;
+    }
+  }
+
+  const lpPath = path.join(ROOT, "editor/ui/library-panel.ts");
+  const lpSrc = fs.readFileSync(lpPath, "utf8");
+  const prevWin = globalThis.window;
+  let lpMod;
+  try {
+    if (!globalThis.window) globalThis.window = { addEventListener() {} };
+    lpMod = await loadEditorModule("ui/library-panel");
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+  const got = await runReselectSequence(lpMod);
+  check(
+    got.map((x) => `${x.id}:${x.previewOnly ? "P" : "E"}`).join(",") ===
+      "1444077782:P,1522352870:P,1444077782:P,1522352870:P,1444077782:P,1444077782:E",
+    `library-panel 重绘后切回原壁纸/Enter/切换仅预览重击均须触发，实得 ${JSON.stringify(got)}`,
+  );
+
+  // 变异红测（内存覆盖，不落盘）：还原成静态布尔 const shouldTrigger → 切回 1444077782 与重击必须变红
+  const mutatedSrc = lpSrc
+    .replace("const canTrigger = () => it.itemId !== active || activePreview !== previewOnly;", "const shouldTrigger = it.itemId !== active || activePreview !== previewOnly;")
+    .replaceAll("canTrigger()", "shouldTrigger");
+  check(mutatedSrc !== lpSrc, "变异红测：成功注入静态 shouldTrigger 退化");
+  const mutPrevWin = globalThis.window;
+  let mutMod;
+  try {
+    if (!globalThis.window) globalThis.window = { addEventListener() {} };
+    mutMod = await loadEditorModule("ui/library-panel", { [lpPath]: mutatedSrc });
+  } finally {
+    if (mutPrevWin === undefined) delete globalThis.window;
+    else globalThis.window = mutPrevWin;
+  }
+  const mutGot = await runReselectSequence(mutMod);
+  check(
+    !mutGot.slice(2).some((x) => x.id === "1444077782"),
+    `变异红测：退回静态布尔 closure 后重绘时的 1444077782 在切回/重击时全部失效，实得 ${JSON.stringify(mutGot)}`,
+  );
+}
+
 // 自证：真机两阶段都有阶段级容错（防回归；离线跑也检查这一条）
 const selfSrc = fs.readFileSync(new URL(import.meta.url), "utf8");
 check((selfSrc.match(/await phase\(/g) || []).length >= 2 && /真机阶段中断：\$\{label\}/.test(selfSrc), "真机两阶段各有一层容错（单阶段崩溃只记一条 ✗，另一阶段照跑）");

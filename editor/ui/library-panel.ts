@@ -307,12 +307,13 @@ export function mountLibraryPanel(o: LibraryPanelOptions): LibraryPanel {
       sub.textContent = [it.type, props ? o.t("lib.props", { n: props }) : "", it.itemId].filter(Boolean).join(" · ");
       meta.append(title, sub);
       li.append(thumb, meta);
-      const shouldTrigger = it.itemId !== active || activePreview !== previewOnly;
+      // 虚拟化滚动或语言切换重绘时该行可能是 active 状态，不能在建 DOM 时冻结布尔值，否则切去别的壁纸后点回原条目或切换「仅预览」后重击都会失效。
+      const canTrigger = () => it.itemId !== active || activePreview !== previewOnly;
       li.onclick = () => {
-        if (shouldTrigger) o.open(it);
+        if (canTrigger()) o.open(it);
       };
       li.onkeydown = (e) => {
-        if (e.key === "Enter" && shouldTrigger) o.open(it);
+        if (e.key === "Enter" && canTrigger()) o.open(it);
       };
       li.oncontextmenu = (e) => {
         e.preventDefault();
