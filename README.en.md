@@ -67,14 +67,14 @@ In a project with a module bundler, serve your wallpaper folder from a static di
 
   const player = await mount(document.getElementById("wallpaper"), {
     source: httpSource("/wallpapers/demo"),
-    scripts: false,
+    scriptTrust: "off",
   });
 
   // Call player.destroy() when the component unmounts.
 </script>
 ```
 
-Pass a project directory URL to `httpSource`. For a local `scene.pkg` selected by the user, use `fileSource(file)`. The example disables SceneScript, so scripted content such as clocks stays at its saved value. Enable scripts only for trusted scenes. Web wallpapers have a separate iframe policy.
+Pass a project directory URL to `httpSource`. For a local `scene.pkg` selected by the user, use `fileSource(file)`. Starting in `3.5.0`, `scriptTrust` defaults to `"off"` (`"off" | "isolated" | "trusted"`); use `"isolated"` for Worker sandbox isolation or `"trusted"` only for trusted scenes (`scripts: boolean` is deprecated). `autoRecover` (default `true`) performs rate-limited recovery on WebGL context loss (up to 3 times per 60s window, normalized to `ContextLostError`), and `player.stats` reports `fps`, `firstFrameMs`, `gpuMs`, and `glResources`. Web wallpapers use a strict sandboxed iframe policy by default.
 
 | Package | Purpose |
 | --- | --- |

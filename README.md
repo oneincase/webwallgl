@@ -75,7 +75,7 @@ node tools/wwl/mcp.mjs \
 ## 项目示例
 
 - [深海蓝侍 · 潮汐双偶](wallpaper-design/agent-finale/README.md)
-- [深海蓝侍制作说明](wallpaper-design/agent-finale/README.md)
+- [梵高星夜样例](wallpaper-design/van-gogh-night/README.md)
 - [壁纸验收记录](wallpaper-design/verification/README.md)
 - [编辑器指南](guides/editor.md)
 - [播放器接入指南](guides/player.md)
@@ -95,13 +95,13 @@ npm install webwallgl
   import { httpSource, mount } from "webwallgl";
   const player = await mount(document.querySelector("#wallpaper"), {
     source: httpSource("/wallpapers/demo"),
-    scripts: false
+    scriptTrust: "off"
   });
   player.destroy();
 </script>
 ~~~
 
-httpSource 接收松散工程目录地址。可信场景才启用 SceneScript。用户选择本机 scene.pkg 时使用 fileSource(file)。
+httpSource 接收松散工程目录地址。公共 API 与独立播放页自 `3.5.0` 起默认以 `scriptTrust: "off"` 启动（可选 `"off"`、隔离 Worker 沙箱 `"isolated"` 或主线程兼容模式 `"trusted"`；旧参数 `scripts: boolean` 已弃用）。可信场景才启用主线程脚本。用户选择本机 scene.pkg 时使用 fileSource(file)。`stats` 现同时暴露 `firstFrameMs`、`gpuMs` 与 `glResources` 遥测，`autoRecover` 默认在 60 秒内最多受控重挂 3 次（上下文丢失统一报错 `ContextLostError`）。
 
 ## 验证与构建
 

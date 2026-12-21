@@ -1,0 +1,66 @@
+{
+  "type": "scene",
+  "file": "scene.json",
+  "title": "van-gogh-night",
+  "general": {
+    "properties": {
+      "wwlwater1": {
+        "type": "slider",
+        "text": "海浪",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "value": 0.48,
+        "order": 0
+      },
+      "wwlfoliage1": {
+        "type": "slider",
+        "text": "枝叶微风",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "value": 0.28,
+        "order": 1
+      },
+      "showclock": {
+        "type": "bool",
+        "value": true,
+        "text": "显示时钟",
+        "order": 2
+      },
+      "seconds": {
+        "type": "bool",
+        "value": false,
+        "text": "显示秒数",
+        "order": 3,
+        "condition": "showclock.value == true"
+      },
+      "use24h": {
+        "type": "bool",
+        "value": true,
+        "text": "24 小时制",
+        "order": 4,
+        "condition": "showclock.value == true"
+      },
+      "showdate": {
+        "type": "bool",
+        "value": true,
+        "text": "显示日期",
+        "order": 5,
+        "condition": "showclock.value == true"
+      },
+      "showdust": {
+        "type": "bool",
+        "value": true,
+        "text": "漂浮光尘",
+        "order": 6
+      },
+      "showtrail": {
+        "type": "bool",
+        "value": true,
+        "text": "鼠标拖尾",
+        "order": 7
+      }
+    }
+  }
+}

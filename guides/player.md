@@ -49,7 +49,7 @@ Serve this HTML locally and choose a `scene.pkg` you have permission to use. Sce
     try {
       player?.destroy();
       player = undefined;
-      player = await mount(target, { source: fileSource(file), scripts: false });
+      player = await mount(target, { source: fileSource(file), scriptTrust: "off" });
       status.textContent = file.name;
     } catch (error) {
       status.textContent = error.message;
@@ -79,6 +79,18 @@ Property keys and value formats come from the project's `project.json`. The foll
 ```js
 player.setProperties({ schemecolor: "0.5 0.2 0.8" });
 ```
+
+## 脚本信任、恢复与诊断 · Script trust, recovery & diagnostics
+
+自 `3.5.0` 起，SceneScript 统一使用 `scriptTrust` 三档模型（默认 `"off"`）：
+
+- `scriptTrust: "off"`（默认）：零编译零执行，文字时钟等属性脚本保留存档快照或用户属性绑定值；
+- `scriptTrust: "isolated"`：在隔离 Worker 沙箱执行并施加单次调用超时预算（`scriptTimeoutMs`，默认 `120` ms）与连续错误熔断（`maxScriptErrors`，默认 `5` 次）；
+- `scriptTrust: "trusted"`：仅限已核验来源在主线程同步执行以获得完整 WE 兼容。旧参数 `scripts: boolean` 已弃用，`scripts: true` 会映射到 `"trusted"` 并发出 `warn` 诊断。
+
+上下文恢复与遥测：WebGL 上下文丢失统一规范为 `ContextLostError`（不再触发无限重装）；`autoRecover` 默认开启（60 秒窗口最多 3 次自动受控重挂并保留适应模式、质量、时间、音量和媒体源；编辑器宿主可设 `autoRecover: false`）。`player.stats` 提供 `firstFrameMs`、`fps`、`gpuMs` 与 `glResources`。
+
+Starting in `3.5.0`, SceneScript execution defaults to `scriptTrust: "off"` (`"off" | "isolated" | "trusted"`). `"isolated"` executes scripts inside a Worker sandbox with `scriptTimeoutMs` (default `120` ms) and `maxScriptErrors` (default `5`) circuit-breaking; `"trusted"` is reserved for verified scenes; the legacy `scripts` boolean is deprecated and `scripts: true` emits a `warn` diagnostic. WebGL context loss normalizes to `ContextLostError` and rate-limits automatic state-preserving recovery (`autoRecover`, max 3 per 60s; set `autoRecover: false` when the host manages remounts). Telemetry on `player.stats` includes `firstFrameMs`, `fps`, `gpuMs`, and `glResources`.
 
 ## FSR 3.1 时域超分（Beta） · Temporal upscaling
 

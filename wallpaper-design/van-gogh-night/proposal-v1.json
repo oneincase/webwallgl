@@ -1,0 +1,56 @@
+{
+  "schema": "wwl.proposal/0.1",
+  "intent": "梵高星夜旋流动态壁纸",
+  "base": {
+    "sha256": {
+      "project.json": "70c45a61c36f41df74d89c85e076750d12fddb19dd7feacdeccfb44c382899d2",
+      "scene.pkg": "a054126ec799d8a075be3244b2057c337841cf673c0fa9d8d67534588106d0e7"
+    }
+  },
+  "operations": [
+    {
+      "op": "animateRegions",
+      "layerId": 1,
+      "expectedEffects": 0,
+      "strengths": {
+        "water": 0.48,
+        "foliage": 0.28
+      },
+      "exclude": [
+        [
+          0.68,
+          0.02,
+          0.32,
+          0.46
+        ]
+      ]
+    },
+    {
+      "op": "addTextLayer",
+      "preset": "clock",
+      "use24h": true,
+      "seconds": false,
+      "ink": "light"
+    },
+    {
+      "op": "addTextLayer",
+      "preset": "date",
+      "weekday": true,
+      "locale": "zh-CN",
+      "ink": "light"
+    },
+    {
+      "op": "addParticleLayer",
+      "preset": "dust",
+      "budget": 96,
+      "rate": 9,
+      "lifetime": 7
+    },
+    {
+      "op": "addPointerTrail",
+      "budget": 48,
+      "rate": 60,
+      "lifetime": 0.55
+    }
+  ]
+}

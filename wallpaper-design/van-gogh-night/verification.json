@@ -1,0 +1,78 @@
+{
+  "schema": "wwl.sample-verification/1",
+  "sample": "wallpaper-design/van-gogh-night",
+  "date": "2026-12-21",
+  "environment": "macOS Apple Silicon · Microsoft Edge ANGLE Metal WebGL2",
+  "assetRetention": {
+    "binaryPkgTrackedInGit": false,
+    "policy": "Excluded via root .gitignore (*.pkg) per docs/COMPLIANCE.md and verify-release-consistency; source-v1 and draft-v1 packages are deterministically reproducible from van-gogh-night.png + proposal-v1.json via wwl init & wwl propose.",
+    "deduplication": "Removed redundant export-v1/ copy whose project.json and scene.pkg were byte-identical (sha256 40de7836...) to draft-v1/project/."
+  },
+  "structureVerify": {
+    "tool": "tools/wwl/cli.mjs inspect & verify",
+    "proposalHash": "3dc4c829c9647d6ab5d5caeab01133eb26a2132974049fb299eaf65fb8c5683f",
+    "draftProjectSha256": {
+      "project.json": "62338d292ca79622dab89cac491b4307d236fc9cee30d78fc45989fec09440b2",
+      "scene.pkg": "40de783641a5900f919828132a2acb14d2a0c120e3bd6c46ce56cb9cb8865e75"
+    },
+    "summary": {
+      "objects": 5,
+      "props": 8,
+      "effects": 1,
+      "particles": 2,
+      "textWidgets": 2,
+      "unresolved": 0
+    },
+    "structure": "pass",
+    "sourceUnchanged": true,
+    "visual": {
+      "status": "unverified",
+      "reason": "提案没有画面验收用例"
+    }
+  },
+  "headlessVisual": {
+    "command": "node scripts/verify-van-gogh.mjs --headless",
+    "status": "pass",
+    "aspects": {
+      "16:9": {
+        "viewport": "1280x720",
+        "canvas": "1280x720",
+        "meanLum": 72.31,
+        "stdLum": 45.55,
+        "nonBlackRatio": 1,
+        "edgeFill": true
+      },
+      "16:10": {
+        "viewport": "1280x800",
+        "canvas": "1280x800",
+        "meanLum": 74.86,
+        "stdLum": 45.71,
+        "nonBlackRatio": 1,
+        "edgeFill": true
+      },
+      "ultrawide": {
+        "viewport": "1720x720",
+        "canvas": "1720x720",
+        "meanLum": 78.38,
+        "stdLum": 46.78,
+        "nonBlackRatio": 1,
+        "edgeFill": true
+      }
+    },
+    "checks": {
+      "muteVerified": true,
+      "particleToggleVerified": true,
+      "pointerVerified": true,
+      "textWidgetsVerified": true,
+      "motionDiff": 0.49,
+      "clockDiff": 3.37,
+      "pointerDiff": 1.31,
+      "widgetsBefore": 2,
+      "particlesCount": 2,
+      "firstFrameMs": 96.1,
+      "glResources": 19,
+      "errorCount": 0,
+      "glAfterDestroy": 0
+    }
+  }
+}
