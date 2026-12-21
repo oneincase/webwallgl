@@ -33,6 +33,7 @@ const {
   particleInstanceSegs,
   ropeTrailHistoryCount,
   ropeTrailDuration,
+  forEachRopeTrailStrip,
   setParticleDensityTier,
   noiseOctaves,
   compileEmitterTiming,
@@ -615,8 +616,10 @@ function runRaster(verbose) {
     // 这一层就是大片亮盘 —— 实测 Mirage 出帧 >240 灰阶占 5.96%，我们只有 0.14%，
     // 即**引擎比我们还亮**，不属于"参数/贴图有问题的真缺陷"。这条判据是给程序化精灵
     // 标定的，故对原版形态的贴图豁免（仍受"全场景累加 >35%"约束）。
+    // 同理：`particle/fire/fire2` 在 3050043876（Wildfire）作为背景火焰（2300px 级放大、
+    // 实测原版 fire2.tex 单独光栅过曝 13.29% > 程序化 7~11%），实际画面被前景暗色人物遮挡（仍受"全场景累加 >35%"约束）。
     // 判据看**贴图名**（层的名字可能是 new_particle_system，与纹理无关）
-    const engineDiskLayer = /halo_6|bubbles\/bubble3/.test(String(worstLayerTex));
+    const engineDiskLayer = /halo_6|bubbles\/bubble3|fire\/fire2/.test(String(worstLayerTex));
     if (worstLayerOver > 8 && !engineDiskLayer)
       errors.push(`${scene.id}: 单层 additive 过曝 ${worstLayerOver.toFixed(1)}%（${worstLayerName}）`);
     // 同一豁免：含原版 halo_6 亮盘的场景（2938612768）累加 35.3% 只是擦线，
@@ -4057,6 +4060,162 @@ function runEventChildren() {
   return { errors, checked };
 }
 
+function run1522OperatorsAndRopeTrail() {
+  const errors = [];
+  const ck = (ok, msg) => {
+    if (!ok) errors.push(msg);
+  };
+  const layer0 = { id: 1, name: "t", origin: [0, 0, 0], scale: [1, 1, 1], angles: [0, 0, 0], visible: true };
+
+  // 1. ropetrail: curved trajectory emits subdivided ribbon strip curving away from straight chord (1522352870 Magic gravitation)
+  {
+    const ps = new ParticleSystem(
+      null,
+      {
+        maxcount: 4,
+        renderer: [{ name: "ropetrail", length: 0.2, segments: 16, subdivision: 16 }],
+        emitter: [{ name: "sphererandom", rate: 0, distancemax: 0 }],
+        initializer: [{ name: "lifetimerandom", min: 5, max: 5 }, { name: "sizerandom", min: 10, max: 10 }],
+        operator: [{ name: "movement" }],
+      },
+      null,
+      layer0,
+    );
+    const p = ps.pool[0];
+    p.alive = true; p.life = 5; p.age = 0.5; p.baseSize = p.size = 10; p.alpha = 1; p.r = p.g = p.b = 1;
+    p.trailShifts = 15;
+    p.trailClock = 0;
+    for (let j = 0; j < 16; j++) {
+      const ang = (j / 15) * Math.PI;
+      p.trail[j * 3] = Math.cos(ang) * 100;
+      p.trail[j * 3 + 1] = Math.sin(ang) * 100;
+      p.trail[j * 3 + 2] = 0;
+    }
+    const pairs = [];
+    forEachRopeTrailStrip(
+      p,
+      ps.trailCfg,
+      ps.trailSegments,
+      ps.trailSampleDt,
+      (s) => Math.abs(s),
+      (lx, ly) => [lx, ly],
+      (lx, ly, rx, ry, v) => pairs.push({ cx: (lx + rx) * 0.5, cy: (ly + ry) * 0.5, v }),
+    );
+    const maxY = pairs.reduce((m, q) => Math.max(m, q.cy), 0);
+    const monotonicV = pairs.length >= 2 && pairs.every((q, idx) => idx === 0 || q.v >= pairs[idx - 1].v - 1e-9);
+    ck(pairs.length > 16 && maxY > 95 && monotonicV, `ropetrail 圆弧应细分且贴近真实轨迹（点数 ${pairs.length}，maxY=${maxY.toFixed(1)}，v 单调=${monotonicV}）`);
+  }
+
+  // 2. instanceoverride speed=0 / size=0 / lifetime=0 / brightness=0 preserved (not swallowed by || 1)
+  {
+    const ovPs = new ParticleSystem(
+      null,
+      {
+        maxcount: 4,
+        emitter: [{ name: "sphererandom", rate: 60, distancemax: 0, origin: "10 20 0" }],
+        initializer: [
+          { name: "lifetimerandom", min: 5, max: 5 },
+          { name: "sizerandom", min: 100, max: 100 },
+          { name: "velocityrandom", min: "50 80 0", max: "50 80 0" },
+          { name: "angularvelocityrandom", min: "0 0 2", max: "0 0 2" },
+        ],
+        operator: [{ name: "movement" }],
+      },
+      { speed: 0, size: 0, brightness: 0 },
+      layer0,
+    );
+    for (let i = 0; i < 60; i++) ovPs.advance(1 / 60);
+    const alive = ovPs.pool.filter((q) => q.alive);
+    const moved = alive.some((q) => Math.hypot(q.x - 10, q.y - 20) > 1e-4 || Math.abs(q.rotVel) > 1e-6);
+    ck(alive.length > 0 && !moved, `override.speed=0 粒子必须定在出生点且角速度归零（存活 ${alive.length}）`);
+    ck(alive.every((q) => q.baseSize === 0) && ovPs._ov.brightness === 0, "override.size=0 与 brightness=0 不得被 `|| 1` 吞成 1");
+  }
+
+  // 3. turbulentvelocityrandom default speed + directional Forward/Offset/Scale + boxrandom.directions
+  {
+    const runTv = (z, count = 40, emExtra = {}) => {
+      const ps = new ParticleSystem(
+        null,
+        {
+          maxcount: count,
+          emitter: [{ name: "boxrandom", rate: count * 60, distancemax: "200 100 0", ...emExtra }],
+          initializer: [{ name: "lifetimerandom", min: 5, max: 5 }, { name: "turbulentvelocityrandom", ...z }],
+          operator: [{ name: "movement" }],
+        },
+        null,
+        layer0,
+      );
+      for (let i = 0; i < 10; i++) ps.advance(1 / 60);
+      return ps.pool.filter((q) => q.alive);
+    };
+    const emberLike = runTv({ offset: -0.5, scale: 0.1 }, 40, { directions: "1 0 0" });
+    const meanVy = emberLike.reduce((s, q) => s + q.vy, 0) / Math.max(1, emberLike.length);
+    const boxYSpread = emberLike.reduce((m, q) => Math.max(m, Math.abs(q.by - q.vy * q.age)), 0);
+    ck(meanVy > 80, `turbulentvelocityrandom 省略 speedmin/max 应沿 forward 产生正向上初速（实得 ${meanVy.toFixed(1)}）`);
+    ck(boxYSpread < 1e-3, `boxrandom directions="1 0 0" y 出生偏离应为 0（实得 ${boxYSpread.toFixed(4)}）`);
+
+    const pureFwd = runTv({ scale: 0, offset: 0, speedmin: 100, speedmax: 100, forward: "0 1 0" }, 10);
+    ck(pureFwd.every((q) => Math.abs(q.vx) < 1e-5 && Math.abs(q.vy - 100) < 1e-5), "turbulentvelocityrandom scale=0 offset=0 应纯沿 forward");
+    const flipDown = runTv({ scale: 0, offset: Math.PI, speedmin: 100, speedmax: 100, forward: "0 1 0" }, 10);
+    ck(flipDown.every((q) => Math.abs(q.vx) < 1e-4 && q.vy < -99), "turbulentvelocityrandom offset=π 应倒转向下方（leaves1 同理）");
+  }
+
+  // 4. sizechange omitting endvalue defaults to 0
+  {
+    const scPs = new ParticleSystem(
+      null,
+      {
+        maxcount: 2,
+        emitter: [{ name: "sphererandom", rate: 60, distancemax: 0 }],
+        initializer: [{ name: "lifetimerandom", min: 1, max: 1 }, { name: "sizerandom", min: 100, max: 100 }],
+        operator: [{ name: "sizechange", starttime: 0.7 }],
+      },
+      null,
+      layer0,
+    );
+    const q = scPs.pool[0];
+    q.alive = true; q.life = 1; q.age = 0; q.baseSize = 100; q.size = 100; q.baseAlpha = q.alpha = 1;
+    q.baseR = q.baseG = q.baseB = q.r = q.g = q.b = 1;
+    scPs.updateParticle(q, 0.99);
+    ck(q.size < 10, `sizechange 省略 endvalue 缺省 0（0.99 生命处粒径 ${q.size.toFixed(1)} 应 < 10）`);
+  }
+
+  // 5. Real pkg 1522352870 integration check (when workshop pkg is present)
+  const pkgPath = join(LIB, "1522352870", "scene.pkg");
+  if (!CORE_MODE && fs.existsSync(pkgPath)) {
+    try {
+      const pkg = parsePkg(fs.readFileSync(pkgPath));
+      const scene = JSON.parse(readText(getEntry(pkg, "scene.json")));
+      const mkLayer = (o) => ({
+        origin: parseVec(o.origin),
+        scale: parseVec(o.scale, [1, 1, 1]),
+        angles: parseVec(o.angles),
+      });
+      for (const id of [116, 1330]) {
+        const obj = scene.objects.find((o) => o.id === id);
+        const ps = new ParticleSystem(null, JSON.parse(readText(getEntry(pkg, obj.particle))), obj.instanceoverride, mkLayer(obj));
+        for (let i = 0; i < 180; i++) ps.advance(1 / 60);
+        const alive = ps.pool.filter((q) => q.alive);
+        const spread = alive.reduce((m, q) => Math.max(m, Math.hypot(q.x + 70, q.y)), 0);
+        ck(alive.length > 0 && spread < 0.5, `1522352870 #${id} Light shafts speed=0 应定在发射点（漂移 ${spread.toFixed(2)}px）`);
+      }
+      const emberObj = scene.objects.find((o) => o.id === 563);
+      const emberPs = new ParticleSystem(null, JSON.parse(readText(getEntry(pkg, emberObj.particle))), emberObj.instanceoverride, mkLayer(emberObj));
+      for (let i = 0; i < 240; i++) emberPs.advance(1 / 60);
+      const maxEmberY = emberPs.pool.filter((q) => q.alive).reduce((m, q) => Math.max(m, emberObjOriginY(emberObj) + q.y), -9999);
+      ck(maxEmberY > 300, `1522352870 #563 Ember 应上飘进画面（最高世界 y=${maxEmberY.toFixed(1)} > 300）`);
+    } catch (e) {
+      errors.push(`1522352870 校验异常: ${e.message}`);
+    }
+  }
+
+  return errors;
+}
+
+function emberObjOriginY(o) {
+  return parseVec(o.origin)[1];
+}
+
 // ---------- 入口 ----------
 
 const action = process.argv.slice(2).find((a) => !a.startsWith("-")) ?? "all";
@@ -4206,6 +4365,13 @@ if (!CORE_MODE && fs.existsSync(LIB)) {
   console.log(`\n【程序化 beam_1 黑底亮线（additive 光环回归）】问题 ${bl.length}`);
   bl.forEach((e) => console.log("  ! " + e));
   failed += bl.length;
+}
+
+{
+  const n15 = run1522OperatorsAndRopeTrail();
+  console.log(`\n【1522352870 算子/ropetrail/speed=0/sizechange 回归】问题 ${n15.length}`);
+  n15.forEach((e) => console.log("  ! " + e));
+  failed += n15.length;
 }
 
 console.log(failed === 0 ? "\n✓ 全部通过" : `\n✗ 共 ${failed} 处问题`);

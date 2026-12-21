@@ -7,7 +7,7 @@
 // 这两处都可以在 CPU 上按 shader 的公式逐字复算，得到与 GPU 一致的结论。
 //
 // 与 render/particles.js 的 _buildProgram 顶点/片元着色器严格对应，改 shader 时需同步改这里。
-import { rgbaIsBlankWhite, spriteTrailLengthFactor, spriteTrailRotation, ropeParticleV } from '../renderer/vendor/we-scene/render/particles.js'
+import { rgbaIsBlankWhite, spriteTrailLengthFactor, spriteTrailRotation, ropeParticleV, forEachRopeTrailStrip } from '../renderer/vendor/we-scene/render/particles.js'
 
 // 采样贴图（双线性，clamp 到边缘；与 GL_LINEAR + CLAMP_TO_EDGE 一致）
 function sampleTex(tex, u, v) {
@@ -104,7 +104,7 @@ export function rasterizeSystem(target, ps, cam, opts) {
   const scaleY = ws ? 1 : ps.scaleY
   // 与 particles.js 的 fillInstanceData 同构：材质 overbright（3151551777 Bokeh
   // 0.25）与 instanceoverride.brightness 相乘，改一边必改另一边
-  const bright = (ps._ov.brightness || 1) * (ps.overbright ?? 1)
+  const bright = (Number.isFinite(ps._ov.brightness) ? ps._ov.brightness : 1) * (ps.overbright ?? 1)
   // 序列帧：优先真实 TEXS 帧矩形，否则按 sequencemultiplier 退回 N×N 方格
   let frames = ps.texFrames
   if (!frames && ps.sequenceMul > 1) {
@@ -115,6 +115,7 @@ export function rasterizeSystem(target, ps, cam, opts) {
   }
   const additive = ps.blend === 'additive'
   const punchBlank = !!(ps.refract && rgbaIsBlankWhite(tex.rgba))
+  const trail = ps.trailCfg && ps.trailCfg.kind === 'ropetrail' ? ps.trailCfg : null
   const spriteTrail = ps.trailCfg && ps.trailCfg.kind === 'spritetrail' ? ps.trailCfg : null
 
   // 世界（投影空间）→ 屏幕像素
@@ -127,6 +128,62 @@ export function rasterizeSystem(target, ps, cam, opts) {
     const px = lx * scaleX
     const py = ly * scaleY
     return [originX + px * cosL - py * sinL, cam.projH - (originY + px * sinL + py * cosL)]
+  }
+
+  // Connected trapezoid strip rasterization for ropetrail (matches GPU TRIANGLE_STRIP without seam wedges)
+  const drawStripSpan = (l0x, l0y, r0x, r0y, l1x, l1y, r1x, r1y, cr2, cg2, cb2, ca, v0, v1) => {
+    const p0x = (l0x - cam.offX) * sx, p0y = (l0y - cam.offY) * sy
+    const p1x = (r0x - cam.offX) * sx, p1y = (r0y - cam.offY) * sy
+    const p2x = (l1x - cam.offX) * sx, p2y = (l1y - cam.offY) * sy
+    const p3x = (r1x - cam.offX) * sx, p3y = (r1y - cam.offY) * sy
+    const area1 = (p1x - p0x) * (p2y - p0y) - (p1y - p0y) * (p2x - p0x)
+    const area2 = (p3x - p1x) * (p2y - p1y) - (p3y - p1y) * (p2x - p1x)
+    const gx0 = Math.max(0, Math.floor(Math.min(p0x, p1x, p2x, p3x)))
+    const gx1 = Math.min(W - 1, Math.ceil(Math.max(p0x, p1x, p2x, p3x)))
+    const gy0 = Math.max(0, Math.floor(Math.min(p0y, p1y, p2y, p3y)))
+    const gy1 = Math.min(H - 1, Math.ceil(Math.max(p0y, p1y, p2y, p3y)))
+    if (gx1 < gx0 || gy1 < gy0) return
+    drawn++
+    const inv1 = Math.abs(area1) > 1e-6 ? 1 / area1 : 0
+    const inv2 = Math.abs(area2) > 1e-6 ? 1 / area2 : 0
+    for (let py = gy0; py <= gy1; py++) {
+      for (let px = gx0; px <= gx1; px++) {
+        let u = -1, v = 0, hit = false
+        if (inv1 !== 0) {
+          const w0 = ((p2x - p1x) * (py - p1y) - (p2y - p1y) * (px - p1x)) * inv1
+          const w1 = ((p0x - p2x) * (py - p2y) - (p0y - p2y) * (px - p2x)) * inv1
+          const w2 = ((p1x - p0x) * (py - p0y) - (p1y - p0y) * (px - p0x)) * inv1
+          if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
+            u = w1
+            v = w0 * v0 + w1 * v0 + w2 * v1
+            hit = true
+          }
+        }
+        if (!hit && inv2 !== 0) {
+          const w1 = ((p2x - p3x) * (py - p3y) - (p2y - p3y) * (px - p3x)) * inv2
+          const w3 = ((p1x - p2x) * (py - p2y) - (p1y - p2y) * (px - p2x)) * inv2
+          const w2 = ((p3x - p1x) * (py - p1y) - (p3y - p1y) * (px - p1x)) * inv2
+          if (w1 > 0 && w3 >= 0 && w2 >= 0) {
+            u = w1 + w3
+            v = w1 * v0 + w3 * v1 + w2 * v1
+            hit = true
+          }
+        }
+        if (!hit || punchBlank) continue
+        const t = sampleTex(tex, Math.max(0, Math.min(1, u)), Math.max(0, Math.min(1, v)))
+        const ta = (t[3] / 255) * ca
+        if (ta <= 0) continue
+        const o = (py * W + px) * 3
+        const srcR = (t[0] / 255) * cr2
+        const srcG = (t[1] / 255) * cg2
+        const srcB = (t[2] / 255) * cb2
+        if (additive) {
+          rgb[o] += srcR * ta; rgb[o + 1] += srcG * ta; rgb[o + 2] += srcB * ta
+        } else {
+          rgb[o] = srcR * ta + rgb[o] * (1 - ta); rgb[o + 1] = srcG * ta + rgb[o + 1] * (1 - ta); rgb[o + 2] = srcB * ta + rgb[o + 2] * (1 - ta)
+        }
+      }
+    }
   }
 
   // 画一个实例 quad（与顶点着色器逐字对应）：
@@ -292,6 +349,25 @@ export function rasterizeSystem(target, ps, cam, opts) {
     const ly = p.y * scaleY
     const wx = originX + lx * cosL - ly * sinL
     const wy = cam.projH - (originY + lx * sinL + ly * cosL)
+
+    if (trail && p.trail) {
+      let prev = null
+      forEachRopeTrailStrip(
+        p,
+        trail,
+        ps.trailSegments,
+        ps.trailSampleDt,
+        (s) => Math.abs(s) * sysScale,
+        toWorld,
+        (lx, ly, rx, ry, v) => {
+          if (prev) {
+            drawStripSpan(prev.lx, prev.ly, prev.rx, prev.ry, lx, ly, rx, ry, p.r * bright, p.g * bright, p.b * bright, p.alpha, prev.v, v)
+          }
+          prev = { lx, ly, rx, ry, v }
+        },
+      )
+      continue
+    }
 
     let pStretchX = stretchX
     let pStretchY = stretchY

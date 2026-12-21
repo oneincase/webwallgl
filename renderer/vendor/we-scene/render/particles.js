@@ -1,7 +1,7 @@
 // [we-scene patch] 粒子：CPU 模拟 + 实例化 quad（非 gl.POINTS：PointSize 上限、
 // 需旋转、尺寸须随场景缩放）。局部空间模拟 → 图层变换到世界像素（y 向下）。
 import { TAU, rand, randExp, parseVec, parseRandomVec, parseDist, num, audioGate, hash3, vnoise3, fbm3, noiseVec3 } from './particle-util.js'
-import { buildParticleProgram, releaseParticleProgram } from './particle-shaders.js'
+import { buildParticleProgram, releaseParticleProgram, buildRopeTrailProgram, releaseRopeTrailProgram } from './particle-shaders.js'
 import { audioResponse } from './audio.js'
 import { MAX_SEQUENCE_MUL } from '../pkg/limits.js'
 
@@ -280,6 +280,176 @@ export function ropeParticleV(p) {
   return p.life > 0 ? p.age / p.life : 0
 }
 
+/**
+ * Sample subdivided centerline knots `(x, y, v)` along `p.trail` and emit connected
+ * left/right mitered ribbon edge pairs `(lx, ly, rx, ry, v)` for seamless strip rendering.
+ */
+export function forEachRopeTrailStrip(p, trailCfg, trailSegments, trailSampleDt, sizePx, toWorld, emitPair) {
+  const tr = p.trail
+  if (!tr || !trailCfg) return
+  const width = sizePx(p.size)
+  if (!(width > 0)) return
+  const segs = Math.max(2, trailSegments || 8)
+  const shifts = p.trailShifts
+  const rawCount = shifts === undefined ? segs : Math.min(segs, 2 + shifts)
+  const tFrac = trailSampleDt > 0 ? Math.min(1, Math.max(0, (p.trailClock || 0) / trailSampleDt)) : 0
+  const denom = shifts === undefined || shifts >= segs - 1
+    ? Math.max(1, segs - 1)
+    : Math.max(1e-4, rawCount - 2 + tFrac)
+  const pts = []
+  for (let j = 0; j < rawCount; j++) {
+    const w = toWorld(tr[j * 3], tr[j * 3 + 1])
+    const v = Math.min(1, Math.max(0, j === 0 ? 0 : (j - 1 + tFrac) / denom))
+    const n = pts.length
+    if (n === 0) {
+      pts.push(w[0], w[1], v)
+    } else if (Math.hypot(w[0] - pts[n - 3], w[1] - pts[n - 2]) >= 0.5) {
+      pts.push(w[0], w[1], v)
+    } else if (j === rawCount - 1 && n >= 6) {
+      pts[n - 1] = v
+    }
+  }
+  const count = (pts.length / 3) | 0
+  if (count < 2) return
+
+  const subCfg = Math.max(1, Math.min(16, Math.round(Number(trailCfg.subdivision) || 1)))
+  const segCount = count - 1
+  const maxSub = subCfg > 1 ? Math.max(1, Math.min(subCfg, Math.floor(128 / segCount))) : 1
+  let ux, uy, tx, ty
+  if (subCfg > 1 && count > 2) {
+    ux = new Float64Array(segCount)
+    uy = new Float64Array(segCount)
+    tx = new Float64Array(count)
+    ty = new Float64Array(count)
+    for (let i = 0; i < segCount; i++) {
+      const dx = pts[(i + 1) * 3] - pts[i * 3]
+      const dy = pts[(i + 1) * 3 + 1] - pts[i * 3 + 1]
+      const len = Math.hypot(dx, dy) || 1
+      ux[i] = dx / len
+      uy[i] = dy / len
+    }
+    for (let i = 1; i < count - 1; i++) {
+      const sx = ux[i - 1] + ux[i]
+      const sy = uy[i - 1] + uy[i]
+      const sl = Math.hypot(sx, sy)
+      if (sl > 1e-4) {
+        tx[i] = sx / sl; ty[i] = sy / sl
+      } else {
+        tx[i] = ux[i]; ty[i] = uy[i]
+      }
+    }
+    const h0x = 2 * ux[0] - tx[1], h0y = 2 * uy[0] - ty[1]
+    const h0l = Math.hypot(h0x, h0y)
+    tx[0] = h0l > 1e-4 ? h0x / h0l : ux[0]
+    ty[0] = h0l > 1e-4 ? h0y / h0l : uy[0]
+    const hlx = 2 * ux[segCount - 1] - tx[segCount - 1], hly = 2 * uy[segCount - 1] - ty[segCount - 1]
+    const hll = Math.hypot(hlx, hly)
+    tx[count - 1] = hll > 1e-4 ? hlx / hll : ux[segCount - 1]
+    ty[count - 1] = hll > 1e-4 ? hly / hll : uy[segCount - 1]
+  }
+  const ptDistLine = (px, py, ax, ay, bx, by) => {
+    const lx = bx - ax, ly = by - ay
+    const len = Math.hypot(lx, ly)
+    return len > 1e-4 ? Math.abs((px - ax) * ly - (py - ay) * lx) / len : 0
+  }
+
+  const samples = [pts[0], pts[1], pts[2]]
+  for (let i = 0; i < segCount; i++) {
+    const oA = i * 3, oB = (i + 1) * 3
+    const ax = pts[oA], ay = pts[oA + 1], va = pts[oA + 2]
+    const bx = pts[oB], by = pts[oB + 1], vb = pts[oB + 2]
+    const segLen = Math.hypot(bx - ax, by - ay)
+    if (!(segLen > 1e-4)) continue
+    let steps = 1
+    let c1x = ax, c1y = ay, c2x = bx, c2y = by
+    if (subCfg > 1 && count > 2 && ((samples.length / 3) | 0) < 256) {
+      const h = segLen / 3
+      c1x = ax + tx[i] * h
+      c1y = ay + ty[i] * h
+      c2x = bx - tx[i + 1] * h
+      c2y = by - ty[i + 1] * h
+      const dev = Math.max(ptDistLine(c1x, c1y, ax, ay, bx, by), ptDistLine(c2x, c2y, ax, ay, bx, by))
+      const ang = Math.acos(Math.max(-1, Math.min(1, tx[i] * tx[i + 1] + ty[i] * ty[i + 1])))
+      const localCap = ang > 0.8 ? subCfg : maxSub
+      if (dev >= 0.25 || ang >= 0.08) {
+        steps = Math.max(2, Math.min(localCap, Math.ceil(Math.max(segLen / 10, dev / 1.0, ang / 0.1))))
+      }
+    }
+    if (steps === 1) {
+      samples.push(bx, by, vb)
+    } else {
+      for (let s = 1; s <= steps; s++) {
+        const u = s / steps
+        const iu = 1 - u
+        const b0 = iu * iu * iu
+        const b1 = 3 * iu * iu * u
+        const b2 = 3 * iu * u * u
+        const b3 = u * u * u
+        const nx = b0 * ax + b1 * c1x + b2 * c2x + b3 * bx
+        const ny = b0 * ay + b1 * c1y + b2 * c2y + b3 * by
+        const nv = va + (vb - va) * u
+        const last = samples.length
+        if (Math.hypot(nx - samples[last - 3], ny - samples[last - 2]) > 1e-4) {
+          samples.push(nx, ny, nv)
+        } else if (s === steps) {
+          samples[last - 1] = nv
+        }
+      }
+    }
+  }
+
+  const m = (samples.length / 3) | 0
+  if (m < 2) return
+  const halfW = width * 0.5
+  const sux = new Float64Array(m - 1)
+  const suy = new Float64Array(m - 1)
+  for (let i = 0; i < m - 1; i++) {
+    const dx = samples[(i + 1) * 3] - samples[i * 3]
+    const dy = samples[(i + 1) * 3 + 1] - samples[i * 3 + 1]
+    const l = Math.hypot(dx, dy) || 1
+    sux[i] = dx / l
+    suy[i] = dy / l
+  }
+  for (let i = 0; i < m; i++) {
+    let tpx, tpy, dotU = 1
+    if (i === 0) {
+      tpx = sux[0]; tpy = suy[0]
+    } else if (i === m - 1) {
+      tpx = sux[m - 2]; tpy = suy[m - 2]
+    } else {
+      const sx = sux[i - 1] + sux[i]
+      const sy = suy[i - 1] + suy[i]
+      const sl = Math.hypot(sx, sy)
+      if (sl > 1e-4) {
+        tpx = sx / sl; tpy = sy / sl
+        dotU = Math.max(0.75, sux[i] * tpx + suy[i] * tpy)
+      } else {
+        tpx = sux[i]; tpy = suy[i]
+      }
+    }
+    const nx = -tpy, ny = tpx
+    const mw = halfW / dotU
+    const px = samples[i * 3], py = samples[i * 3 + 1], pv = samples[i * 3 + 2]
+    emitPair(px - nx * mw, py - ny * mw, px + nx * mw, py + ny * mw, pv)
+  }
+}
+
+/**
+ * Geometric tangent-based cubic Bezier quad emitter for `ropetrail` along `p.trail`.
+ * Kept alongside `forEachRopeTrailStrip` for fallback / refract path.
+ */
+export function forEachRopeTrailQuad(p, trailCfg, trailSegments, trailSampleDt, sizePx, toWorld, emit) {
+  let prev = null
+  forEachRopeTrailStrip(p, trailCfg, trailSegments, trailSampleDt, sizePx, toWorld, (lx, ly, rx, ry, v) => {
+    const cx = (lx + rx) * 0.5, cy = (ly + ry) * 0.5, w = Math.hypot(rx - lx, ry - ly)
+    if (prev) {
+      const dx = cx - prev.cx, dy = cy - prev.cy, len = Math.hypot(dx, dy)
+      if (len > 1e-4 && w > 0) emit((prev.cx + cx) * 0.5, (prev.cy + cy) * 0.5, Math.atan2(-dx, dy), w, len / w, prev.v, v)
+    }
+    prev = { cx, cy, v }
+  })
+}
+
 
 class Particle {
   constructor() {
@@ -323,6 +493,7 @@ class Particle {
     this.trail = null
     // 距下一次把当前位置推进历史环的剩余时间累加（见 trailSampleDt）
     this.trailClock = 0
+    this.trailShifts = 0
     // 发射序号：rope 渲染器按它把存活粒子连成一条绳（pool 槽位顺序 ≠ 发射顺序）
     this.seq = 0
   }
@@ -533,7 +704,8 @@ export class ParticleSystem {
         const v = parseVec(val)
         this._ov.color = k === 'colorn' ? v : [v[0] / 255, v[1] / 255, v[2] / 255]
       } else if (k === 'size') {
-        this._ov.size = Number(val) || 1
+        const n = val === null || val === undefined || val === '' ? 1 : Number(val)
+        this._ov.size = Number.isFinite(n) ? n : 1
       } else if (k === 'rate') {
         // rate 是**仿真时间缩放（播放速率）**，不是 emitter 发射率倍率（对齐 Mirage
         // ParticleSubSystem::Advance：simulation_time = frame_time·rate）。
@@ -542,11 +714,14 @@ export class ParticleSystem {
         this.timeScale = Number(val)
         if (!Number.isFinite(this.timeScale)) this.timeScale = 1
       } else if (k === 'speed') {
-        this._ov.speed = Number(val) || 1
+        const n = val === null || val === undefined || val === '' ? 1 : Number(val)
+        this._ov.speed = Number.isFinite(n) ? n : 1
       } else if (k === 'lifetime') {
-        this.lifetimeMul = Number(val) || 1
+        const n = val === null || val === undefined || val === '' ? 1 : Number(val)
+        this.lifetimeMul = Number.isFinite(n) ? Math.max(0, n) : 1
       } else if (k === 'brightness') {
-        this._ov.brightness = Number(val) || 1
+        const n = val === null || val === undefined || val === '' ? 1 : Number(val)
+        this._ov.brightness = Number.isFinite(n) ? n : 1
       } else {
         this._ov[k] = val
       }
@@ -690,17 +865,29 @@ export class ParticleSystem {
           this._mapBetweenSeq = 0
           break
         case 'turbulentvelocityrandom':
-          // 用噪声场给初速度方向（雪/雾的自然扩散感来源）。
-          // [we-scene patch] task-29：标签曾被 d9814df 插块吞掉（体落在 break 之后不可达，
-          // 全语料 176 个引用静默失效），2026-10-16 补回。行为证据见
-          // docs/re/we-native-particle-constants.md §2.1（缺省 scale 0.1）。
+          // 用噪声场绕 normal(right) 旋转 forward 向量给初速（AngleAxis(angle * scale + offset, normal) * forward）。
+          // speedmin/speedmax 缺省 100/200（官方预设 ember/ember_small/bubbles1/wildfireembers 均省略两者）。
           this.init.turbulentVelocity = {
             scale: num(z.scale, 0.1),
             offset: num(z.offset, 0),
-            speedMin: num(z.speedmin, 0),
-            speedMax: num(z.speedmax, 0),
-            phaseMax: num(z.phasemax, 0),
+            speedMin: z.speedmin !== undefined && z.speedmin !== null ? num(z.speedmin, 100) : 100,
+            speedMax: z.speedmax !== undefined && z.speedmax !== null
+              ? num(z.speedmax, 200)
+              : z.speedmin !== undefined && z.speedmin !== null
+                ? Math.max(num(z.speedmin, 100), 200)
+                : 200,
+            phaseMin: num(z.phasemin, 0),
+            phaseMax: z.phasemax !== undefined && z.phasemax !== null ? num(z.phasemax, 1) : 1,
             timeScale: num(z.timescale, 0),
+            forward: parseVec(z.forward, [0, 1, 0]),
+            normal: parseVec(
+              z.right !== undefined && z.right !== null
+                ? z.right
+                : z.normal !== undefined && z.normal !== null
+                  ? z.normal
+                  : null,
+              [0, 0, 1],
+            ),
             // 音频处理（实测 Stars_copy1 "0.8 1"）：响度过门槛才施加湍流初速
             audioMode: num(z.audioprocessingmode, 0),
             audioBounds: parseVec(z.audioprocessingbounds, [0, 1]),
@@ -762,7 +949,7 @@ export class ParticleSystem {
             startTime: num(o.starttime, 0),
             endTime: num(o.endtime, 1),
             startValue: num(o.startvalue, 1),
-            endValue: num(o.endvalue, 1),
+            endValue: num(o.endvalue, 0),
           }
           break
         case 'colorchange':
@@ -981,6 +1168,7 @@ export class ParticleSystem {
     for (const p of this.pool) {
       if (!p.trail || p.trail.length !== segs * 3) p.trail = new Float32Array(segs * 3)
       p.trailClock = 0
+      p.trailShifts = 0
     }
   }
 
@@ -1401,10 +1589,11 @@ export class ParticleSystem {
     if (em.kind === 'box') {
       const d = em.distanceMax || [0, 0, 0]
       const dmin = em.distanceMin
-      // boxrandom：在 ±distancemax 的盒内均匀取点（distancemin 存在时作为偏移基准）
-      p.x = o[0] + rand(-d[0], d[0]) + (dmin ? dmin[0] : 0)
-      p.y = o[1] + rand(-d[1], d[1]) + (dmin ? dmin[1] : 0)
-      p.z = o[2] + rand(-d[2], d[2]) + (dmin ? dmin[2] : 0)
+      const dir = em.directions || [1, 1, 1]
+      // boxrandom：在 ±distancemax * directions 的盒内均匀取点（distancemin 存在时作为偏移基准）
+      p.x = o[0] + rand(-d[0], d[0]) * dir[0] + (dmin ? dmin[0] : 0)
+      p.y = o[1] + rand(-d[1], d[1]) * dir[1] + (dmin ? dmin[1] : 0)
+      p.z = o[2] + rand(-d[2], d[2]) * dir[2] + (dmin ? dmin[2] : 0)
     } else {
       // sphererandom：球壳内随机方向 × [distancemin, distancemax] 半径，
       // 再按 directions 各轴缩放（"1 0.03 0" = 几乎水平的一条线）
@@ -1566,8 +1755,8 @@ export class ParticleSystem {
 
     // ---- 初始化器 ----
     const I = this.init
-    const speedMul = this._ov.speed || 1
-    const sizeMul = this._ov.size || 1
+    const speedMul = Number.isFinite(this._ov.speed) ? this._ov.speed : 1
+    const sizeMul = Number.isFinite(this._ov.size) ? this._ov.size : 1
 
     p.life = I.life ? Math.max(0.001, randExp(I.life.min, I.life.max, I.life.exp) * this.lifetimeMul) : 1
     // 无 sizerandom 时官方默认 size=20（Domain/Scene/World.cppm 的 Particle::size），
@@ -1615,10 +1804,38 @@ export class ParticleSystem {
       const tvK = tv.audioMode ? audioGate(tv.audioBounds, this._audioLevel || 0) : 1
       const sp = rand(tv.speedMin, tv.speedMax) * speedMul * tvK
       const t = this.simTime * (tv.timeScale || 0)
-      const nv = noiseVec3(p.x * tv.scale + tv.offset, p.y * tv.scale + tv.offset, t + p.seed * (tv.phaseMax || 0), noiseOctaves(3), this._nv)
-      p.vx += nv[0] * sp
-      p.vy += nv[1] * sp
-      p.vz += nv[2] * sp
+      const phase = rand(tv.phaseMin || 0, tv.phaseMax || 0)
+      const nv = noiseVec3(p.x * 0.005, p.y * 0.005, t + phase, noiseOctaves(3), this._nv)
+      // forward / normal 正交基（退化时回落默认正交轴）
+      let fx = tv.forward[0], fy = tv.forward[1], fz = tv.forward[2]
+      const fl = Math.hypot(fx, fy, fz)
+      if (fl > 1e-6) { fx /= fl; fy /= fl; fz /= fl } else { fx = 0; fy = 1; fz = 0 }
+      let nx = tv.normal[0], ny = tv.normal[1], nz = tv.normal[2]
+      let nl = Math.hypot(nx, ny, nz)
+      if (nl > 1e-6) { nx /= nl; ny /= nl; nz /= nl } else { nx = 0; ny = 0; nz = 1 }
+      let dot = fx * nx + fy * ny + fz * nz
+      if (Math.abs(dot) > 0.999) {
+        if (Math.abs(fz) < 0.9) { nx = 0; ny = 0; nz = 1 } else { nx = 1; ny = 0; nz = 0 }
+        dot = fx * nx + fy * ny + fz * nz
+      }
+      // u = forward 投影到法平面，v = nrm × u
+      let ux = fx - dot * nx, uy = fy - dot * ny, uz = fz - dot * nz
+      const ul = Math.hypot(ux, uy, uz) || 1
+      ux /= ul; uy /= ul; uz /= ul
+      const vx = ny * uz - nz * uy
+      const vy = nz * ux - nx * uz
+      const vz = nx * uy - ny * ux
+      const nu = nv[0] * ux + nv[1] * uy + nv[2] * uz
+      const nvp = nv[0] * vx + nv[1] * vy + nv[2] * vz
+      const noiseAngle = nu !== 0 || nvp !== 0 ? Math.atan2(nvp, nu) : 0
+      const theta = noiseAngle * tv.scale + tv.offset
+      const c = Math.cos(theta), s = Math.sin(theta)
+      const dx = ux * c + vx * s + nx * dot
+      const dy = uy * c + vy * s + ny * dot
+      const dz = uz * c + vz * s + nz * dot
+      p.vx += dx * sp
+      p.vy += dy * sp
+      p.vz += dz * sp
     }
     // [we-scene patch] rotation / angularvelocity 都是 **vec3**：官方 ComputeParticleTangents
     // 用 rotation.xyz 建旋转基（Rz·Rx·Ry），x/y 分量是「精灵朝屏幕里侧倾」——正交投影下
@@ -1706,6 +1923,7 @@ export class ParticleSystem {
         p.trail[i + 2] = p.z
       }
       p.trailClock = 0
+      p.trailShifts = 0
     }
 
     this._aliveCount++
@@ -2060,6 +2278,7 @@ export class ParticleSystem {
         while (p.trailClock >= step && shifts < cap) {
           p.trailClock -= step
           shifts++
+          p.trailShifts = Math.min(cap, (p.trailShifts || 0) + 1)
           for (let i = tr.length - 3; i >= 3; i -= 3) {
             tr[i] = tr[i - 3]
             tr[i + 1] = tr[i - 2]
@@ -2460,14 +2679,21 @@ export class ParticleSystem {
     else for (let i = 0; i < pool.length; i++) if (pool[i].alive) live++
     if (live === 0 || (rope && live < 2)) return
 
-    // ropetrail/spritetrail/sprite：每颗粒子 1 个 quad；rope：相邻粒子连线 (live-1)
-    const instCount = rope ? live - 1 : live
-    const need = instCount * STRIDE
+    // ropetrail 按历史点（含 subdivision 样条细分）展开多段；rope 按发射序连 (live-1) 段；其余每粒子 1 个 quad
+    const subEst = trail ? Math.max(1, Math.min(8, Math.round(trail.subdivision || 1))) : 1
+    const estCount = rope ? Math.max(0, live - 1) : trail ? live * Math.max(1, segs - 1) * subEst : live
+    const need = estCount * STRIDE
     if (!this._data || this._data.length < need) this._data = new Float32Array(Math.max(need, 1024))
-    const data = this._data
+    let data = this._data
     let k = 0
+    const ensure = () => {
+      if (k + STRIDE <= data.length) return
+      const next = new Float32Array(Math.max(data.length * 2, k + STRIDE))
+      next.set(data.subarray(0, k))
+      data = this._data = next
+    }
 
-    const bright = (this._ov.brightness || 1) * (this.overbright ?? 1)
+    const bright = (Number.isFinite(this._ov.brightness) ? this._ov.brightness : 1) * (this.overbright ?? 1)
     // 世界空间系统的位置/速度在 spawn 时已含图层 origin/scale/angle，渲染端只做
     // 投影翻转（视差偏移仍整体生效）；尺寸也不再乘图层 scale（官方几何 size=p.size*0.5）。
     const ws = this.worldSpace
@@ -2502,6 +2728,12 @@ export class ParticleSystem {
       if (matEntry) {
         if (this._renderMaterialShader(gl, matEntry, viewProj, pool, toWorld, sizePx, bright)) return
       }
+    }
+
+    // Connected mitered TRIANGLE_STRIP for non-refract ropetrail: eliminates radial gap wedges on curved paths.
+    if (trail && !(this.refract && this.normalTex && this.normalTex.glTex)) {
+      this._renderRopeTrailStrip(gl, viewProj, pool, trail, toWorld, sizePx, bright)
+      return
     }
 
     if (rope) {
@@ -2551,8 +2783,9 @@ export class ParticleSystem {
     //   ropetrail  factor = min(|v|·length, maxLength)（无 minLength）
     //   spritetrail 同款（带 minLength 夹紧）
     // 写一个 quad 实例（18 float）。width=横向像素，along=纵向拉伸倍数，
-    // vrange=段两端沿贴图 v 的取值
-    const emitQuad = (cx, cy, rot, width, along, v0, v1, p, frame) => {
+    // vrange=段两端沿贴图 v 的取值；rope/ropetrail 横向不吃 spriteStretch，直接 stX=1。
+    const emitQuad = (cx, cy, rot, width, along, v0, v1, p, frame, stX = stretchX) => {
+      ensure()
       data[k++] = cx; data[k++] = cy; data[k++] = 0
       data[k++] = width
       data[k++] = rot
@@ -2560,7 +2793,7 @@ export class ParticleSystem {
       data[k++] = p.g * bright
       data[k++] = p.b * bright
       data[k++] = p.alpha
-      data[k++] = stretchX
+      data[k++] = stX
       data[k++] = along
       data[k++] = frame
       data[k++] = v0
@@ -2577,11 +2810,18 @@ export class ParticleSystem {
       const p = pool[i]
       if (!p.alive) continue
 
-      // ropetrail 与 spritetrail 同构：每颗粒子一个沿当前速度的 quad。
-      // 长度因子 = clamp(|v|·length, ..., maxLength)（官方 ComputeParticleTrailTangents）；
-      // 不是沿 trail 历史折线展开多段。
-      if (trail || spriteTrail) {
-        const cfg = trail || spriteTrail
+      if (trail && p.trail) {
+        forEachRopeTrailQuad(
+          p,
+          trail,
+          this.trailSegments,
+          this.trailSampleDt,
+          sizePx,
+          toWorld,
+          (cx, cy, rot, width, along, v0, v1) => emitQuad(cx, cy, rot, width, along, v0, v1, p, p.frame, 1),
+        )
+      } else if (spriteTrail) {
+        const cfg = spriteTrail
         const c = toWorld(p.x, p.y)
         const c2 = toWorld(p.x + p.vx, p.y + p.vy)
         const dvx = c2[0] - c[0], dvy = c2[1] - c[1]
@@ -2595,6 +2835,9 @@ export class ParticleSystem {
         emitQuad(c[0], c[1], p.rot, sizePx(p.size), stretchY, 0, 1, p, p.frame)
       }
     }
+
+    const drawnCount = (k / STRIDE) | 0
+    if (drawnCount === 0) return
 
     const prog = this._prog
     // [we-scene patch] 显式绑定「最终绘制目标」（MSAA 时是多重采样 FBO，否则
@@ -2695,8 +2938,68 @@ export class ParticleSystem {
     else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
     gl.depthMask(false)
 
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, instCount)
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, drawnCount)
 
+    gl.depthMask(true)
+    gl.disable(gl.BLEND)
+    gl.bindVertexArray(null)
+  }
+
+  _renderRopeTrailStrip(gl, viewProj, pool, trail, toWorld, sizePx, bright) {
+    if (!this._ropeBuilt) this._ropeBuilt = buildRopeTrailProgram(gl)
+    let buf = this._ropeData
+    if (!buf || buf.length < 4096) buf = this._ropeData = new Float32Array(8192)
+    let k = 0
+    const pushV = (x, y, r, g, b, a, u, v) => {
+      if (k + 8 > buf.length) {
+        const next = new Float32Array(buf.length * 2)
+        next.set(buf.subarray(0, k))
+        buf = this._ropeData = next
+      }
+      buf[k++] = x; buf[k++] = y
+      buf[k++] = r; buf[k++] = g; buf[k++] = b; buf[k++] = a
+      buf[k++] = u; buf[k++] = v
+    }
+    for (let i = 0; i < pool.length; i++) {
+      const p = pool[i]
+      if (!p.alive || !p.trail) continue
+      const cr = p.r * bright, cg = p.g * bright, cb = p.b * bright, ca = p.alpha
+      let first = true
+      forEachRopeTrailStrip(p, trail, this.trailSegments, this.trailSampleDt, sizePx, toWorld, (lx, ly, rx, ry, v) => {
+        if (first) {
+          if (k > 0) {
+            const o = k - 8
+            pushV(buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7])
+            pushV(lx, ly, cr, cg, cb, ca, 0, v)
+          }
+          first = false
+        }
+        pushV(lx, ly, cr, cg, cb, ca, 0, v)
+        pushV(rx, ry, cr, cg, cb, ca, 1, v)
+      })
+    }
+    const vertCount = (k / 8) | 0
+    if (vertCount < 4) return
+
+    const built = this._ropeBuilt
+    const prog = built.prog
+    bindParticleFrameTarget(gl)
+    gl.useProgram(prog.prog)
+    gl.bindVertexArray(built.vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, built.vbuf)
+    gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, k), gl.DYNAMIC_DRAW)
+
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindTexture(gl.TEXTURE_2D, this.texture.glTex)
+    if (prog.uniTex) gl.uniform1i(prog.uniTex, 0)
+    if (prog.uniAlbedoR8) gl.uniform1i(prog.uniAlbedoR8, this.albedoR8 ? 1 : 0)
+    if (prog.uniMvp) gl.uniformMatrix4fv(prog.uniMvp, false, viewProj)
+
+    gl.enable(gl.BLEND)
+    if (this.blend === 'additive') gl.blendFunc(gl.SRC_ALPHA, gl.ONE)
+    else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+    gl.depthMask(false)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, vertCount)
     gl.depthMask(true)
     gl.disable(gl.BLEND)
     gl.bindVertexArray(null)
@@ -2773,6 +3076,7 @@ export class ParticleSystem {
         if (this._quadBuf) gl.deleteBuffer(this._quadBuf)
         if (this._prog && this._prog.prog) gl.deleteProgram(this._prog.prog)
       }
+      if (this._ropeBuilt) releaseRopeTrailProgram(gl, this._ropeBuilt)
       if (this._sceneTex) gl.deleteTexture(this._sceneTex)
     } catch (e) {
       /* 上下文可能已丢失 */
@@ -2786,5 +3090,7 @@ export class ParticleSystem {
     this._sceneW = 0
     this._sceneH = 0
     this._built = null
+    this._ropeBuilt = null
+    this._ropeData = null
   }
 }

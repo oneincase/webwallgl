@@ -242,3 +242,80 @@ void main(){
       _slot: slot,
     }
   }
+
+const sharedRopePrograms = new WeakMap()
+
+/** Build (or share per GL context) the connected TRIANGLE_STRIP ribbon program for ropetrail. */
+export function buildRopeTrailProgram(gl) {
+  let slot = sharedRopePrograms.get(gl)
+  if (slot) {
+    slot.refs++
+  } else {
+    const vs = `#version 300 es
+layout(location=0) in vec2 a_pos;
+layout(location=1) in vec4 a_color;
+layout(location=2) in vec2 a_uv;
+uniform mat4 u_mvp;
+out vec2 v_uv;
+out vec4 v_color;
+void main(){
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+  v_uv = a_uv;
+  v_color = a_color;
+}`
+    const fs = `#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform int u_albedoR8;
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 fragColor;
+void main(){
+  vec4 t = texture(u_tex, v_uv);
+  vec3 albedoRgb = u_albedoR8 == 1 ? vec3(1.0) : t.rgb;
+  float albedoA = u_albedoR8 == 1 ? t.r : t.a;
+  fragColor = vec4(albedoRgb * v_color.rgb, albedoA * v_color.a);
+}`
+    const prog = linkProgram(gl, vs, fs, { attribs: [] })
+    slot = {
+      refs: 1,
+      prog: {
+        prog,
+        uniTex: gl.getUniformLocation(prog, 'u_tex'),
+        uniAlbedoR8: gl.getUniformLocation(prog, 'u_albedoR8'),
+        uniMvp: gl.getUniformLocation(prog, 'u_mvp'),
+      },
+    }
+    sharedRopePrograms.set(gl, slot)
+  }
+  const vbuf = gl.createBuffer()
+  const vao = gl.createVertexArray()
+  gl.bindVertexArray(vao)
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbuf)
+  const B = 32
+  gl.enableVertexAttribArray(0)
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, B, 0)
+  gl.enableVertexAttribArray(1)
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, B, 8)
+  gl.enableVertexAttribArray(2)
+  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, B, 24)
+  gl.bindVertexArray(null)
+  return { prog: slot.prog, vbuf, vao, _slot: slot }
+}
+
+/** Release connected ropetrail ribbon program and instance VBO/VAO. */
+export function releaseRopeTrailProgram(gl, built) {
+  if (!built) return
+  try {
+    if (built.vbuf) gl.deleteBuffer(built.vbuf)
+    if (built.vao) gl.deleteVertexArray(built.vao)
+  } catch { /* 上下文可能已丢失 */ }
+  const slot = built._slot
+  if (!slot) return
+  slot.refs--
+  if (slot.refs > 0) return
+  try {
+    if (slot.prog && slot.prog.prog) gl.deleteProgram(slot.prog.prog)
+  } catch { /* 上下文可能已丢失 */ }
+  sharedRopePrograms.delete(gl)
+}
