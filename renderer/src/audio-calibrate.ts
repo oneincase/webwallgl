@@ -105,3 +105,80 @@ export function createSpectrumCalibrator(opts: CalibratorOptions = {}): Spectrum
     },
   }
 }
+
+export type SmootherOptions = {
+  bands?: number
+  /** Fast rise time constant in seconds (default 0.025s). */
+  attackSec?: number
+  /** Smooth fall time constant in seconds (default 0.16s, suppresses 20Hz quantized strobing). */
+  decaySec?: number
+  /** Values below this when target is 0 snap cleanly to 0 (default 1e-4). */
+  zeroSnap?: number
+}
+
+export interface SpectrumSmoother {
+  smooth(
+    srcLeft: ArrayLike<number>,
+    srcRight: ArrayLike<number>,
+    dstLeft: Float32Array,
+    dstRight: Float32Array,
+    n?: number,
+    dtSec?: number,
+    gain?: number,
+  ): void
+  reset(): void
+}
+
+/**
+ * Frame-rate-independent exponential attack/decay envelope smoother across 64 bands.
+ * Eliminates 20 Hz SSE stair-stepping and 0 <-> 1/255 binary strobing on high-gain bars.
+ */
+export function createSpectrumSmoother(opts: SmootherOptions = {}): SpectrumSmoother {
+  const bands = Math.max(1, Math.floor(opts.bands ?? 64))
+  const attackSec = Math.max(0.004, opts.attackSec ?? 0.025)
+  const decaySec = Math.max(0.01, opts.decaySec ?? 0.16)
+  const zeroSnap = Math.max(0, opts.zeroSnap ?? 1e-4)
+
+  const stateL = new Float32Array(bands)
+  const stateR = new Float32Array(bands)
+
+  const stepVal = (prev: number, raw: number, gain: number, aUp: number, aDown: number): number => {
+    const r = Number(raw)
+    const target = Number.isFinite(r) ? Math.max(0, Math.min(1, r * gain)) : 0
+    let next = prev + (target - prev) * (target > prev ? aUp : aDown)
+    if (target === 0 && next < zeroSnap) next = 0
+    return next
+  }
+
+  return {
+    smooth(srcLeft, srcRight, dstLeft, dstRight, n, dtSec, gain = 1) {
+      const len = Math.min(bands, n ?? Math.min(srcLeft.length, srcRight.length), srcLeft.length, srcRight.length)
+      const dt = Math.max(1 / 240, Math.min(0.25, dtSec ?? 1 / 60))
+      const g = Number.isFinite(gain) && gain >= 0 ? gain : 1
+      const aUp = 1 - Math.exp(-dt / attackSec)
+      const aDown = 1 - Math.exp(-dt / decaySec)
+      for (let i = 0; i < len; i++) {
+        const nl = stepVal(stateL[i], srcLeft[i], g, aUp, aDown)
+        const nr = stepVal(stateR[i], srcRight[i], g, aUp, aDown)
+        stateL[i] = nl
+        stateR[i] = nr
+        if (i < dstLeft.length) dstLeft[i] = nl
+        if (i < dstRight.length) dstRight[i] = nr
+      }
+      for (let i = len; i < bands; i++) {
+        const nl = stepVal(stateL[i], 0, 1, aUp, aDown)
+        const nr = stepVal(stateR[i], 0, 1, aUp, aDown)
+        stateL[i] = nl
+        stateR[i] = nr
+        if (i < dstLeft.length) dstLeft[i] = nl
+        if (i < dstRight.length) dstRight[i] = nr
+      }
+    },
+    reset() {
+      stateL.fill(0)
+      stateR.fill(0)
+    },
+  }
+}
+
+export { fillCollapsedSubBass } from "../../shared/audio-bands.mjs"

@@ -6,6 +6,7 @@
  *
  * 接进 scene-mount 后替换 createSimulated*；失败时调用方应回退模拟源。
  */
+import { createSpectrumSmoother, fillCollapsedSubBass } from "./audio-calibrate";
 import { media as mediaMod } from "./vendor";
 
 export type LiveAudioSnapshot = {
@@ -229,6 +230,10 @@ export async function startLiveSystem(opts?: {
   const origin = opts?.origin ?? (typeof location !== "undefined" ? location.origin : "");
   const onArtwork = opts?.onArtwork;
   const audioSnap = zeroBands();
+  const rawLeft64 = new Float32Array(BANDS);
+  const rawRight64 = new Float32Array(BANDS);
+  const audioSmoother = createSpectrumSmoother();
+  let lastPumpMs = 0;
   const mediaSnap = emptyMediaSnapshot();
   const winSnap = { app: "", title: "", url: "", index: 0 };
 
@@ -259,22 +264,32 @@ export async function startLiveSystem(opts?: {
 
   /** media-bridge 频谱帧：64 段 0-255 对数刻度，单声道复制到左右 */
   const applyAudioFrame = (frame: Record<string, unknown> | null | undefined) => {
-    const bands = frame && Array.isArray(frame.bands) ? frame.bands : null;
-    if (!bands || bands.length !== BANDS) return;
-    let levelSum = 0;
+    const rawBands = frame && Array.isArray(frame.bands) ? frame.bands : null;
+    if (!rawBands || rawBands.length !== BANDS) return;
+    const bands = fillCollapsedSubBass(
+      rawBands.map((b) => Math.max(0, Math.min(255, Number(b) || 0))),
+      Number(frame?.sampleRate ?? 16_000),
+    );
     for (let b = 0; b < BANDS; b++) {
-      const v = Math.max(0, Math.min(1, (Number(bands[b]) || 0) / 255));
-      audioSnap.left64[b] = v;
-      audioSnap.right64[b] = v;
-      if (b < 48) levelSum += v;
+      const v = Math.max(0, Math.min(1, bands[b] / 255));
+      rawLeft64[b] = v;
+      rawRight64[b] = v;
     }
-    downsample(audioSnap.left32, audioSnap.left64);
-    downsample(audioSnap.right32, audioSnap.right64);
-    downsample(audioSnap.left16, audioSnap.left64);
-    downsample(audioSnap.right16, audioSnap.right64);
-    audioSnap.level = Math.min(1, levelSum / 48);
-    audioSnap.silent = audioSnap.level < 0.02;
     lastAudioFrameMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (lastPumpMs === 0) {
+      let levelSum = 0;
+      for (let b = 0; b < BANDS; b++) {
+        audioSnap.left64[b] = rawLeft64[b];
+        audioSnap.right64[b] = rawRight64[b];
+        if (b < 48) levelSum += rawLeft64[b];
+      }
+      downsample(audioSnap.left32, audioSnap.left64);
+      downsample(audioSnap.right32, audioSnap.right64);
+      downsample(audioSnap.left16, audioSnap.left64);
+      downsample(audioSnap.right16, audioSnap.right64);
+      audioSnap.level = Math.min(1, levelSum / 48);
+      audioSnap.silent = audioSnap.level < 0.02;
+    }
   };
 
   /** 采集端状态由宿主随媒体载荷下发（denied/unavailable 时频谱恒静默） */
@@ -413,11 +428,13 @@ export async function startLiveSystem(opts?: {
     audio: {
       snapshot: audioSnap,
       pump: () => {
-        // 快照由 SSE 帧写入；这里只负责断流检测：帧停了就归零，
-        // 别把最后一帧频谱冻在画面上
+        // 快照由 SSE 帧写入，经每帧包络平滑插值再下发；断流超过阈值后归零
         if (disposed || !lastAudioFrameMs) return;
         const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
         if (nowMs - lastAudioFrameMs > AUDIO_STALE_MS) {
+          rawLeft64.fill(0);
+          rawRight64.fill(0);
+          audioSmoother.reset();
           audioSnap.left64.fill(0);
           audioSnap.right64.fill(0);
           audioSnap.left32.fill(0);
@@ -426,7 +443,20 @@ export async function startLiveSystem(opts?: {
           audioSnap.right16.fill(0);
           audioSnap.level = 0;
           audioSnap.silent = true;
+          lastPumpMs = 0;
+          return;
         }
+        const dtSec = lastPumpMs > 0 ? (nowMs - lastPumpMs) / 1000 : 1 / 60;
+        lastPumpMs = nowMs;
+        audioSmoother.smooth(rawLeft64, rawRight64, audioSnap.left64, audioSnap.right64, BANDS, dtSec);
+        downsample(audioSnap.left32, audioSnap.left64);
+        downsample(audioSnap.right32, audioSnap.right64);
+        downsample(audioSnap.left16, audioSnap.left64);
+        downsample(audioSnap.right16, audioSnap.right64);
+        let levelSum = 0;
+        for (let b = 0; b < 48; b++) levelSum += audioSnap.left64[b];
+        audioSnap.level = Math.min(1, levelSum / 48);
+        audioSnap.silent = audioSnap.level < 0.02;
       },
     },
     media: {

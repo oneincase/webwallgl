@@ -1,6 +1,6 @@
 // Stage 2 & Sound Stage: Audio simulation/bridge/calibrator, media snapshots/controls,
 // window title simulation, liveSystem attachment, sound layers & BGM AnalyserNode integration.
-import { createSpectrumCalibrator } from "../audio-calibrate";
+import { createSpectrumCalibrator, createSpectrumSmoother } from "../audio-calibrate";
 import { createBgmAnalyser, mergeBgmBands } from "../bgm-analyser";
 import { startLiveSystem, type LiveSystemHandle } from "../live-system";
 import { effectiveUserVolume, reapplyVolume, reportDiag, type Runtime } from "../shell";
@@ -137,6 +137,7 @@ export function mountAudioMediaStage(assets: AssetsStage): AudioMediaStage {
       }
     };
     const calib = createSpectrumCalibrator();
+    const smoother = createSpectrumSmoother();
     let lastPumpMs = 0;
     return {
       active: false,
@@ -146,6 +147,7 @@ export function mountAudioMediaStage(assets: AssetsStage): AudioMediaStage {
         if (!src || !src.left || !src.right) {
           this.active = false;
           calib.reset();
+          smoother.reset();
           return;
         }
         const n = Math.min(64, src.left.length, src.right.length);
@@ -154,21 +156,12 @@ export function mountAudioMediaStage(assets: AssetsStage): AudioMediaStage {
         lastPumpMs = nowMs;
         const gain = calib.gainFor(src.left, src.right, n, dtSec);
         calibGainRef.current = gain;
+        smoother.smooth(src.left, src.right, snapshot.left64, snapshot.right64, n, dtSec, gain);
         let sum = 0;
-        for (let i = 0; i < n; i++) {
-          const l = Math.min(1, (src.left[i] || 0) * gain);
-          const r = Math.min(1, (src.right[i] || 0) * gain);
-          snapshot.left64[i] = l;
-          snapshot.right64[i] = r;
-          snapshot.preL64[i] = l;
-          snapshot.preR64[i] = r;
-          if (i < 48) sum += l;
-        }
-        for (let i = n; i < 64; i++) {
-          snapshot.left64[i] = 0;
-          snapshot.right64[i] = 0;
-          snapshot.preL64[i] = 0;
-          snapshot.preR64[i] = 0;
+        for (let i = 0; i < 64; i++) {
+          snapshot.preL64[i] = snapshot.left64[i];
+          snapshot.preR64[i] = snapshot.right64[i];
+          if (i < 48) sum += snapshot.left64[i];
         }
         down(snapshot.left32, snapshot.left64);
         down(snapshot.right32, snapshot.right64);

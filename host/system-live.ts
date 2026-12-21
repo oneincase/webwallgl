@@ -24,6 +24,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { fillCollapsedSubBass } from "../shared/audio-bands.mjs";
 import { installedMediaBridgePath, mediaBridgeAsset } from "./media-bridge-release.mjs";
 import {
   lookupOnlineArtwork,
@@ -432,11 +433,16 @@ function handleBridgeEvent(msg: Record<string, unknown>) {
   } else if (event === "spectrum") {
     const frame = (msg.frame ?? null) as Record<string, unknown> | null;
     if (frame && Array.isArray(frame.bands) && frame.bands.length === 64) {
+      const sampleRate = Number(frame.sampleRate ?? 16000);
+      const bands = fillCollapsedSubBass(
+        frame.bands.map((b) => Math.max(0, Math.min(255, Number(b) || 0))),
+        sampleRate,
+      );
       recordAudioFrame({
-        bands: frame.bands.map((b) => Math.max(0, Math.min(255, Number(b) || 0))),
+        bands,
         peak: Number(frame.peak ?? 0),
         rms: Number(frame.rms ?? 0),
-        sampleRate: Number(frame.sampleRate ?? 16000),
+        sampleRate,
         tsMs: Number(frame.tsMs ?? Date.now()),
       });
     }

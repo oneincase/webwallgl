@@ -97,13 +97,27 @@ const { check, errors } = createChecker();
 // 宿主真实频谱典型量级 0.1~0.3，而作者按「强段均值 0.5~0.8」设计阈值；标定器
 // 用滚动峰值把真实音频抬到该量级（用户实测：不标定时真实音谱反馈明显弱于内置）。
 {
-  const { createSpectrumCalibrator } = await import(
-    new URL("../renderer/src/audio-calibrate.ts", import.meta.url)
-  ).catch(() => ({ createSpectrumCalibrator: null }))
-  if (!createSpectrumCalibrator) {
-    // TS 源码在 Node 下不可直接 import 时跳过（浏览器侧由 typecheck 保障）
-    console.log("  [skip] audio-calibrate.ts 需 TS 运行时，跳过（浏览器侧生效）")
-  } else {
+  const { build } = await import("esbuild")
+  const { pathToFileURL } = await import("node:url")
+  const calOut = await build({
+    entryPoints: [join(ROOT, "renderer/src/audio-calibrate.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  })
+  const calTmp = join(ROOT, "scripts", `.tmp-calib-${process.pid}.mjs`)
+  fs.writeFileSync(calTmp, calOut.outputFiles[0].text)
+  let calMod = {}
+  try {
+    calMod = await import(pathToFileURL(calTmp).href)
+  } finally {
+    fs.unlinkSync(calTmp)
+  }
+  const { createSpectrumCalibrator, createSpectrumSmoother, fillCollapsedSubBass } = calMod
+  check(typeof createSpectrumCalibrator === "function" && typeof createSpectrumSmoother === "function" && typeof fillCollapsedSubBass === "function", "audio-calibrate 导出齐全")
+  {
     const mk = (peak) => {
       const l = new Float32Array(64)
       const r = new Float32Array(64)
@@ -157,6 +171,45 @@ const { check, errors } = createChecker();
       const a = run()
       const b = run()
       check(a.every((v, i) => v === b[i]), "标定器必须确定性（同输入同增益）")
+    }
+    // (e) 时域包络平滑：抑制 20Hz 量化 `0 <-> 1/255` 频闪，且静音最终归零
+    if (createSpectrumSmoother) {
+      const sm = createSpectrumSmoother()
+      const dl = new Float32Array(64)
+      const dr = new Float32Array(64)
+      const pulseL = new Float32Array(64)
+      const zeroL = new Float32Array(64)
+      pulseL[0] = 2 / 255
+      sm.smooth(pulseL, pulseL, dl, dr, 64, 1 / 60, 1)
+      const firstHit = dl[0]
+      sm.smooth(zeroL, zeroL, dl, dr, 64, 1 / 60, 1)
+      const after1Drop = dl[0]
+      sm.smooth(zeroL, zeroL, dl, dr, 64, 1 / 60, 1)
+      const after2Drop = dl[0]
+      check(
+        firstHit > 0.002 && after1Drop > 0.001 && after2Drop > 0.0005 && after1Drop < firstHit && after2Drop < after1Drop,
+        `20Hz 单帧阶跃掉零时包络应连续衰减（防止 #547 黑/白频闪），实得 [${firstHit.toFixed(5)}, ${after1Drop.toFixed(5)}, ${after2Drop.toFixed(5)}]`,
+      )
+      for (let f = 0; f < 180; f++) sm.smooth(zeroL, zeroL, dl, dr, 64, 1 / 60, 1)
+      check(dl[0] === 0 && dr[0] === 0, `持续静音后包络必须归零（实得 ${dl[0]}）`)
+    }
+    // (f) 16 kHz FFT 低频塌陷补齐：只从 47-63Hz（4..5）向塌陷的 31Hz 槽（0..3）补齐且幂等，1kHz 不泄漏、48kHz 不动
+    if (fillCollapsedSubBass) {
+      const bass16k = new Array(64).fill(0)
+      bass16k[4] = 80
+      bass16k[5] = 60
+      fillCollapsedSubBass(bass16k, 16_000)
+      const once0 = bass16k[0]
+      fillCollapsedSubBass(bass16k, 16_000)
+      check(once0 >= 55 && bass16k[0] === once0 && bass16k[3] >= bass16k[0], `16kHz 塌陷槽应从 audible 低音补齐且幂等（[0]=${bass16k[0]}, [3]=${bass16k[3]}）`)
+      const tone1k = new Array(64).fill(0)
+      tone1k[26] = 200
+      fillCollapsedSubBass(tone1k, 16_000)
+      check(tone1k[0] === 0 && tone1k[3] === 0, "1kHz 中高频单音不得向低音第 0..3 段泄漏")
+      const hi48k = new Array(64).fill(0)
+      hi48k[4] = 80
+      fillCollapsedSubBass(hi48k, 48_000)
+      check(hi48k[0] === 0, "48kHz 采样率不改写第 0 段")
     }
   }
 }
