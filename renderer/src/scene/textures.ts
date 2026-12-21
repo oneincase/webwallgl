@@ -92,6 +92,7 @@ export function attachBuiltinMatTint(layer: RuntimeLayer, material: RuntimeMater
 
 export type TexturesStage = {
   textures: Map<string, any>;
+  markSpriteTex: (name: unknown) => void;
   loadTex: (name: string) => Promise<any | null>;
   uploadThumbnailBitmap: (bmp: ImageBitmap | HTMLImageElement, w: number, h: number) => any;
   propTexSlots: Set<string>;
@@ -248,10 +249,20 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     const h = (c.clientHeight || window.innerHeight || 720) * dpr;
     return Math.max(w, h);
   };
+  const spriteTexNames = new Set<string>();
+  const markSpriteTex = (name: unknown): void => {
+    if (typeof name === "string" && name && !name.startsWith("util/") && !name.startsWith("_rt_")) {
+      spriteTexNames.add(name);
+    }
+  };
+  const hasSpriteTexFrames = (parsedTex: any, texName?: string): boolean => {
+    if (!parsedTex?.frames?.list?.length) return false;
+    return !texName || spriteTexNames.has(texName);
+  };
   const normalizedResScale = (name: string): number => texResScale(name, resScaleBase, resScaleNormal);
-  const texNativeLong = (parsedTex: any): number => {
+  const texNativeLong = (parsedTex: any, texName?: string): number => {
     const im0 = parsedTex?.images?.[0]?.[0];
-    const hasFrames = !!parsedTex?.frames?.list?.length;
+    const hasFrames = hasSpriteTexFrames(parsedTex, texName);
     return hasFrames
       ? Math.max(Number(im0?.width || 0), Number(im0?.height || 0))
       : Math.max(Number(parsedTex?.width || 0), Number(parsedTex?.height || 0), 0) ||
@@ -269,7 +280,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     return { width: Number(parsedTex?.width || w), height: Number(parsedTex?.height || h) };
   };
   const texTargetLong = (R: number, parsedTex: any, texName: string, noScale: boolean): number => {
-    const native = texNativeLong(parsedTex);
+    const native = texNativeLong(parsedTex, texName);
     if (resOff || noScale) return native;
     const cap = targetLong(native, R);
     const need = texFootprint.get(texName) || 0;
@@ -280,7 +291,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     const image = parsedTex?.images?.[0];
     if (!image) return 0;
     const im0 = image[0];
-    const hasFrames = !!parsedTex?.frames?.list?.length;
+    const hasFrames = hasSpriteTexFrames(parsedTex, texName);
     const contentLong = hasFrames
       ? Math.max(Number(im0?.width || 0), Number(im0?.height || 0))
       : Math.max(Number(parsedTex?.width || 0), Number(parsedTex?.height || 0), 0) ||
@@ -775,7 +786,8 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       });
       const pngNative = Math.max(Number(m.width || 0), Number(m.height || 0)) || 1;
       const pngSkip =
-        !!parsedTex?.frames?.list?.length || isSmallTexture(Number(m.width || 0), Number(m.height || 0));
+        (!!parsedTex?.frames?.list?.length && spriteTexNames.has(name)) ||
+        isSmallTexture(Number(m.width || 0), Number(m.height || 0));
       noScale = pngSkip;
       const pngTarget = pngSkip ? pngNative : texTargetLong(normalizedResScale(name), parsedTex, name, noScale) || pngNative;
       const pngScale = Math.min(1, pngTarget / pngNative);
@@ -854,8 +866,9 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       return null;
     } else {
       const rawPix = parsedTex?.images?.[0]?.[0];
+      const keepFrames = hasSpriteTexFrames(parsedTex, name);
       const rawSkip =
-        !!parsedTex?.frames?.list?.length ||
+        (!!parsedTex?.frames?.list?.length && keepFrames) ||
         isSmallTexture(Number(rawPix?.width || 0), Number(rawPix?.height || 0));
       noScale = rawSkip;
       const R = rawSkip ? 1 : normalizedResScale(name);
@@ -905,9 +918,13 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
           }
         }
       }
-      const m0 = (entry
+      const rawM0 = (entry
         ? null
         : tex.decodeMipLevel(parsedTex, baseLevel)) as { width: number; height: number; rgba?: Uint8Array; png?: unknown; image?: unknown; video?: unknown; level?: number } | null;
+      const m0 =
+        rawM0 && !keepFrames && parsedTex.frames?.list?.length && rawM0.rgba !== undefined
+          ? (tex.cropDecodedMipToTex(parsedTex, rawM0) as typeof rawM0)
+          : rawM0;
       const r8Native =
         !entry &&
         texR8On &&
@@ -917,7 +934,12 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
         m0 != null &&
         m0.png === undefined && m0.image === undefined && m0.video === undefined;
       if (!entry && m0 && (m0.png !== undefined || m0.image !== undefined || m0.video !== undefined)) {
-        const m00 = tex.decodeMip0(parsedTex) as { width: number; height: number; rgba: Uint8Array };
+        const rawM00 = tex.decodeMip0(parsedTex) as { width: number; height: number; rgba?: Uint8Array };
+        const m00 = (
+          !keepFrames && parsedTex.frames?.list?.length && rawM00.rgba !== undefined
+            ? tex.cropDecodedMipToTex(parsedTex, rawM00)
+            : rawM00
+        ) as { width: number; height: number; rgba: Uint8Array };
         entry = {
           glTex: rnd.makeTextureMip(renderer.gl, [m00], rg88),
           width: m00.width,
@@ -995,11 +1017,13 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       }
     }
     if (!entry) return null;
+    const activeFrames = hasSpriteTexFrames(parsedTex, name) ? (parsedTex.frames.list as unknown[]) : null;
+    const ignoredFrames = !!parsedTex.frames?.list?.length && !activeFrames;
     entry.clampUvs = (Number(parsedTex.flags) & 2) !== 0;
-    entry.declaredWidth = parsedTex.textureWidth;
-    entry.declaredHeight = parsedTex.textureHeight;
-    if (parsedTex.frames?.list?.length) {
-      const fl = parsedTex.frames.list as unknown[];
+    entry.declaredWidth = ignoredFrames ? (parsedTex.width || parsedTex.textureWidth) : parsedTex.textureWidth;
+    entry.declaredHeight = ignoredFrames ? (parsedTex.height || parsedTex.textureHeight) : parsedTex.textureHeight;
+    if (activeFrames) {
+      const fl = activeFrames;
       (fl as unknown as Record<string, unknown>).atlasWidth = entry.width;
       (fl as unknown as Record<string, unknown>).atlasHeight = entry.height;
       const fr0 = fl[0] as { width?: number; height?: number } | undefined;
@@ -1044,7 +1068,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       size: `${entry.width}x${entry.height}`,
       scale: entry.resourceScale,
       level: entry.mipLevel ?? 0,
-      native: texNativeLong(parsedTex),
+      native: texNativeLong(parsedTex, name),
       need: Math.round(texFootprint.get(name) || 0),
       target: texTargetLong(entry.resourceScale, parsedTex, name, noScale),
     });
@@ -1052,7 +1076,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     reportDiag(
       rt,
       cfg,
-      `tex '${name}': ${entry.width}x${entry.height} declared=${entry.declaredWidth}x${entry.declaredHeight} R=${entry.resourceScale} lvl=${entry.mipLevel ?? 0} frames=${Array.isArray(entry.frames) ? entry.frames.length : "none"} video=${!!entry.videoCtl}`,
+      `tex '${name}': ${entry.width}x${entry.height} declared=${entry.declaredWidth}x${entry.declaredHeight} R=${entry.resourceScale} lvl=${entry.mipLevel ?? 0} frames=${Array.isArray(entry.frames) ? entry.frames.length : ignoredFrames ? `ignored(${parsedTex.frames.list.length})` : "none"} video=${!!entry.videoCtl}`,
       "info",
     );
     return entry;
@@ -1154,21 +1178,99 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     },
   });
 
+  const hasTextureAnimScript = (val: unknown, depth = 0): boolean => {
+    if (depth > 6 || !val || typeof val !== "object") return false;
+    if (Array.isArray(val)) return val.some((item) => hasTextureAnimScript(item, depth + 1));
+    const rec = val as Record<string, unknown>;
+    if (typeof rec.script === "string" && /getTextureAnimation/.test(rec.script)) return true;
+    for (const child of Object.values(rec)) {
+      if (hasTextureAnimScript(child, depth + 1)) return true;
+    }
+    return false;
+  };
+  const collectParticleSpriteTex = async (
+    particlePath: string,
+    depth = 0,
+    seen = new Set<string>(),
+  ): Promise<void> => {
+    if (depth > 3 || !particlePath || seen.has(particlePath)) return;
+    seen.add(particlePath);
+    const entry = await readAsset(particlePath);
+    if (!entry) return;
+    try {
+      const part = JSON.parse(readText(entry)) as { material?: string; children?: Array<{ name?: string }> };
+      if (part?.material) {
+        const matEntry = await readAsset(part.material);
+        const mat = matEntry ? (readMaterialDoc(matEntry) as RuntimeMaterialDoc | null) : null;
+        for (const tn of mat?.passes?.[0]?.textures || []) markSpriteTex(tn);
+      }
+      for (const ch of part?.children || []) {
+        if (typeof ch?.name === "string" && ch.name) await collectParticleSpriteTex(ch.name, depth + 1, seen);
+      }
+    } catch {}
+  };
+  const resolveImageLayerSpec = async (layer: RuntimeLayer) => {
+    if (!layer.image) return null;
+    let model: unknown;
+    if (eff.BUILTIN_MODELS[layer.image]) {
+      model = eff.BUILTIN_MODELS[layer.image];
+    } else {
+      const modelEntry = await readAsset(layer.image);
+      if (!modelEntry) return null;
+      model = JSON.parse(readText(modelEntry));
+    }
+    scn.applySolidFromModel(layer, model);
+    const mat = scn.resolveMaterial(model, scn.skinIndexOf(layer.srcObject));
+    if (!mat) return null;
+    let material: RuntimeMaterialDoc | null = null;
+    if (eff.BUILTIN_MATERIALS[mat.materialPath]) {
+      material = eff.BUILTIN_MATERIALS[mat.materialPath] as RuntimeMaterialDoc;
+    } else {
+      const matEntry = await readAsset(mat.materialPath);
+      if (!matEntry) {
+        if (layer.solid && eff.BUILTIN_MATERIALS["materials/util/solidlayer.json"]) {
+          material = eff.BUILTIN_MATERIALS["materials/util/solidlayer.json"] as RuntimeMaterialDoc;
+        } else {
+          return null;
+        }
+      } else {
+        material = readMaterialDoc(matEntry) as RuntimeMaterialDoc | null;
+      }
+    }
+    return { model, material };
+  };
+  const imageLayerSpecs = new Map<number, { model: unknown; material: RuntimeMaterialDoc | null }>();
+  for (let li = 0; li < scene.layers.length; li++) {
+    const layer = scene.layers[li];
+    if (!layer) continue;
+    if (typeof layer.particle === "string" && layer.particle) {
+      await collectParticleSpriteTex(layer.particle);
+    }
+    if (!layer.image) continue;
+    try {
+      const spec = await resolveImageLayerSpec(layer);
+      if (!spec) continue;
+      imageLayerSpecs.set(li, spec);
+      const pass0 = spec.material?.passes?.[0];
+      const spriteByCombo = Object.entries(pass0?.combos || {}).some(
+        ([k, v]) => k.toLowerCase() === "spritesheet" && Number(v) === 1,
+      );
+      if (!spriteByCombo && !hasTextureAnimScript(layer.srcObject)) continue;
+      const instTexSlots = layer.srcObject?.instance?.textures as Array<string | null> | undefined;
+      const inst0 = typeof instTexSlots?.[0] === "string" ? instTexSlots[0] : null;
+      markSpriteTex(inst0 && !inst0.startsWith("util/") && !inst0.startsWith("_rt_") ? inst0 : pass0?.textures?.[0]);
+    } catch {}
+  }
+
   let loadedTex = 0;
   const texJobs: Promise<unknown>[] = [];
   for (let li = 0; li < scene.layers.length; li++) {
     const layer = scene.layers[li];
     if (!layer.image) continue;
     try {
-      let model: unknown;
-      if (eff.BUILTIN_MODELS[layer.image]) {
-        model = eff.BUILTIN_MODELS[layer.image];
-      } else {
-        const modelEntry = await readAsset(layer.image);
-        if (!modelEntry) continue;
-        model = JSON.parse(readText(modelEntry));
-      }
-      scn.applySolidFromModel(layer, model);
+      const spec = imageLayerSpecs.get(li) ?? (await resolveImageLayerSpec(layer));
+      if (!spec) continue;
+      const { model, material } = spec;
       const instUt = layer.srcObject?.instance?.usertextures as
         | Array<{ name?: string; type?: string } | null>
         | undefined;
@@ -1187,23 +1289,6 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
         const m = model as { width: number; height: number };
         if ((layer.size?.[0] || 0) === 0 && (layer.size?.[1] || 0) === 0 && m.width > 0 && m.height > 0) {
           layer.size = [m.width, m.height];
-        }
-      }
-      const mat = scn.resolveMaterial(model, scn.skinIndexOf(layer.srcObject));
-      if (!mat) continue;
-      let material: RuntimeMaterialDoc | null = null;
-      if (eff.BUILTIN_MATERIALS[mat.materialPath]) {
-        material = eff.BUILTIN_MATERIALS[mat.materialPath] as RuntimeMaterialDoc;
-      } else {
-        const matEntry = await readAsset(mat.materialPath);
-        if (!matEntry) {
-          if (layer.solid && eff.BUILTIN_MATERIALS["materials/util/solidlayer.json"]) {
-            material = eff.BUILTIN_MATERIALS["materials/util/solidlayer.json"] as RuntimeMaterialDoc;
-          } else {
-            continue;
-          }
-        } else {
-          material = readMaterialDoc(matEntry) as RuntimeMaterialDoc | null;
         }
       }
       const pass = (material as {
@@ -1244,6 +1329,9 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
             layer.lightingEnabled = true;
           }
         }
+      }
+      if (!layer.spriteSheet && hasTextureAnimScript(layer.srcObject)) {
+        layer.spriteSheet = true;
       }
       if (layer.lightingEnabled && typeof pass?.shader === "string") {
         layer.lightShader = pass.shader;
@@ -1543,6 +1631,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
 
   return {
     textures,
+    markSpriteTex,
     loadTex,
     uploadThumbnailBitmap,
     propTexSlots,

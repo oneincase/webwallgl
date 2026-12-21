@@ -59,6 +59,20 @@ export function decodeMip0(tex) {
  * 裁剪规则只在 level 0 生效：POT 对齐填充只出现在 level 0 的量级上，
  * 且帧表路径本来就不裁（见 decodeMip0 的长注释）。
  */
+/**
+ * 按 TEXI 头部声明的内容尺寸（按 mip 级折算 2^k）裁掉 POT 对齐填充。
+ * 与 decodeMipLevel 默认的 `!tex.frames?.list?.length` 规则同源：无 TEXS 或消费方
+ * 未按序列帧采样时，必须裁成内容矩形（1527827385）；真序列帧 / 粒子图集保留 mip0。
+ */
+export function cropDecodedMipToTex(tex, mip) {
+  if (!mip || !mip.rgba) return mip
+  const k = Math.max(0, Math.floor(mip.level) || 0)
+  const sw = Math.min(mip.width, Math.max(1, Math.round((tex.width || mip.width) / 2 ** k)))
+  const sh = Math.min(mip.height, Math.max(1, Math.round((tex.height || mip.height) / 2 ** k)))
+  if (mip.width === sw && mip.height === sh) return mip
+  return { ...mip, width: sw, height: sh, rgba: cropRgba(mip.rgba, mip.width, mip.height, sw, sh) }
+}
+
 export function decodeMipLevel(tex, level) {
   const image = tex.images[0];
   if (!image || image.length === 0) throw new Error('无图像数据');
@@ -74,14 +88,11 @@ export function decodeMipLevel(tex, level) {
   // 内容 1920×1080 在左上角）。每一级的 mip 画布同样是填充过的（1024×1024、512×512…），
   // 所以要按 2^k 折算内容尺寸再裁。**漏裁的症状**：四边形按整个填充画布采样，图像缩到
   // 左上角、右侧/下方露出 clearcolor，看起来「缩小变形」（用户 2026-09-20 报的就是这个）。
+  const out = { width: m.width, height: m.height, rgba, level: k };
   if (!tex.frames?.list?.length) {
-    const sw = Math.min(m.width, Math.max(1, Math.round((tex.width || m.width) / 2 ** k)));
-    const sh = Math.min(m.height, Math.max(1, Math.round((tex.height || m.height) / 2 ** k)));
-    if (m.width !== sw || m.height !== sh) {
-      return { width: sw, height: sh, rgba: cropRgba(rgba, m.width, m.height, sw, sh), level: k };
-    }
+    return cropDecodedMipToTex(tex, out);
   }
-  return { width: m.width, height: m.height, rgba, level: k };
+  return out;
 }
 
 export function decodeMips(tex) {

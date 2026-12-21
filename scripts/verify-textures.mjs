@@ -16,7 +16,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { readSceneSources } from "./lib/verify-kit.mjs";
+import { LIB, dec, readSceneSources } from "./lib/verify-kit.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -2202,10 +2202,374 @@ async function texPreviewMutations() {
   check(after === before, `变异只发生在内存里：真实文件 sha256 前后一致（${before.slice(0, 12)}…）`);
 }
 
+/**
+ * 构造带 POT 填充且尾部附带 TEXS0002 帧表的 ARGB8888 .tex（含 mip0 + mip1）：
+ *   · [0..cw, 0..ch] 内容区填 `[10, 20, 30, 255]`
+ *   · 其余填充区填哨兵 `[255, 0, 255, 0]`（若未裁剪即泄露到上传像素）
+ */
+function buildSpuriousTexsPad({ cw = 20, ch = 12, pw = 32, ph = 16 } = {}) {
+  const fillMip = (mw, mh, acw, ach) => {
+    const buf = Buffer.alloc(mw * mh * 4);
+    for (let y = 0; y < mh; y++) {
+      for (let x = 0; x < mw; x++) {
+        const i = (y * mw + x) * 4;
+        if (x < acw && y < ach) {
+          buf[i] = 10; buf[i + 1] = 20; buf[i + 2] = 30; buf[i + 3] = 255;
+        } else {
+          buf[i] = 255; buf[i + 1] = 0; buf[i + 2] = 255; buf[i + 3] = 0;
+        }
+      }
+    }
+    return buf;
+  };
+  const u32b = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0); return b; };
+  const i32b = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v | 0); return b; };
+  const f32b = (v) => { const b = Buffer.alloc(4); b.writeFloatLE(v); return b; };
+
+  const head = Buffer.alloc(46);
+  head.write("TEXV0005\0", 0, "latin1");
+  head.write("TEXI0001\0", 9, "latin1");
+  head.writeUInt32LE(0, 18); // ARGB8888
+  head.writeUInt32LE(6, 22); // clampUvs | isGif
+  head.writeUInt32LE(pw, 26); // textureWidth
+  head.writeUInt32LE(ph, 30); // textureHeight
+  head.writeUInt32LE(cw, 34); // width
+  head.writeUInt32LE(ch, 38); // height
+
+  const m0 = fillMip(pw, ph, cw, ch);
+  const m1w = Math.max(1, pw >> 1), m1h = Math.max(1, ph >> 1);
+  const m1 = fillMip(m1w, m1h, Math.round(cw / 2), Math.round(ch / 2));
+
+  // TEXS0002：2 帧 8×8、duration=0（1527827385 同构）
+  const texsFrames = [];
+  for (let i = 0; i < 2; i++) {
+    texsFrames.push(
+      f32b(0), f32b(0), f32b(i * 8), f32b(0),
+      f32b(8), f32b(0), f32b(0), f32b(8),
+    );
+  }
+  return new Uint8Array(Buffer.concat([
+    head,
+    Buffer.from("TEXB0003\0", "latin1"),
+    u32b(1), // imageCount
+    i32b(-1), // freeImageFormat
+    u32b(2), // mipCount
+    u32b(pw), u32b(ph), u32b(0), i32b(m0.length), i32b(m0.length), m0,
+    u32b(m1w), u32b(m1h), u32b(0), i32b(m1.length), i32b(m1.length), m1,
+    Buffer.from("TEXS0002\0", "latin1"),
+    u32b(2),
+    ...texsFrames,
+  ]));
+}
+
+async function withMockBrowserEnv(fn) {
+  const hadWin = "window" in globalThis;
+  const hadDoc = "document" in globalThis;
+  const hadLoc = "location" in globalThis;
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevPerf = globalThis.performance;
+  const loc = { search: "" };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    location: loc,
+    addEventListener() {},
+    removeEventListener() {},
+    setInterval: () => 0,
+    clearInterval() {},
+  };
+  globalThis.document = {
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: () => ({ getContext: () => null, style: {} }),
+    body: { appendChild() {} },
+    hidden: false,
+  };
+  globalThis.location = loc;
+  if (!globalThis.performance) globalThis.performance = { now: () => 0 };
+  try {
+    return await fn();
+  } finally {
+    if (!hadWin) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (!hadDoc) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (!hadLoc) delete globalThis.location;
+    else globalThis.location = prevLoc;
+    if (prevPerf === undefined) delete globalThis.performance;
+  }
+}
+
+async function loadTexturesStageModule(mutations = []) {
+  let src = fs.readFileSync(join(ROOT, "renderer/src/scene/textures.ts"), "utf8");
+  for (const [from, to] of mutations) {
+    const hits = src.split(from).length - 1;
+    if (hits !== 1) throw new Error(`变异锚点必须唯一命中（命中 ${hits} 次）：${JSON.stringify(from.slice(0, 64))}`);
+    src = src.replace(from, to);
+  }
+  const out = await build({
+    stdin: { contents: src, resolveDir: join(ROOT, "renderer/src/scene"), loader: "ts" },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  });
+  const tmp = join(ROOT, "scripts", `.tmp-textures-stage-${process.pid}-${Math.random().toString(36).slice(2)}.mjs`);
+  fs.writeFileSync(tmp, out.outputFiles[0].text);
+  try {
+    return await withMockBrowserEnv(() => import(pathToFileURL(tmp).href));
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+}
+
+async function runSyntheticMountTexCase(mountTexturesStage, { layers, files }) {
+  const enc = new TextEncoder();
+  const mockGl = {
+    TEXTURE_2D: 0x0de1, RGBA: 0x1908, UNSIGNED_BYTE: 0x1401,
+    LINEAR: 0x2601, LINEAR_MIPMAP_LINEAR: 0x2703, CLAMP_TO_EDGE: 0x812f, REPEAT: 0x2901, UNPACK_ALIGNMENT: 0x0cf5,
+    createTexture: () => ({}),
+    bindTexture() {},
+    texParameteri() {},
+    texImage2D() {},
+    generateMipmap() {},
+    pixelStorei() {},
+    getExtension: () => null,
+  };
+  const canvas = { clientWidth: 1280, clientHeight: 720, width: 1280, height: 720, style: {} };
+  const readAsset = async (p) => {
+    const v = files[p];
+    if (v === undefined) return null;
+    return v instanceof Uint8Array ? v : enc.encode(typeof v === "string" ? v : JSON.stringify(v));
+  };
+  const readMaterialDoc = (bytes) => {
+    try { return JSON.parse(new TextDecoder().decode(bytes)); } catch { return null; }
+  };
+  const rt = { cfg: { renderDpr: 1 }, diags: [] };
+  const cfg = { renderDpr: 1, fadeIn: false };
+  const assets = {
+    rt,
+    cfg,
+    canvas,
+    cleanup: [],
+    bridge: { isDisposed: () => false, setFadeRestore() {} },
+    hooksOn: () => false,
+    pkgAbort: null,
+    source: { key: "mock://1527827385" },
+    bakeEnabled: false,
+    bakeCache: null,
+    bakeStats: { enabled: false, backend: "none", hits: 0, misses: 0, baked: 0, failed: 0, bytes: 0, ms: 0 },
+    bakeQueue: { enqueue() {} },
+    sceneSrc: { mode: "pkg" },
+    parsedPkg: { fileSize: 1024 },
+    sceneDir: null,
+    readAsset,
+    scene: { general: { orthogonalprojection: { width: 1280, height: 720 } }, layers },
+    registerMaterialDoc() {},
+    readMaterialDoc,
+    liveUserProps: {},
+    renderer: { gl: mockGl, prewarmPrograms: null },
+    lateHooks: {},
+  };
+  const audio = {
+    simMedia: { tracks: [] },
+    mediaSim: { enabled: false },
+    attachLiveSystem: async () => {},
+  };
+  return withMockBrowserEnv(() => mountTexturesStage(assets, audio));
+}
+
+// ─────────── [9] 非序列帧纹理忽略伪 TEXS 并裁剪 POT 填充（1527827385） ───────────
+// 2026-12-21 用户报 1527827385（Fallout New Vegas）整体缩小到左上角 70%×88%、右侧/下方
+// 露出 clearcolor(0.7,0.7,0.7) 且人物右缘出现水平拖影：
+//   · 两张静态整图（ZeniMaSUKAx-Fallout / ZeniCUTTMax-Fallout）TEXI 内容尺寸 2880×1800、
+//     POT 画布 4096×2048（右侧/下方全零透明），却自带 TEXS0002（10 帧 64×64、duration=0）；
+//   · 材质是普通 genericimage2（无 spritesheet:1，无 getTextureAnimation，非粒子），但
+//     textures.ts 原来只要见到 parsedTex.frames.list 就跳过 POT 裁剪和缩放；
+//   · spriteFrameBasis 因 !layer.spriteSheet 返回 null → 全 quad [0,1]² 采整个 4096×2048。
+// 修：由消费方判定序列帧集合 spriteTexNames（spritesheet 材质 / getTextureAnimation /
+// 粒子），非序列帧消费的 .tex 忽略 TEXS、按 TEXI 声明尺寸裁剪 POT 填充。
+async function spuriousTexsCroppingChecks(mod, opts = {}) {
+  const quiet = opts.quiet === true;
+  let local = 0;
+  const chk = (ok, msg) => {
+    if (quiet) {
+      if (!ok) local++;
+    } else {
+      check(ok, msg);
+    }
+  };
+  const { parseTex, decodeMipLevel, cropDecodedMipToTex } = await import(
+    pathToFileURL(join(ROOT, "renderer/vendor/we-scene/pkg/texture.js")).href
+  );
+
+  // (1) 纯数据：cropDecodedMipToTex 按 TEXI 内容尺寸裁剪 mip0 & mip1，默认 decodeMipLevel 仍保 mip0
+  const texBytes = buildSpuriousTexsPad({ cw: 20, ch: 12, pw: 32, ph: 16 });
+  const parsed = parseTex(texBytes, { name: "materials/spurious.tex" });
+  chk(parsed.frames?.list?.length === 2, "合成带伪 TEXS 的 .tex 仍须完整解析 frames 表（verify-sprites 契约）");
+  const rawM0 = decodeMipLevel(parsed, 0);
+  chk(rawM0.width === 32 && rawM0.height === 16, "默认 decodeMipLevel 对带 TEXS 纹理须保持 mip0 画布（不破坏粒子序列帧）");
+  const croppedM0 = cropDecodedMipToTex(parsed, rawM0);
+  chk(croppedM0.width === 20 && croppedM0.height === 12, `cropDecodedMipToTex(mip0) 必须裁到内容 20×12（实得 ${croppedM0.width}×${croppedM0.height}）`);
+  let leakedSentinel = false;
+  for (let i = 0; i < croppedM0.rgba.length; i += 4) {
+    if (croppedM0.rgba[i] !== 10 || croppedM0.rgba[i + 1] !== 20 || croppedM0.rgba[i + 2] !== 30 || croppedM0.rgba[i + 3] !== 255) {
+      leakedSentinel = true;
+      break;
+    }
+  }
+  chk(!leakedSentinel, "裁剪后 20×12 不得混入 POT 填充区的哨兵像素");
+  const croppedM1 = cropDecodedMipToTex(parsed, decodeMipLevel(parsed, 1));
+  chk(croppedM1.width === 10 && croppedM1.height === 6, `cropDecodedMipToTex(mip1) 必须按 2^1 折算裁到 10×6（实得 ${croppedM1.width}×${croppedM1.height}）`);
+
+  // (2) 真实装配阶段执行：同一张「POT 填充 + TEXS」贴图随消费方不同分流
+  const texBytesBigger = buildSpuriousTexsPad({ cw: 40, ch: 24, pw: 64, ph: 32 });
+  // Case A: 普通 genericimage2（无 spritesheet，无脚本，非粒子）→ 必须裁成 40×24 且丢弃伪帧表
+  {
+    const layers = [{ id: 1, name: "bg", visible: true, image: "models/bg.json", size: [40, 24], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      files: {
+        "models/bg.json": { material: "materials/bg.json" },
+        "materials/bg.json": { passes: [{ shader: "genericimage2", textures: ["spurious"] }] },
+        "materials/spurious.tex": texBytesBigger,
+      },
+    });
+    const te = stage.textures.get("spurious");
+    chk(
+      !!te && te.width === 40 && te.height === 24 && te.declaredWidth === 40 && te.declaredHeight === 24 && !te.frames,
+      `普通 image 层使用带伪 TEXS 的贴图必须裁到内容 40×24 且不挂 frames（实得 ${te ? `${te.width}×${te.height} declared=${te.declaredWidth}×${te.declaredHeight} frames=${te.frames?.length}` : "null"}）`,
+    );
+  }
+  // Case B: spritesheet:1 图层 → 必须保留 64×32 与 frames
+  {
+    const layers = [{ id: 2, name: "sheet", visible: true, image: "models/sheet.json", size: [8, 8], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      files: {
+        "models/sheet.json": { material: "materials/sheet.json" },
+        "materials/sheet.json": { passes: [{ shader: "genericimage2", combos: { SPRITESHEET: 1 }, textures: ["sheettex"] }] },
+        "materials/sheettex.tex": texBytesBigger,
+      },
+    });
+    const te = stage.textures.get("sheettex");
+    chk(
+      !!te && te.width === 64 && te.height === 32 && Array.isArray(te.frames) && te.frames.length === 2 && layers[0].spriteSheet === true,
+      `spritesheet 材质必须保留 POT 画布 64×32 与 2 帧表（实得 ${te ? `${te.width}×${te.height} frames=${te.frames?.length}` : "null"}）`,
+    );
+  }
+  // Case C: 无 spritesheet combo 但带 getTextureAnimation() 脚本 → 也必须保留 64×32 与 frames
+  {
+    const layers = [{
+      id: 3, name: "scripted", visible: true, image: "models/scr.json", size: [8, 8], scale: [1, 1, 1],
+      srcObject: { origin: { script: "export function init(){ thisLayer.getTextureAnimation().setFrame(0); }" } },
+    }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      files: {
+        "models/scr.json": { material: "materials/scr.json" },
+        "materials/scr.json": { passes: [{ shader: "genericimage2", textures: ["scrtex"] }] },
+        "materials/scrtex.tex": texBytesBigger,
+      },
+    });
+    const te = stage.textures.get("scrtex");
+    chk(
+      !!te && te.width === 64 && te.height === 32 && Array.isArray(te.frames) && te.frames.length === 2 && layers[0].spriteSheet === true,
+      `getTextureAnimation 脚本层必须保留 64×32 与 2 帧表（实得 ${te ? `${te.width}×${te.height} frames=${te.frames?.length}` : "null"}）`,
+    );
+  }
+  // Case D: 粒子图层引用的贴图 → 必须保留 64×32 与 frames
+  {
+    const layers = [{ id: 4, name: "part", visible: true, particle: "particles/p.json" }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      files: {
+        "particles/p.json": { material: "materials/p.json" },
+        "materials/p.json": { passes: [{ shader: "genericparticle", textures: ["ptex"] }] },
+        "materials/ptex.tex": texBytesBigger,
+      },
+    });
+    const te = await stage.loadTex("ptex");
+    chk(
+      !!te && te.width === 64 && te.height === 32 && Array.isArray(te.frames) && te.frames.length === 2,
+      `粒子消费方的贴图必须保留 64×32 与 2 帧表（实得 ${te ? `${te.width}×${te.height} frames=${te.frames?.length}` : "null"}）`,
+    );
+  }
+
+  // (3) 接线（particles / scripts 动态建层前必须调 markSpriteTex）
+  if (!quiet) {
+    const pSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/particles.ts"), "utf8");
+    const sSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/scripts.ts"), "utf8");
+    check(/texStage\.markSpriteTex\(name\)/.test(pSrc), "particles.ts 加载粒子贴图前必须登记 spriteTexNames");
+    check(/clone\.spriteSheet[\s\S]{0,40}texStage\.markSpriteTex\(tn\)/.test(sSrc), "scripts.ts 动态 createLayer 序列帧图层前必须登记 spriteTexNames");
+
+    // (4) 真实语料 1527827385（若本机库存在）
+    const pkg1527 = join(LIB, "1527827385/scene.pkg");
+    if (fs.existsSync(pkg1527)) {
+      const { parsePkg, getEntry } = await import(pathToFileURL(join(ROOT, "renderer/vendor/we-scene/pkg/container.js")).href);
+      const pkg = parsePkg(new Uint8Array(fs.readFileSync(pkg1527)));
+      for (const texKey of ["ZeniMaSUKAx-Fallout", "ZeniCUTTMax-Fallout"]) {
+        const mat = JSON.parse(dec.decode(getEntry(pkg, `materials/${texKey}.json`)));
+        const hasSprite = (mat?.passes || []).some((ps) => Object.keys(ps.combos || {}).some((k) => k.toLowerCase() === "spritesheet" && Number(ps.combos[k]) === 1));
+        chk(!hasSprite, `1527827385 ${texKey} 材质无 spritesheet combo`);
+        const t = parseTex(getEntry(pkg, `materials/${texKey}.tex`), { name: texKey });
+        chk(t.width === 2880 && t.height === 1800 && t.textureWidth === 4096 && t.textureHeight === 2048, `1527827385 ${texKey} 内容=2880×1800 / 画布=4096×2048`);
+        chk(t.frames?.list?.length === 10 && t.frames.list[0].width === 64, `1527827385 ${texKey} 确含 10×64² 伪 TEXS`);
+        const cropped = cropDecodedMipToTex(t, decodeMipLevel(t, 0));
+        chk(cropped.width === 2880 && cropped.height === 1800 && cropped.rgba.length === 2880 * 1800 * 4, `1527827385 ${texKey} 裁剪后精确为 2880×1800`);
+      }
+    } else {
+      console.log("  （跳过 1527827385 真实语料校验：本机库未找到该壁纸）");
+    }
+  }
+
+  if (quiet) failed += local;
+  return local;
+}
+
+async function nonSpriteSpuriousTexs() {
+  console.log("\n[9] 非序列帧纹理忽略伪 TEXS 并裁剪 POT 填充（1527827385）");
+  const mod = await loadTexturesStageModule();
+  await spuriousTexsCroppingChecks(mod);
+}
+
+async function nonSpriteSpuriousTexsMutations() {
+  console.log("\n[9b] 变异红测：textures.ts 改坏 ⇒ 判据必须变红");
+  const srcPath = join(ROOT, "renderer/src/scene/textures.ts");
+  const before = createHash("sha256").update(fs.readFileSync(srcPath)).digest("hex");
+  const cases = [
+    ["M1 hasSpriteTexFrames 放弃消费侧门控（退回有 TEXS 一律按序列帧）", [["return !texName || spriteTexNames.has(texName);", "return true;"]]],
+    ["M2 RGBA 路径跳过 cropDecodedMipToTex", [["rawM0 && !keepFrames && parsedTex.frames?.list?.length && rawM0.rgba !== undefined", "false"]]],
+    ["M3 预扫描不收集 spritesheet 材质贴图", [["if (!spriteByCombo && !hasTextureAnimScript(layer.srcObject)) continue;", "continue;"]]],
+  ];
+  for (const [name, muts] of cases) {
+    let added = 0;
+    let err = "";
+    try {
+      const mod = await loadTexturesStageModule(muts);
+      const snapshot = failed;
+      await spuriousTexsCroppingChecks(mod, { quiet: true });
+      added = failed - snapshot;
+      failed = snapshot;
+    } catch (e) {
+      err = String((e && e.message) || e);
+    }
+    check(added > 0 && err === "", `${name} ⇒ 至少 1 条判据变红（实得 ${added} 条${err ? "；执行异常：" + err : ""}）`);
+  }
+  const after = createHash("sha256").update(fs.readFileSync(srcPath)).digest("hex");
+  check(after === before, `变异只发生在内存里：真实文件 sha256 前后一致（${before.slice(0, 12)}…）`);
+}
+
 console.log("\n[6c] 单张贴图失败隔离：loadTex 必须把 reject 折成 null（一张坏图不得整墙黑屏）");
 await texFailureIsolation();
 await texPreview();
 await texPreviewMutations();
+await nonSpriteSpuriousTexs();
+await nonSpriteSpuriousTexsMutations();
 
 console.log(failed === 0 ? "\nverify-textures: 全部通过 ✓" : `\nverify-textures: ${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

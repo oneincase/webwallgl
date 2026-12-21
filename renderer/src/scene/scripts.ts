@@ -330,6 +330,7 @@ export async function mountScriptsStage(
               }
               const tn = pass?.textures?.[0];
               if (typeof tn === "string" && tn && !tn.startsWith("util/") && !tn.startsWith("_rt_")) {
+                if (clone.spriteSheet) texStage.markSpriteTex(tn);
                 void loadTex(tn).then((entry) => {
                   if (!entry) return;
                   clone.textureName = tn;

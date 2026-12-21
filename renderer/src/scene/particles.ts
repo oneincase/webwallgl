@@ -118,6 +118,7 @@ export async function mountParticlesStage(
   let builtinTexCount = 0;
 
   const loadParticleTex = async (name: string, purpose: "albedo" | "normal" = "albedo"): Promise<any | null> => {
+    texStage.markSpriteTex(name);
     const inPkg = (await readAsset(`materials/${name}.tex`)) ? await loadTex(name) : null;
     if (inPkg) return inPkg;
     await ensureLocalAsset(name);
