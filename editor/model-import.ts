@@ -4,13 +4,8 @@
 // builtin-importers 插件登记，同时作 fallback）。插件导入器只要产出 ModelIR 或 glTF，后半段
 // （gltfToModel → .mdl 编码 → puppet 图集）原样复用，产物仍是 WE 原生 .mdl。
 
-import { parseFbx } from "./fmt-fbx";
-import { parse3ds } from "./fmt-3ds";
-import { parseDae } from "./fmt-dae";
-import { parseObj } from "./fmt-obj";
-import { parsePly, parseStl } from "./fmt-stl";
-import { GltfError, parseGltf, type Gltf, type GltfWarning } from "./gltf";
-import { irToGltf, type ModelIR } from "./model-ir";
+import type { Gltf, GltfWarning } from "./gltf";
+import type { ModelIR } from "./model-ir";
 import { createRegistry } from "./core";
 
 export type ModelImporter = {
@@ -28,13 +23,13 @@ export type ModelImporter = {
 const isGltf = (x: ModelIR | Gltf): x is Gltf => "json" in x && "resolve" in x;
 
 export const BUILTIN_IMPORTERS: ModelImporter[] = [
-  { id: "gltf", exts: ["glb", "gltf"], sideExts: ["bin", "png", "jpg", "jpeg"], load: (b, r) => parseGltf(b, r) },
-  { id: "fbx", exts: ["fbx"], sideExts: ["png", "jpg", "jpeg", "tga", "bmp"], load: (b, r) => parseFbx(b, r) },
-  { id: "obj", exts: ["obj"], sideExts: ["mtl", "png", "jpg", "jpeg", "tga", "bmp"], load: (b, r) => parseObj(b, r) },
-  { id: "dae", exts: ["dae"], sideExts: ["png", "jpg", "jpeg", "tga", "bmp"], load: (b, r) => parseDae(b, r) },
-  { id: "stl", exts: ["stl"], load: (b) => parseStl(b) },
-  { id: "ply", exts: ["ply"], sideExts: ["png", "jpg", "jpeg"], load: (b, r) => parsePly(b, r) },
-  { id: "3ds", exts: ["3ds"], sideExts: ["png", "jpg", "jpeg", "tga", "bmp"], load: (b, r) => parse3ds(b, r) },
+  { id: "gltf", exts: ["glb", "gltf"], sideExts: ["bin", "png", "jpg", "jpeg"], load: async (b, r) => (await import("./gltf")).parseGltf(b, r) },
+  { id: "fbx", exts: ["fbx"], sideExts: ["png", "jpg", "jpeg", "tga", "bmp"], load: async (b, r) => (await import("./fmt-fbx")).parseFbx(b, r) },
+  { id: "obj", exts: ["obj"], sideExts: ["mtl", "png", "jpg", "jpeg", "tga", "bmp"], load: async (b, r) => (await import("./fmt-obj")).parseObj(b, r) },
+  { id: "dae", exts: ["dae"], sideExts: ["png", "jpg", "jpeg", "tga", "bmp"], load: async (b, r) => (await import("./fmt-dae")).parseDae(b, r) },
+  { id: "stl", exts: ["stl"], load: async (b) => (await import("./fmt-stl")).parseStl(b) },
+  { id: "ply", exts: ["ply"], sideExts: ["png", "jpg", "jpeg"], load: async (b, r) => (await import("./fmt-stl")).parsePly(b, r) },
+  { id: "3ds", exts: ["3ds"], sideExts: ["png", "jpg", "jpeg", "tga", "bmp"], load: async (b, r) => (await import("./fmt-3ds")).parse3ds(b, r) },
 ];
 
 export const modelImporters = createRegistry<ModelImporter>("importers", {
@@ -83,8 +78,12 @@ export function importerFor(name: string, bytes?: Uint8Array): ModelImporter | n
 
 export async function loadModelFile(name: string, bytes: Uint8Array, resolve: Gltf["resolve"] = () => null): Promise<LoadedModel> {
   const imp = importerFor(name, bytes);
-  if (!imp) throw new GltfError("format", modelExt(name) || name);
+  if (!imp) {
+    const { GltfError } = await import("./gltf");
+    throw new GltfError("format", modelExt(name) || name);
+  }
   const out = await imp.load(bytes, resolve);
   if (isGltf(out)) return { gltf: out, warnings: [] };
+  const { irToGltf } = await import("./model-ir");
   return { gltf: irToGltf(out, resolve), warnings: out.warnings ?? [] };
 }

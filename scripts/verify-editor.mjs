@@ -47,8 +47,12 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { ROOT, LIB, imp } from "./lib/verify-kit.mjs";
+import { ROOT, LIB, imp, hasLibrary, readEditorSources, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
+import { buildSyntheticModelTruthSet } from "./lib/core-fixtures.mjs";
 import { glslModule, minifyGlsl, normalizeTail, isPrefixBlock, withHeaderComments } from "./lib/glsl-plugin.mjs";
+
+const synthTruthCache = !hasLibrary() ? await buildSyntheticModelTruthSet() : null;
+const truthOrCore = (modelTruthFn, lib, id) => (hasLibrary() ? modelTruthFn(lib, id) : synthTruthCache);
 
 //  ── task-33 台账：A 类 112 条（提取器假阳性 1 条 ⇒ 实为 111 条，见 #109）源码文本断言的三选一判定（逐条可 grep）──
 //  判定图例：
@@ -1951,16 +1955,16 @@ const trustMod = await loadEditorModule("trust");
   check(allow("new", false, null) && allow("new", true, "off"), "编辑器里新建的工程（含其草稿）永远执行——用户自己的内容");
   check(!allow("local", true, "off") && allow("local", false, "on"), "?scripts=off / on 覆盖宿主判断");
   check(ov("?scripts=off&item=1") === "off" && ov("?scripts=on") === "on" && ov("?scripts=1") === null && ov("") === null, "scriptsOverrideFrom：只认 on / off");
-  const sm = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-  // TEXT-ONLY-BY-DESIGN（task-33 台账 #2：架构事实「所有脚本求值点都走开关后的求值函数」=无旁路；行为级无法证明『所有点』）
-  check(!/wtext\.eval(Object|Text)Script\(/.test(sm) && !/setConstantScriptRuntime\?\.\(wtext\./.test(sm), "引擎所有脚本求值点（对象字段 / 文字 / 效果开关 / general / 材质常量）都走开关后的求值函数");
-  check(/const scriptsOff = cfg\.scripts === false;/.test(sm) && /evalObjectScript: typeof wtext\.evalObjectScript = scriptsOff \? skipScript/.test(sm), "scripts: false 时求值函数换成「计数并返回 null」");
+  const sm = readSceneSources({ includeEditorControls: false });
+  // TEXT-ONLY-BY-DESIGN（task-33 台账 #2：架构事实「所有脚本求值点都走 ScriptHost 边界后的求值函数」=无旁路；行为级无法证明『所有点』）
+  check(!/wtext\.eval(Object|Text)Script\(/.test(sm) && !/setConstantScriptRuntime\?\.\(wtext\./.test(sm), "引擎所有脚本求值点（对象字段 / 文字 / 效果开关 / general / 材质常量）都走 ScriptHost 求值函数");
+  check(/createScriptHost\(/.test(sm) && /trustMode === "off"/.test(sm), "scene-mount 接入 ScriptHost 且明确处理 scriptTrust='off'");
   const mountSrc = fs.readFileSync(path.join(ROOT, "renderer/src/api/mount.ts"), "utf8");
-  check(/scripts: o\.scripts !== false,/.test(mountSrc), "MountOptions.scripts 透传到装配配置，缺省执行");
-  const main = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
-  check(/scripts: scriptsAllowed,/.test(main) && /scriptsAllowedByDefault\(origin\?\.kind \?\? "local", hostUp, SCRIPTS_OVERRIDE\)/.test(main), "编辑器按来源 + 宿主决定每份文档的脚本开关");
-  check(/await hostProbe;/.test(main) && /hostUp = !!\(await fetchLibrary\(\)\)/.test(main), "打开前等宿主探测结束（宿主在不在要读库才知道）");
-  check(/#scripts-allow"\)\.onclick = \(\) => \{\s*scriptsAllowed = true;[\s\S]{0,120}mountCurrent\(true\)/.test(main), "「仍然执行」只放行本文档并原地重挂");
+  check(/scriptTrust:\s*[\s\S]{0,180}"off"/.test(mountSrc), "MountOptions.scriptTrust 默认 off，显式 trust 或废弃 scripts:true 才启用");
+  const main = readEditorSources();
+  check(/scriptTrust: ed\.scriptsAllowed \? "trusted" : "off",/.test(main) && /scriptsAllowedByDefault\(ed\.origin\?\.kind \?\? "local", ed\.hostUp, SCRIPTS_OVERRIDE\)/.test(main), "编辑器按来源 + 宿主决定每份文档的 scriptTrust 策略");
+  check(/await ed\.hostProbe;/.test(main) && /ed\.hostUp = !!\(await fetchLibrary\(\)\)/.test(main), "打开前等宿主探测结束（宿主在不在要读库才知道）");
+  check(/#scripts-allow"\)\.onclick = \(\) => \{\s*ed\.scriptsAllowed = true;[\s\S]{0,120}mountCurrent\(true\)/.test(main), "「仍然执行」只放行本文档并原地重挂");
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2653,11 +2657,11 @@ section("AA3. 编辑器音频源 editor/audio-live.ts（系统音频 / 试听 �
     /node\.connect\(analyser\)[\s\S]{0,200}analyser\.connect\(ctx\.destination\)/.test(alSrcCode) && !/ctx\.state === "running"/.test(alSrcCode),
     "试听分析源：采集后接回输出（不会把试听掐哑），且不等 AudioContext 跑起来才建图",
   );
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const htmlSrc = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   const rsSrc = fs.readFileSync(path.join(ROOT, "editor/ui/render-settings.ts"), "utf8");
   check(
-    /createElementAudioSource\(au\)/.test(mainSrc) && /setPreviewAudio\(previewAudio\)/.test(mainSrc) && /previewAudio\?\.dispose\(\);\s*previewAudio = null;\s*renderSettings\.setPreviewAudio\(null\)/.test(mainSrc),
+    /createElementAudioSource\(au\)/.test(mainSrc) && /setPreviewAudio\(ed\.previewAudio\)/.test(mainSrc) && /ed\.previewAudio\?\.dispose\(\);\s*ed\.previewAudio = null;\s*host\.renderSettings\.setPreviewAudio\(null\)/.test(mainSrc),
     "试听元素接成引擎音频源（试听时频谱条跟着动），停止 / 播完时清掉",
   );
   check(
@@ -2743,7 +2747,7 @@ section("AA4. 内置浏览器虚拟工程 editor/vdir.ts（DirHandle 兼容 + �
   check(vd.lastVirtualProjectId() === null, "没有 localStorage 的环境（Node）里记「上次工程」不抛错，只是记不住");
   await vd.deleteVirtualProject(dir.vdirId, be);
   check((await vd.listVirtualProjects(be)).length === 0 && (await vd.openVirtualProject(dir.vdirId, be)) === null, "删除虚拟工程：列表清空、按 id 再也打不开");
-  const mainSrc2 = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc2 = readEditorSources();
   check(
     /async function requireProjectDir\(purpose: DirPurpose = "new"\): Promise<DirHandle \| null> \{\s*return virtualProjectDir\(purpose\);/.test(mainSrc2) &&
       /async function requireLocalDir\(\): Promise<DirHandle \| null>/.test(mainSrc2) &&
@@ -2780,9 +2784,9 @@ section("AA4. 内置浏览器虚拟工程 editor/vdir.ts（DirHandle 兼容 + �
       /vdirLocalEl\.onclick = \(\) => \{\s*void \(async \(\) => \{\s*const dir = await requireLocalDir\(\);/.test(mainSrc2) &&
       /async function saveProjectToLocalDir\(\)/.test(mainSrc2) &&
       /localBtn\.id = "proj-save-local"/.test(mainSrc2) &&
-      /virtualIdOf\(projectDir\) && canPickDirectory\(\)/.test(mainSrc2) &&
-      /addEventListener\("click", \(\) => void saveProjectToLocalDir\(\)\)/.test(mainSrc2) &&
-      /stSaveEl\.classList\.toggle\("is-clickable", toLocal\)/.test(mainSrc2),
+      /virtualIdOf\(ed\.projectDir\) && canPickDirectory\(\)/.test(mainSrc2) &&
+      /addEventListener\("click", \(\) => void host\.saveProjectToLocalDir\(\)\)/.test(mainSrc2) &&
+      /ed\.stSaveEl\.classList\.toggle\("is-clickable", toLocal\)/.test(mainSrc2),
     "真实目录三个显式入口：对话框「打开本地文件夹…」（无文件夹权限时隐藏）、工程卡与状态栏的「存到本机文件夹…」（虚拟工程整份落盘）",
   );
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
@@ -3287,10 +3291,10 @@ section("AH. WebGL 上下文丢失自愈 editor/recover.ts（R7 过渡方案）"
   const e = new Error("x");
   e.name = "ContextLostError";
   check(rc.isContextLost(e) && !rc.isContextLost(new Error("WebGL 上下文丢失")) && !rc.isContextLost({ name: "ContextLostError" }), "只认 name = ContextLostError 的 Error（不靠文案匹配）");
-  const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc = readSceneSources({ includeEditorControls: false });
   check(/const err = new Error\("WebGL 上下文丢失[^"]*"\);\s*err\.name = "ContextLostError";/.test(smSrc), "引擎上下文丢失的 onError 带 name = ContextLostError");
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
-  check(/onError: \(err\) => \{\s*if \(isContextLost\(err\)\) onContextLost\(gen\);/.test(mainSrc) && /function onContextLost\(gen: number\) \{\s*if \(gen !== openGen\) return;\s*if \(!allowRecover\(recoverStamps, Date\.now\(\)\)\)/.test(mainSrc) && /log\(et\("log\.ctxLostRecover"\), "warn"\);\s*void mountCurrent\(true\);/.test(mainSrc), "编辑器：本代实例丢上下文 → 限频后按当前文档保持时刻重挂；旧一代的错误不理");
+  const mainSrc = readEditorSources();
+  check(/onError: \(err\) => \{\s*if \(isContextLost\(err\)\) onContextLost\(gen\);/.test(mainSrc) && /function onContextLost\(gen: number\) \{\s*if \(gen !== ed\.openGen\) return;\s*if \(!allowRecover\(recoverStamps, Date\.now\(\)\)\)/.test(mainSrc) && /log\(et\("log\.ctxLostRecover"\), "warn"\);\s*void mountCurrent\(true\);/.test(mainSrc), "编辑器：本代实例丢上下文 → 限频后按当前文档保持时刻重挂；旧一代的错误不理");
 }
 
 section("AB2. 关键帧闭环（新建 → 文字层位置 + 不透明度动画 → 存库 → 重新打开 → 引擎求值）");
@@ -3390,8 +3394,8 @@ section("MA. 模型层识别 editor/model.ts + doc.modelFormOf（W12）");
 
   let corpusOk = 0;
   const corpusBad = [];
-  for (const id of [...PUPPET_FIXTURES, ...MESH_FIXTURES]) {
-    const t = modelTruth(LIB, id);
+  for (const id of (hasLibrary() ? [...PUPPET_FIXTURES, ...MESH_FIXTURES] : ["core-synth"])) {
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     const cd = docMod.makeDoc(id, null, structuredClone(t.scene), "loose");
     const got = await modelMod.scanPuppets(cd, async (n) => t.read(n) ?? null);
@@ -3402,7 +3406,7 @@ section("MA. 模型层识别 editor/model.ts + doc.modelFormOf（W12）");
     if (json([...got].sort()) === json([...t.puppets].sort()) && json([...formed].sort()) === json([...want].sort())) corpusOk++;
     else corpusBad.push(id);
   }
-  check(corpusOk >= 5 && corpusBad.length === 0, `语料：${corpusOk} 张夹具壁纸的 puppet 表 / 树上模型层与 parseMDL 参照一致（不符 ${json(corpusBad)}）`);
+  check(corpusOk >= (hasLibrary() ? 5 : 1) && corpusBad.length === 0, `语料：${corpusOk} 张夹具壁纸的 puppet 表 / 树上模型层与 parseMDL 参照一致（不符 ${json(corpusBad)}）`);
 
   const info = {
     form: "puppet",
@@ -3427,9 +3431,9 @@ section("MA. 模型层识别 editor/model.ts + doc.modelFormOf（W12）");
   const meshRows = modelMod.modelInfoRows({ ...info, form: "mesh", modelJsonPath: null, animations: [], attachments: [] });
   check(!meshRows.some((r) => r[0] === "model.json") && meshRows.find((r) => r[0] === "model.animations")[1] === "—" && meshRows.find((r) => r[0] === "model.attachments")[1] === "—", "真 3D：没有 model json 行；无动画 / 附着点给 —");
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
-  check(/opts\.after\?\.\(\);\s*void detectPuppets\(\);/.test(mainSrc) && /const found = await scanPuppets\(d, \(name\) => assets\.read\(name\)\);\s*if \(d !== doc \|\| !found\.size\) return;\s*d\.puppets = found;\s*rebuildTree\(d\);/.test(mainSrc), "页面：打开后异步扫 puppet，换了文档作废，扫完写 doc.puppets 并重建树");
-  check(/const info = editor && Number\.isFinite\(id\) \? editor\.getModelInfo\(id\) : null;/.test(mainSrc) && /\{ id: "model", order: 700, when: \(\) => true, render: modelGroup(?:, tab: "model")? \}/.test(mainSrc) && /modelInfoRows\(info\)/.test(mainSrc), "检视器「模型」分组：信息只经 getModelInfo，行由 modelInfoRows 排");
+  const mainSrc = readEditorSources();
+  check(/opts\.after\?\.\(\);\s*void detectPuppets\(\);/.test(mainSrc) && /const found = await scanPuppets\(d, \(name\) => assets\.read\(name\)\);\s*if \(d !== ed\.doc \|\| !found\.size\) return;\s*d\.puppets = found;\s*rebuildTree\(d\);/.test(mainSrc), "页面：打开后异步扫 puppet，换了文档作废，扫完写 doc.puppets 并重建树");
+  check(/const info = ed\.editor && Number\.isFinite\(id\) \? ed\.editor\.getModelInfo\(id\) : null;/.test(mainSrc) && /\{ id: "model", order: 700, when: \(\) => true, render: modelGroup(?:, tab: "model")? \}/.test(mainSrc) && /modelInfoRows\(info\)/.test(mainSrc), "检视器「模型」分组：信息只经 getModelInfo，行由 modelInfoRows 排");
   const pageSrc = fs.readdirSync(path.join(ROOT, "editor")).filter((f) => f.endsWith(".ts") && f !== "i18n.ts").map((f) => fs.readFileSync(path.join(ROOT, "editor", f), "utf8")).join("\n");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #4：反重复实现：页面不自己解析 .mdl；行为级观察不到『没有第二套解析』）
   check(!/\.puppet\b(?!s)/.test(pageSrc.replace(/\b(json|modelJson)\.puppet/g, "").replace(/\bet\("(?:md|gl\.form)\.puppet"\)/g, "")) && !/parseMDL|mdl-parse/.test(pageSrc), "页面不读 layer.puppet、不自己解析 .mdl（只有 scanPuppets 读 model json 的 puppet 字段）");
@@ -3437,7 +3441,7 @@ section("MA. 模型层识别 editor/model.ts + doc.modelFormOf（W12）");
   const mKeys = ["insp.model", "kind.model", "model.notLoaded", "model.form.puppet", "model.form.mesh", ...rows.map((r) => r[0])];
   const mMissing = mKeys.filter((k) => (i18nSrc.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
   check(mMissing.length === 0, `模型分组文案中英文都有（缺 ${json(mMissing)}）`);
-  const sm = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = readSceneSources();
   check(/if \(l\.puppet && l\.modelSrc\) return "model";/.test(sm) && /getModelInfo\(id: number\): EditorModelInfo \| null \{/.test(sm), "引擎：只有模型真装上（puppet + modelSrc）才报 kind model；getModelInfo 在控制面上");
 }
 
@@ -3511,8 +3515,8 @@ section("MC. 附着点绑定 editor/model.ts（W14）");
   const { modelTruth, PUPPET_FIXTURES } = await imp("scripts/verify-editor-model.mjs");
   let compared = 0, attachedN = 0, roundTrip = 0;
   const bad = [];
-  for (const id of [...PUPPET_FIXTURES, "3791001607", "3790371777", "3226487183"]) {
-    const t = modelTruth(LIB, id);
+  for (const id of (hasLibrary() ? [...PUPPET_FIXTURES, "3791001607", "3790371777", "3226487183"] : ["core-synth"])) {
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     const projPath = path.join(LIB, id, "project.json");
     const project = fs.existsSync(projPath) ? JSON.parse(fs.readFileSync(projPath, "utf8")) : {};
@@ -3558,17 +3562,17 @@ section("MC. 附着点绑定 editor/model.ts（W14）");
       else bad.push(`${id}#${o.id} 往返 ${r1}/${r2}`);
     }
   }
-  check(compared > 200 && attachedN >= 20 && bad.length === 0,
+  check(compared > (hasLibrary() ? 200 : 2) && attachedN >= (hasLibrary() ? 20 : 1) && bad.length === 0,
     `语料：${compared} 个图层的 attachedWorld ≡ 引擎 parseScene + applyAttachmentBindOrigins（绑定姿势）；${attachedN} 个挂件「解绑 → 世界不变 → 重绑 → 局部 origin 复原」往返 ${roundTrip} 个（不符 ${json(bad.slice(0, 4))}）`);
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcNoCmt = codeNoComments(mainSrc);
-  check(/const attachOffsetOf: AttachOffsetOf = \(mid, name\) =>\s*editor\?\.getAttachmentPoints\(Number\(mid\)\)/.test(mainSrc) && /attachToModel\(d, node\.id, p\.model, p\.name, attachOffsetOf\)/.test(mainSrc) && /detachFromModel\(d, node\.id, attachOffsetOf\)/.test(mainSrc),
+  check(/const attachOffsetOf: AttachOffsetOf = \(mid, name\) =>\s*ed\.editor\?\.getAttachmentPoints\(Number\(mid\)\)/.test(mainSrc) && /attachToModel\(d, node\.id, p\.model, p\.name, attachOffsetOf\)/.test(mainSrc) && /detachFromModel\(d, node\.id, attachOffsetOf\)/.test(mainSrc),
     "页面：绑定 / 解绑的偏移只经引擎 getAttachmentPoints（不自己算蒙皮），走 structEdit");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #5：检视器分组结构+视口附着标记绘制细节；MC 覆盖功能，标记绘制需像素比对，代价>收益）
-  check(/\{ id: "attach", order: 1200, when: \(\) => true, render: attachGroup(?:, tab: "props")? \}/.test(mainSrcNoCmt) && /drawAttachMarkers\(\);[\s\S]{0,200}?if \(warpSession\) \{[\s\S]{0,240}?drawWarpPins\(\);[\s\S]{0,240}?\} else drawBoneMarkers\(\);/.test(mainSrcNoCmt), "检视器「挂到模型」分组 + 视口附着点十字标记（操控变形时钉标记接管骨标记）");
-  const sm = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-  check(/getAttachmentPoints\(id: number\): EditorAttachmentPoint\[\] \| null \{/.test(sm) && /mdl\.computeSkinMatrices\(m, currentTime\(\), l\.animationLayers, getBoneOverrides\(l\)\);/.test(sm) && /mdl\.attachmentEffectiveOffset\(l, name\)/.test(sm),
+  check(/\{ id: "attach", order: 1200, when: \(\) => true, render: attachGroup(?:, tab: "props")? \}/.test(mainSrcNoCmt) && /drawAttachMarkers\(\);[\s\S]{0,200}?if \(ed\.warpSession\) \{[\s\S]{0,240}?drawWarpPins\(\);[\s\S]{0,240}?\} else drawBoneMarkers\(\);/.test(mainSrcNoCmt), "检视器「挂到模型」分组 + 视口附着点十字标记（操控变形时钉标记接管骨标记）");
+  const sm = readSceneSources();
+  check(/getAttachmentPoints\(id: number\): EditorAttachmentPoint\[\] \| null \{/.test(sm) && /mdl\.computeSkinMatrices\(m, (?:ctx\.)?currentTime\(\), l\.animationLayers, (?:ctx\.)?getBoneOverrides\(l\)\);/.test(sm) && /mdl\.attachmentEffectiveOffset\(l, name\)/.test(sm),
     "引擎：getAttachmentPoints 以当前时刻 / 动画层 / 骨骼覆盖求姿势，偏移与挂件定位同一函数");
   const skin = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/mdl-skin.js"), "utf8");
   check(/const d = attachmentAtlasBind\(parent\) \? \[0, 0\] : parentMeshToWorldDelta\(parent, bx, by\)/.test(skin), "挂件定位与 getAttachmentPoints 共用 attachmentAtlasBind 判定");
@@ -3629,8 +3633,8 @@ section("MB. 动画层编辑 editor/model.ts（W13）");
 
   let corpusLayers = 0;
   const corpusBad = [];
-  for (const id of [...PUPPET_FIXTURES, ...MESH_FIXTURES]) {
-    const t = modelTruth(LIB, id);
+  for (const id of (hasLibrary() ? [...PUPPET_FIXTURES, ...MESH_FIXTURES] : ["core-synth"])) {
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     for (const obj of t.scene.objects ?? []) {
       if (!Array.isArray(obj.animationlayers)) continue;
@@ -3650,14 +3654,14 @@ section("MB. 动画层编辑 editor/model.ts（W13）");
       if (json(back.animationlayers) !== before) corpusBad.push(`${id}#${obj.id} 回写`);
     }
   }
-  check(corpusLayers >= 5 && corpusBad.length === 0, `语料：${corpusLayers} 条动画层 getAnimLayers ≡ 引擎 parseAnimationLayers，原值回写逐字节不变（不符 ${json(corpusBad)}）`);
+  check(corpusLayers >= (hasLibrary() ? 5 : 2) && corpusBad.length === 0, `语料：${corpusLayers} 条动画层 getAnimLayers ≡ 引擎 parseAnimationLayers，原值回写逐字节不变（不符 ${json(corpusBad)}）`);
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
-  check(/if \(hot && editor && \(hotAlways \|\| cmd\.after === cmd\.before\)\)/.test(mainSrc) && /const hot = !!editor && Number\.isFinite\(id\) && !!editor\.getModelInfo\(id\) && animLayersHot\(node\.obj\);/.test(mainSrc),
+  const mainSrc = readEditorSources();
+  check(/if \(hot && ed\.editor && \(hotAlways \|\| cmd\.after === cmd\.before\)\)/.test(mainSrc) && /const hot = !!ed\.editor && Number\.isFinite\(id\) && !!ed\.editor\.getModelInfo\(id\) && animLayersHot\(node\.obj\);/.test(mainSrc),
     "页面：动画层提交在无包装且模型已装上时走整表热替换，否则重挂");
-  check(/\{ id: "anim-layers", order: 800, when: \(\) => true, render: animLayersGroup(?:, tab: "anim")? \}/.test(mainSrc) && /editor\s*\.setAnimationLayers\(/.test(mainSrc) && /animSolo = null;\s*const gen = \+\+openGen;/.test(mainSrc) && /if \(animSolo && animSolo\.id !== selectedId\) endAnimSolo\(\);/.test(mainSrc),
+  check(/\{ id: "anim-layers", order: 800, when: \(\) => true, render: animLayersGroup(?:, tab: "anim")? \}/.test(mainSrc) && /ed\.editor\s*\.setAnimationLayers\(/.test(mainSrc) && /ed\.animSolo = null;\s*const gen = \+\+ed\.openGen;/.test(mainSrc) && /if \(ed\.animSolo && ed\.animSolo\.id !== ed\.selectedId\) host\.endAnimSolo\(\);/.test(mainSrc),
     "检视器「动画层」分组接在模型层上；单独预览在重挂 / 换选中时结束");
-  const sm = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = readSceneSources();
   check(/const next: any\[\] = scn\.parseAnimationLayers\(/.test(sm) && /setAnimationLayers: setAnimationLayersImpl/.test(sm) && /animationLayers: parseAnimationLayers\(o\.animationlayers\),/.test(fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8")),
     "引擎：setAnimationLayers 与装配共用 parseAnimationLayers（同一份解析）");
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
@@ -3791,18 +3795,18 @@ section("MD. 蒙皮网格拾取 / 轮廓 hittest.js + mdl-skin.skinnedMeshes（W
   check(all({ meshHit: (l) => (l.id === 2 ? false : undefined) }) === "1" && all({ meshHit: (l) => (l.id === 3 ? true : undefined) }) === "3,2,1",
     "meshHit：false 否决 OBB、true 直接命中（网格可伸出图层矩形）、undefined 落回 OBB");
 
-  const sm = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const sm = readSceneSources();
   const smCode = codeOnly(sm);
-  const rj = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const rj = readRendererSources();
   const rjCode = codeOnly(rj);
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #6：引擎读点：meshHit 只接在编辑器 hitTestAt）
   check((smCode.match(/meshHit:/g) ?? []).length === 1 && /hitTestAt\(x: number, y: number, opts = \{\}\) \{[\s\S]{0,900}meshHit: \(l: any\) => \{/.test(smCode),
     "引擎：meshHit 只接在编辑器 hitTestAt（脚本光标 / 点击派发的 hit-test 不变）");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #7：引擎读点：getModelMvp = 上一帧 viewProj）
-  check(/lastFrameMats = \{ cam, viewProj, viewProjPersp \}/.test(rjCode) && /getModelMvp: function \(layer\) \{[\s\S]{0,300}mat4Multiply\(vp, puppetModelMatrix\(layer, f\.cam\)\)/.test(rjCode),
+  check(/lastFrameMats = \{ cam, viewProj, viewProjPersp \}/.test(rjCode) && /getModelMvp: function \(layer\) \{[\s\S]{0,300}mat4Multiply\(vp, (?:camCtrl\.)?puppetModelMatrix\(layer, f\.cam\)\)/.test(rjCode),
     "渲染器：getModelMvp = 上一帧 viewProj（perspective 层换透视 VP）· puppetModelMatrix，与 drawPuppetDirect 同一套");
   check(/mdl\.skinnedMeshes\(m, skin, ev\.perspective\)/.test(sm) && /hull = g\?\.hull && g\.hull\.length >= 3/.test(sm), "getLayerOutline / hitTestAt 共用 modelScreenMesh（同一份投影）");
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   check(/if \(outline\.hull\) strokePoly\(outline\.hull/.test(mainSrc) && /const c = o\?\.hull \?\? o\?\.corners;/.test(mainSrc), "页面：选中 / 多选轮廓优先画网格凸包");
 }
 
@@ -3846,8 +3850,8 @@ section("ME. 子网格贴图替换 editor/model.ts + api retargetMdlMaterial（W
   const geo = (m) => (m.meshes && m.meshes.length ? m.meshes : [m]).map((x) => [x.vertexCount, x.indexCount, Buffer.from(x.positions.buffer, x.positions.byteOffset, x.positions.byteLength).toString("base64"), Buffer.from(x.indices.buffer, x.indices.byteOffset, x.indices.byteLength).toString("base64")]);
   const rig = (m) => json([m.bones.map((b) => [b.name, b.parent]), m.animations.map((a) => [a.id, a.name, a.frameCount]), (m.attachments || []).map((a) => a.name)]);
   const mats = (m) => (m.meshes && m.meshes.length ? m.meshes : [m]).map((x) => x.materialPath ?? null);
-  for (const id of [...PUPPET_FIXTURES, ...MESH_FIXTURES]) {
-    const t = modelTruth(LIB, id);
+  for (const id of (hasLibrary() ? [...PUPPET_FIXTURES, ...MESH_FIXTURES] : ["core-synth"])) {
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     for (const o of t.objects) {
       const key = `${id}:${o.info.mdlPath}`;
@@ -3873,7 +3877,7 @@ section("ME. 子网格贴图替换 editor/model.ts + api retargetMdlMaterial（W
       if (mm.meshRetexture(bytes, n, mat, "t", img) !== null) bad.push(`${key} 越界未拒`);
     }
   }
-  check(meshesOk >= 10 && multiOk >= 1 && bad.length === 0, `语料：${seen.size} 个 .mdl、${meshesOk} 个子网格逐个改指向，parseMDL 读回只有该子网格材质变（多子网格 ${multiOk} 个；越界拒绝；不符 ${json(bad.slice(0, 5))}）`);
+  check(meshesOk >= (hasLibrary() ? 10 : 2) && multiOk >= 1 && bad.length === 0, `语料：${seen.size} 个 .mdl、${meshesOk} 个子网格逐个改指向，parseMDL 读回只有该子网格材质变（多子网格 ${multiOk} 个；越界拒绝；不符 ${json(bad.slice(0, 5))}）`);
   check(mm.meshRetexture(new Uint8Array([0x4d, 0x44, 0x4c, 0x56, 0x30, 0x30, 0x32, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0, mat, "t", img) === null && mm.meshMaterialPath(enc.encode("nope"), 0) === null,
     "网格表读不通 / 不是 MDL：拒绝，不抛");
 
@@ -3893,13 +3897,13 @@ section("ME. 子网格贴图替换 editor/model.ts + api retargetMdlMaterial（W
   check(draftMod.parseDraft(structuredClone(dd)) !== null && draftMod.parseDraft({ ...dd, files: [{ name: "x", data: new Uint8Array(1), group: ["a", 3] }] }) === null,
     "草稿收多拥有者 group（字符串数组），数组里混非字符串仍拒");
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcNoCmt = codeNoComments(mainSrc);
   check(/for \(const f of res\.files\) assets\.put\(f\.name, f\.data, res\.path\);\s*assets\.share\(from, res\.path\);/.test(mainSrc),
     "页面：新文件分组 = 新副本路径，并继承旧副本名下文件");
-  check(/if \(puppet\) d\.puppets = new Map\(\[\.\.\.\(d\.puppets \?\? \[\]\), \[res\.path, puppet\]\]\);\s*structEdit\(/.test(mainSrc) && /if \(puppet\) n\.obj\.image = res\.path;\s*else n\.obj\.model = res\.path;/.test(mainSrc),
+  check(/if \(puppet\) d\.puppets = new Map\(\[\.\.\.\(d\.puppets \?\? \[\]\), \[res\.path, puppet\]\]\);\s*host\.structEdit\(/.test(mainSrc) && /if \(puppet\) n\.obj\.image = res\.path;\s*else n\.obj\.model = res\.path;/.test(mainSrc),
     "页面：改指向走结构编辑（可撤销、重挂）；puppet 副本先登记进 doc.puppets，重建树仍认得是模型层");
-  check(/\{ id: "model-tex", order: 1000, when: \(\) => true, render: modelTexGroup(?:, tab: "model")? \}/.test(mainSrcNoCmt) && /function modelTexGroup\(node: LayerNode\)[\s\S]{0,200}editor\.getModelInfo\(id\)[\s\S]{0,900}modelTextureSlots\(info\)/.test(mainSrcNoCmt), "检视器：模型层有「子网格贴图」分组，行来自 getModelInfo");
+  check(/\{ id: "model-tex", order: 1000, when: \(\) => true, render: modelTexGroup(?:, tab: "model")? \}/.test(mainSrcNoCmt) && /function modelTexGroup\(node: LayerNode\)[\s\S]{0,200}ed\.editor\.getModelInfo\(id\)[\s\S]{0,900}modelTextureSlots\(info\)/.test(mainSrcNoCmt), "检视器：模型层有「子网格贴图」分组，行来自 getModelInfo");
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const keys = ["insp.modelTex", "mt.note", "mt.replace", "mt.noTexture", "mt.fail.read", "mt.fail.material", "mt.fail.mdl", "log.modelTexReplaced"];
   const missing = keys.filter((k) => (i18nSrc.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
@@ -3935,7 +3939,7 @@ async function boneEditCorpus(me, P, modelTruth, ids) {
   const f32 = (v) => Math.fround(v);
   const rig = (m) => json([m.bones.map((b) => [b.name, b.parent]), (m.meshes && m.meshes.length ? m.meshes : [m]).map((x) => [x.vertexCount, x.indexCount])]);
   for (const id of ids) {
-    const t = modelTruth(LIB, id);
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     for (const o of t.objects) {
       const key = `${id}:${o.info.mdlPath}`;
@@ -4026,12 +4030,12 @@ section("MF. 骨骼姿势 / 片段关键帧 editor/model.ts + api applyBoneDelta
   check(mm.defaultClipId([{ id: 1 }, { id: 3 }, { id: 7 }], layers) === 3 && mm.defaultClipId([{ id: 1 }], layers) === 1 && mm.defaultClipId([], []) === null, "默认片段：第一条可见且存在的动画层；没有就第一个片段");
   check(mm.isZeroDelta({}) && mm.isZeroDelta({ t: [0, 0, 0], r: [0, 0, 0], s: [1, 1, 1] }) && !mm.isZeroDelta({ r: [0, 0, 0.1] }) && !mm.isZeroDelta({ s: [1, 1, 2] }), "isZeroDelta：缺省 / 全零平移旋转 / 全 1 缩放 = 没改");
 
-  const ids = [...PUPPET_FIXTURES, ...MESH_FIXTURES];
+  const ids = hasLibrary() ? [...PUPPET_FIXTURES, ...MESH_FIXTURES] : ["core-synth"];
   const res = await boneEditCorpus(me, P, modelTruth, ids);
-  check(res.ok >= 5 && res.loops >= 1 && res.bad.length === 0,
+  check(res.ok >= (hasLibrary() ? 5 : 1) && res.loops >= 1 && res.bad.length === 0,
     `语料：${res.seen} 个 .mdl、${res.ok} 个片段叠增量，目标轨道逐帧 = 原值 + 权重 × 增量（缩放相乘），其余轨道 / 片段 / 远帧 / 网格骨骼逐字节不变，loop 首末重合保持（${res.loops} 个）；越界拒绝（不符 ${json(res.bad.slice(0, 4))}）`);
 
-  const t0 = modelTruth(LIB, PUPPET_FIXTURES[0]);
+  const t0 = truthOrCore(modelTruth, LIB, PUPPET_FIXTURES[0]);
   const pupObj = t0?.objects.find((o) => o.info.form === "puppet" && P.parseMDL(t0.read(o.info.mdlPath)).animations.length);
   const pupBytes = pupObj && t0.read(pupObj.info.mdlPath);
   const a0 = pupBytes && P.parseMDL(pupBytes).animations[0];
@@ -4047,7 +4051,7 @@ section("MF. 骨骼姿势 / 片段关键帧 editor/model.ts + api applyBoneDelta
   check(edit && mm.boneEditFiles({ material: "m.json" }, pupBytes, "x", edit) === null && mm.boneEditFiles(null, pupBytes, "x", { ...edit, animId: -9 }) === null && me.mdlClips(enc.encode("nope")) === null,
     "不是 puppet 的 model json / 片段不存在 / 不是 MDL：拒绝，不抛");
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcCode = codeOnly(mainSrc);
   const mainSrcNoCmt = codeNoComments(mainSrc);
   check(/\{ id: "bones", order: 1100, when: \(\) => true, render: boneGroup(?:, tab: "model")? \}/.test(mainSrcNoCmt) && /function boneGroup\(node: LayerNode\)[\s\S]{0,300}editor\.getModelInfo\(id\)/.test(mainSrcNoCmt), "检视器：模型层有「骨骼」分组，骨骼 / 片段来自 getModelInfo");
@@ -4058,8 +4062,8 @@ section("MF. 骨骼姿势 / 片段关键帧 editor/model.ts + api applyBoneDelta
     /function applyBoneEdit\([\s\S]{0,400}commitMdlEdit\([\s\S]{0,200}applyBoneDelta\(bytes, e\.animId, e\.bone, e\.frame, e\.delta, e\.radius\)/.test(mainSrcCode),
     "应用：commitMdlEdit 写时复制 + 继承旧副本文件 + puppet 登记 + 结构编辑改指向（可撤销、重挂）");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #12：视口绘制细节：骨骼关节/父子连线来自 getBonePoints）
-  check(/function drawBoneMarkers\(\)[\s\S]{0,300}editor\.getBonePoints\(/.test(mainSrcCode) && /drawAttachMarkers\(\);[\s\S]{0,200}?if \(warpSession\) \{[\s\S]{0,240}?drawWarpPins\(\);[\s\S]{0,240}?\} else drawBoneMarkers\(\);/.test(mainSrcCode), "视口：骨骼关节 / 父子连线来自 getBonePoints（操控变形模式下改画钉子）");
-  check(/if \(g\.id === "bones"\) bonesShown = true;\s*\}\s*if \(!bonesShown\) dropBonePick\(\);/.test(mainSrc) && /if \(!node\) \{\s*dropBonePick\(\);/.test(mainSrc), "离开模型层撤掉骨骼预览");
+  check(/function drawBoneMarkers\(\)[\s\S]{0,300}ed\.editor\.getBonePoints\(/.test(mainSrcCode) && /drawAttachMarkers\(\);[\s\S]{0,200}?if \(ed\.warpSession\) \{[\s\S]{0,240}?drawWarpPins\(\);[\s\S]{0,240}?\} else drawBoneMarkers\(\);/.test(mainSrcCode), "视口：骨骼关节 / 父子连线来自 getBonePoints（操控变形模式下改画钉子）");
+  check(/if \(g\.id === "bones"\) bonesShown = true;\s*\}\s*if \(!bonesShown\) host\.dropBonePick\(\);/.test(mainSrc) && /if \(!node\) \{\s*host\.dropBonePick\(\);/.test(mainSrc), "离开模型层撤掉骨骼预览");
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const keys = ["insp.bones", "bn.note", "bn.noClips", "bn.clip", "bn.bone", "bn.frame", "bn.frameNow", "bn.t", "bn.r", "bn.s", "bn.radius", "bn.radius.one", "bn.radius.n", "bn.radius.all", "bn.apply", "bn.reset", "bn.fail.read", "bn.fail.mdl", "log.boneEdited"];
   const missing = keys.filter((k) => (i18nSrc.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
@@ -4079,7 +4083,7 @@ async function clipEditCorpus(me, P, modelTruth, ids) {
   const clipSig = (a) => json([a.id, a.name, a.mode, a.fps, a.frameCount, a.tracks.map(kf), a.events]);
   const rig = (m) => json([m.bones.map((b) => [b.name, b.parent]), (m.meshes && m.meshes.length ? m.meshes : [m]).map((x) => [x.vertexCount, x.indexCount]), (m.attachments || []).map((a) => a.name)]);
   for (const id of ids) {
-    const t = modelTruth(LIB, id);
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     for (const o of t.objects) {
       const key = `${id}:${o.info.mdlPath}`;
@@ -4212,8 +4216,8 @@ section("MF3. MDLS 记录头 head0 / 骨骼 meta 读写 mdlBoneMeta / setMdlBone
   // 语料：head0 / meta 与解析侧逐骨一致，改 meta 后其余段逐字节不变
   let seen = 0;
   const bad = [];
-  for (const id of PUPPET_FIXTURES) {
-    const t = modelTruth(LIB, id);
+  for (const id of (hasLibrary() ? PUPPET_FIXTURES : ["core-synth"])) {
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     for (const o of t.objects) {
       const bytes = t.read(o.info.mdlPath);
@@ -4237,7 +4241,7 @@ section("MF3. MDLS 记录头 head0 / 骨骼 meta 读写 mdlBoneMeta / setMdlBone
         !pm.animations.every((a, i) => sameNums(a.tracks[0].keyframes, before.animations[i].tracks[0].keyframes))) bad.push(`${key} 其余段`);
     }
   }
-  check(seen >= 3 && bad.length === 0, `语料：${seen} 个带动画的木偶逐骨 head0 / meta 与解析侧一致、改 meta 后顶点 / 骨骼矩阵 / 轨道逐值不变（不符 ${json(bad.slice(0, 4))}）`);
+  check(seen >= (hasLibrary() ? 3 : 1) && bad.length === 0, `语料：${seen} 个带动画的木偶逐骨 head0 / meta 与解析侧一致、改 meta 后顶点 / 骨骼矩阵 / 轨道逐值不变（不符 ${json(bad.slice(0, 4))}）`);
 }
 
 section("MG. 动画片段增删 / 元数据 / 帧事件 api addMdlClip…（W18b）");
@@ -4251,8 +4255,8 @@ section("MG. 动画片段增删 / 元数据 / 帧事件 api addMdlClip…（W18b
   check(r3.length === 27 && r3[0] === 0 && r3[18] === 10 && near(r3[9], 5, 1e-6) && near(r3[15], 1.5, 1e-6) && Math.abs(Math.abs(r3[14]) - Math.PI) < 0.01 && json([...me.resampleTrack(tr, 2)]) === json([...tr]),
     `resampleTrack：首末帧不变、线性插值、欧拉角跨 ±π 走最短方向（中点 ${r3[14].toFixed(3)} 而非 0）、同帧数原样`);
   check(json(me.CLIP_MODES) === json(["loop", "mirror", "single"]), "片段模式 loop / mirror / single");
-  const res = await clipEditCorpus(me, P, modelTruth, [...PUPPET_FIXTURES, ...MESH_FIXTURES]);
-  check(res.ok >= 5 && res.removed >= 1 && res.bad.length === 0,
+  const res = await clipEditCorpus(me, P, modelTruth, hasLibrary() ? [...PUPPET_FIXTURES, ...MESH_FIXTURES] : ["core-synth"]);
+  check(res.ok >= (hasLibrary() ? 5 : 1) && res.removed >= 1 && res.bad.length === 0,
     `语料：${res.seen} 个 .mdl 中 ${res.ok} 个带动画段的逐项过：新建静止姿势（每帧 = 首片段第 0 帧）/ 复制重采样首末帧不变 / 删（${res.removed} 个；首个拒绝）/ 改名·模式·fps 轨道不变 / 改帧数重采样 / 事件排序钳位读回，旧片段与网格骨骼逐字节不变；非法头拒绝；无动画段的 ${res.noMdla} 个拒绝加段（不符 ${json(res.bad.slice(0, 4))}）`);
 
   check(json(mm.parseEventsText("12 footstep\n\n 3: 起跳 \n0：落地")) === json([{ frame: 12, name: "footstep" }, { frame: 3, name: "起跳" }, { frame: 0, name: "落地" }]) && mm.parseEventsText("abc") === null && json(mm.parseEventsText("  ")) === json([]),
@@ -4267,7 +4271,7 @@ section("MG. 动画片段增删 / 元数据 / 帧事件 api addMdlClip…（W18b
   check(cf.path === "models/editor/c.json" && JSON.parse(dec.decode(cf.files[0].data)).puppet === "models/editor/c.mdl" && cf.files[1].data.length === 2 && mm.mdlCopyFiles(null, new Uint8Array(1), "c").path === "models/editor/c.mdl" && mm.mdlCopyFiles({ material: "m" }, new Uint8Array(1), "c") === null,
     "mdlCopyFiles：puppet 连 model json 副本（puppet 改指向），mesh 只有 .mdl；不是 puppet 的 json 拒绝");
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcNoCmt = codeNoComments(mainSrc);
   check(/\{ id: "clips", order: 900, when: \(\) => true, render: clipsGroup(?:, tab: "anim")? \}/.test(mainSrcNoCmt) && /function clipsGroup\(node: LayerNode\)[\s\S]{0,300}editor\.getModelInfo\(id\)/.test(mainSrcNoCmt), "检视器：模型层有「动画片段」分组，片段来自 getModelInfo");
   check(/removeMdlClip\(b, c\.id\), \(o\) => \{\s*dropAnimLayersOfClip\(o, c\.id\);/.test(mainSrc), "删片段与删指向它的动画层是同一步结构编辑（撤销一起回来）");
@@ -4370,7 +4374,7 @@ section("MF4. 片段叠增量逐帧对账（task-34）：mdlClipFrameTrs ≡ 引
   let worst = 0;
   let worstAt = "";
   for (const id of ["3444535389", "3465215190", "3238423642"]) {
-    const t = modelTruth(LIB, id);
+    const t = truthOrCore(modelTruth, LIB, id);
     if (!t) continue;
     let used = 0;
     for (const o of t.objects) {
@@ -4557,13 +4561,13 @@ section("MH. glTF 导入 editor/gltf.ts → parseGltf / gltfToModel / encodeMdl�
   check(pmat.passes[0].defaultlight === true && mmat.passes[0].defaultlight === true,
     "导入产物（puppet / mesh 两形态）的材质没有声明 defaultlight：无灯 2D 壁纸里的模型只能是平涂贴纸");
   {
-    const hostSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const hostSrc = readSceneSources({ includeEditorControls: false });
     const hostSrcCode = codeOnly(hostSrc);
     const mdlSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/mdl.js"), "utf8");
     const mdlSrcCode = codeOnly(mdlSrc);
     check(/const DEFAULT_MESH_LIGHT/.test(hostSrc) && /function isEditorAssetPath/.test(hostSrc),
       "scene-mount 缺默认主光常量 / 编辑器命名空间判定（无灯 2D 壁纸里的导入模型不会补光）");
-    const flagHits = [...hostSrc.matchAll(/\(layer as any\)\.defaultMeshLight = true;/g)];
+    const flagHits = [...hostSrc.matchAll(/(?:\(layer as [^)]+\)|layer)\.defaultMeshLight = true;/g)];
     check(flagHits.length === 2, `宿主标 layer.defaultMeshLight 的装配分支不是 2 处（实测 ${flagHits.length}：puppet / model 各一处）`);
     check(/sceneLight:\s*layerLight && layersHaveNormals\(layer\) \? layerLight : null/.test(hostSrc),
       "setPuppetRenderer 回调没转发 layerLight：默认主光在实机上不生效（渲染侧收到 undefined）");
@@ -4710,19 +4714,19 @@ section("MH. glTF 导入 editor/gltf.ts → parseGltf / gltfToModel / encodeMdl�
   const tree = mk.buildLayerTree(orthoDoc.scene, new Map([["models/editor/t.json", "models/editor/t.mdl"]]));
   check(tree.roots.at(-1).modelForm === "puppet" && mk.buildLayerTree(pDoc.scene, new Map()).roots[0].modelForm === "mesh", "导入层在图层树里认作模型层（puppet / mesh），模型面板全部可用");
 
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcCode = codeOnly(mainSrc);
-  check(/files\.some\(\(f\) => isModelFile\(f\.file\)\) && doc\?\.scene\) \{\s*void importModelFiles\(files\.map\(\(f\) => f\.file\)\);/.test(mainSrc) &&
-    /presetMenu\(lyAddModelEl, modelMenuEl, \(p\) => \{\s*modelFormPick = p === "puppet" \|\| p === "mesh" \? p : null;\s*inModelEl\.click\(\);/.test(mainSrc) &&
-    /if \(files\.length\) openGltfImportDialog\(files, null\);/.test(mainSrc) && /formEl\.value = modelFormPick \?\? "auto";/.test(mainSrc) &&
-    /const form = forceForm \?\? defaultTarget\(target\);/.test(mainSrc) && /lyAddModelEl\.disabled = lyAddEl\.disabled;/.test(mainSrc),
+  check(/files\.some\(\(f\) => isModelFile\(f\.file\)\) && ed\.doc\?\.scene\) \{\s*void importModelFiles\(files\.map\(\(f\) => f\.file\)\);/.test(mainSrc) &&
+    /presetMenu\(ed\.lyAddModelEl, modelMenuEl, \(p\) => \{\s*ed\.modelFormPick = p === "puppet" \|\| p === "mesh" \? p : null;\s*inModelEl\.click\(\);/.test(mainSrc) &&
+    /if \(files\.length\) openGltfImportDialog\(files, null\);/.test(mainSrc) && /formEl\.value = ed\.modelFormPick \?\? "auto";/.test(mainSrc) &&
+    /const form = forceForm \?\? defaultTarget\(target\);/.test(mainSrc) && /ed\.lyAddModelEl\.disabled = ed\.lyAddEl\.disabled;/.test(mainSrc),
     "页面：图层栏「导入模型」下拉（自动 / puppet / 3D 网格；预设进确认条）+ 拖入模型文件（自动形态，不弹窗）");
   check(/for \(const x of r\.files\) assets\.put\(x\.name, x\.data, r\.path\);[\s\S]{0,200}target\.puppets = new Map[\s\S]{0,400}structEdit\([\s\S]{0,300}addModelLayer\(d, m, r\.path/.test(mainSrcCode),
     "导入：产物进资源表（分组 = 对象引用路径）、puppet 登记到 doc.puppets，加层是一步结构编辑（可撤销）");
   check(/const pixelUnits = form === "puppet" \|\| isOrthoDoc\(target\);/.test(mainSrc) && /const fitScale = pixelUnits \? fitPuppetScale\(target\) : fitMeshScale\(target\);/.test(mainSrc),
     "导入：2D 正交场景里两种形态都按像素量几何（fitMeshScale 给的是相机世界单位，mesh 形态会小到看不见）");
-  const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-  const dmHits = [...smSrc.matchAll(/String\((?:pass0|ppass0)\?\.depthtest \?\? ""\)\.toLowerCase\(\) === "enabled"\) \(layer as any\)\.depthMesh = true;/g)];
+  const smSrc = readSceneSources({ includeEditorControls: false });
+  const dmHits = [...smSrc.matchAll(/String\((?:pass0|ppass0)\?\.depthtest \?\? ""\)\.toLowerCase\(\) === "enabled"\)\s*(?:\(layer as [^)]+\)|layer)\.depthMesh = true;/g)];
   check(dmHits.length === 2, `宿主只有 ${dmHits.length} 处把「材质显式声明 depthtest」翻成 layer.depthMesh（puppet / model 两条装配分支各要一处；判据必须是显式 enabled，不是 F40 的 !== "disabled"）`);
   const htmlSrc = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   // [task-33 台账 #19 delete] 页面有导入按钮（带下拉菜单：自动 / puppet / 3D 网格）与多选文件框（各模型格式 + .bin / .mtl —— 用户可见行为已由 headless「AT 段（导入菜单 + 多选文件框属性）」覆盖，文本断言删除
@@ -5215,7 +5219,7 @@ section("POINTER-STUDIO. 指针工作室 editor/pointer-studio.ts（B5 / M11）"
     "导出器不改行为：save.ts / export-pipeline.ts 里一个字都没动（指针工作室没接进去）");
 
   // i18n：新键必须 zh + en 各一次（verify 的「键恰好出现 2 次」断言）
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const pageSrc = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "editor/editor.css"), "utf8");
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
@@ -5248,7 +5252,7 @@ section("POINTER-STUDIO. 指针工作室 editor/pointer-studio.ts（B5 / M11）"
 // ───────────────────────────────────────────────────────────────────────────
 section("I. 接线");
 {
-  const main = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const main = readEditorSources();
   const mainCode = codeOnly(main);
   const mainNoCmt = codeNoComments(main);
   check(/from "\.\/gizmo"/.test(main) && /from "\.\/history"/.test(main), "页面从 gizmo.ts / history.ts 取手柄几何与记账（单测覆盖的就是页面在用的）");
@@ -5259,13 +5263,13 @@ section("I. 接线");
   check(/dir = await pickDirectoryWithGesture\(\);/.test(mainNoCmt) && !/await pickDirectory\(\);\s*\}\s*catch \(e\) \{\s*log\(et\("log\.pickFailed"/.test(mainNoCmt) &&
     /name !== "SecurityError"\) throw e;[\s\S]{0,300}#pick-dir-ok"\)\.onclick = \(\) => \{[\s\S]{0,60}const p = pickDirectory\(\);/.test(mainNoCmt) && /id="pick-dir-dlg"/.test(fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8")),
     "选文件夹没有用户手势（文件框 change / 拖放之后）被拒时，弹确认框在那次点击里同步重新调用选择器");
-  check(/isLocked\(selectedId\)[^\n]*return;/.test(main), "锁定层不能拖拽");
-  check(/form\.disabled = isLocked\(id\)/.test(main), "锁定层检视器只读");
-  check(/docDriven && current\.assets && doc\?\.scene\s*\?\s*sourceFromDoc/.test(main), "结构编辑后改从文档挂载");
-  check(/await replayLiveEdits\(\)/.test(main) && /editor\.seek\(resumeAt > 0 \? resumeAt : editor\.time\)/.test(main), "重挂后重放热改、回到原时间点（停着时也补画一帧，文字层首帧没贴图）");
+  check(/(?:host\.)?isLocked\(ed\.selectedId\)[^\n]*return;/.test(main), "锁定层不能拖拽");
+  check(/form\.disabled = (?:host\.)?isLocked\(id\)/.test(main), "锁定层检视器只读");
+  check(/ed\.docDriven && ed\.current\.assets && ed\.doc\?\.scene\s*\?\s*sourceFromDoc/.test(main), "结构编辑后改从文档挂载");
+  check(/await replayLiveEdits\(\)/.test(main) && /ed\.editor\.seek\(resumeAt > 0 \? resumeAt : ed\.editor\.time\)/.test(main), "重挂后重放热改、回到原时间点（停着时也补画一帧，文字层首帧没贴图）");
     // [task-33 台账 #29 delete] 快捷键 ${key} 已绑定 —— 用户可见行为已由 headless「AW 段（⌘D/Delete/⌘Z/⌘Y/Backspace/⌘S 各自的可观察效果）」覆盖，文本断言删除
 
-  check(/collectProject\(doc, current\.assets, preview, undefined, unreadable\)/.test(main) && /writeToDirectory\(dir, changed\)/.test(main) && !/saveToLibrary\(/.test(main), "自动保存走 collectProject 写进项目文件夹，页面不再写壁纸库");
+  check(/collectProject\(ed\.doc, ed\.current\.assets, preview, undefined, unreadable\)/.test(main) && /writeToDirectory\(dir, changed\)/.test(main) && !/saveToLibrary\(/.test(main), "自动保存走 collectProject 写进项目文件夹，页面不再写壁纸库");
   // 审计 M2：读不到的资源留在磁盘上
   check(main.includes("const unreadable = new Set<string>();") && main.includes("if (unreadable.has(p)) continue;"),
     "这一轮读不到字节、但仍被引用的资源不删已写出文件（审计 M2）");
@@ -5278,33 +5282,33 @@ section("I. 接线");
   // 审计 H1：没有目录 / 库条目的会话文档，草稿槽带每文档标识，两个未命名文档不共用槽
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #33：内部键设计：草稿槽带每文档标识）
   check(main.includes("const sessionSlotKeys = new WeakMap<EditorDoc, string>();")
-    && main.includes("sessionKey: !vdirId && !localName && !libraryItemId && doc ? sessionSlotKey(doc) : null"),
+    && main.includes("sessionKey: !vdirId && !localName && !libraryItemId && ed.doc ? sessionSlotKey(ed.doc) : null"),
     "会话文档的草稿槽带每文档标识（审计 H1：不再互相覆盖 / 误清快照）");
   check(/from "\.\/create"/.test(main) && /from "\.\/assets"/.test(main), "页面从 create.ts / assets.ts 取模板与资源表");
-  check(/overlayAssets\(opened\.assets\.entry, opened\.assets, \(\) => referencedGroups\(doc\)\)/.test(main), "打开即套资源表叠加层，保存清单按文档引用过滤");
+  check(/overlayAssets\(opened\.assets\.entry, opened\.assets, \(\) => referencedGroups\(ed\.doc\)\)/.test(main), "打开即套资源表叠加层，保存清单按文档引用过滤");
   check(/const referencedGroups = [^;]*referencedModels\(d\)[^;]*referencedEffects\(d\)[^;]*referencedFonts\(d\)[^;]*referencedParticles\(d\)[^;]*referencedSounds\(d\)/.test(main), "引用集合 = 图片层模型 ∪ 效果文件 ∪ 工程字体 ∪ 粒子文件 ∪ 音频（写进来的文件随引用进出保存清单）");
   check(/from "\.\/effects"/.test(main) && /function objEdit\([^\n]*\) \{\s*structEdit\(/.test(main), "效果面板从 effects.ts 取定义，修改走结构编辑（可撤销、整场景重挂）");
   check(/overlay\.put\(f\.name, f\.data, effectFileOf\(fxId\)\)/.test(main), "添加效果时把四件写进叠加层，分组 = effect.json 路径");
   check(/inp\.addEventListener\("change", \(\) => commit\(/.test(main), "参数在 change 时提交（拖动中只更新读数，不反复重挂）");
-  check(/checkSceneScript,\s*\n\s*editorOf,/.test(main) && /from "\.\/scripts"/.test(main), "脚本面板：预检取库出口 checkSceneScript，挂点读写取 editor/scripts.ts");
+  check(/checkSceneScript\b/.test(main) && /\beditorOf,/.test(main) && /from "\.\/scripts"/.test(main), "脚本面板：预检取库出口 checkSceneScript，挂点读写取 editor/scripts.ts");
   check(/apply\.disabled = !editable \|\| !ok \|\| ta\.value === s\.script/.test(main), "语法不过 / 未改动时「应用」不可点");
   check(/objEdit\([^\n]*setScript\(o, s\.target, ta\.value\)\)/.test(main), "应用脚本走结构编辑（可撤销、整场景重挂，新脚本当帧生效）");
   check(/editor\?\.getScriptIssues\(\)/.test(main) && /refreshScriptIssues\(\);\s*(syncScriptsBanner\(\);\s*)?\}, 500\)/.test(main), "运行期错误从控制面 getScriptIssues 取，定时刷新到对应挂点");
   check(/scriptDrafts\.clear\(\)/.test(main) && /scriptDrafts\.get\(draftKey\) \?\? s\.script/.test(main), "未应用的脚本改动在检视器重绘时保留，换文档清空");
   check(/from "\.\/userprops"/.test(main) && !/general\.properties\s*=/.test(main), "用户属性面板从 userprops.ts 读写声明 / 绑定（页面不直接改属性表）");
-  check(/sourceFromDoc\(current\.source, current\.assets, JSON\.stringify\(doc\.scene\), doc\.project\)/.test(main), "文档挂载连 project 一起以文档为准（声明随重挂进引擎）");
+  check(/sourceFromDoc\(ed\.current\.source, ed\.current\.assets, JSON\.stringify\(ed\.doc\.scene\), ed\.doc\.project\)/.test(main), "文档挂载连 project 一起以文档为准（声明随重挂进引擎）");
   check(/restoreObjects\(cmd\.after, cmd\.selAfter, cmd\.propsAfter\)/.test(main) && /dir === "undo" \? cmd\.propsBefore : cmd\.propsAfter/.test(main), "结构编辑 / 撤销 / 重做把属性表快照一并换回");
-  check(/if \(hot && editor && \(hotAlways \|\| cmd\.after === cmd\.before\)\)/.test(main) && /editor\?\.declareUserProperties\(\{ \[name\]: p \}\)/.test(main), "只改属性表时走热更（declareUserProperties），不重挂");
+  check(/if \(hot && ed\.editor && \(hotAlways \|\| cmd\.after === cmd\.before\)\)/.test(main) && /ed\.editor\?\.declareUserProperties\(\{ \[name\]: p \}\)/.test(main), "只改属性表时走热更（declareUserProperties），不重挂");
   check(/inp\.addEventListener\("input", \(\) => \{[^}]*previewProp\(p, inp\.value\)/.test(main), "拖滑条中只推引擎预览，change 才入栈");
-  check(/objEdit\([^\n]*\n?[^\n]*\n?[^\n]*node\.id,\s*\n\s*\(o\) => \(v \? !!doc && bindProp\(doc, o, f\.field, name, cond\) : unbindProp\(o, f\.field\)\)/.test(main), "绑定 / 解绑走结构编辑（可撤销、整场景重挂）");
-  const sm = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  check(/(?:host\.)?objEdit\([^\n]*\n?[^\n]*\n?[^\n]*node\.id,\s*\n\s*\(o\) => \(v \? !!ed\.doc && bindProp\(ed\.doc, o, f\.field, name, cond\) : unbindProp\(o, f\.field\)\)/.test(main), "绑定 / 解绑走结构编辑（可撤销、整场景重挂）");
+  const sm = readSceneSources();
   const smNoCmt = codeNoComments(sm);
   const smCode = codeOnly(sm);
-  check(/declareUserProperties\(decls[^)]*\) \{[^}]*applyLiveProps\(/.test(sm) && /\(\(scene as any\)\.properties \|\|= \{\}\)/.test(sm), "控制面 declareUserProperties 走属性热更链（无属性表的场景也挂一张）");
-  check(/const uS = boundUserName\(src\.scale\);[^\n]*\n[^\n]*setLayerPropsImpl\(layer\.id, \{ scale: scn\.parseVec3\(src\.scale\) \}\)/.test(sm), "scale 绑 slider 热更：写 local 槽并重合成子树");
+  check(/declareUserProperties\(decls[^)]*\) \{[^}]*(?:ctx\.)?applyLiveProps\(/.test(sm) && /scene\.properties \|\|= \{\}/.test(sm), "控制面 declareUserProperties 走属性热更链（无属性表的场景也挂一张）");
+  check(/const uS = boundUserName\(src\.scale\);[^\n]*\n[^\n]*(?:\{?\s*applyLayerTransformPatch\(|setLayerPropsImpl\(layer\.id, \{ scale: scn\.parseVec3\(src\.scale\) \}\))/.test(sm), "scale 绑 slider 热更：写 local 槽并重合成子树");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #34：引擎读点/登记完整：四类挂点都登记脚本错误）
   check((smCode.match(/noteScriptIssue\((layer|null), /g) ?? []).length === 4, "引擎登记四类挂点的脚本错误：对象字段 / 文字 / 效果开关 / general");
-  check(/getScriptIssues\(\) \{\s*return \[\.\.\.scriptIssues\.values\(\)\]/.test(sm) && /const scriptIssues = new Map/.test(sm), "控制面 getScriptIssues 读本次装配的登记表（每次装配重建）");
+  check(/getScriptIssues\(\) \{\s*return \[\.\.\.(?:ctx\.)?scriptIssues\.values\(\)\]/.test(sm) && /const scriptIssues = new Map/.test(sm), "控制面 getScriptIssues 读本次装配的登记表（每次装配重建）");
   const i18n = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const i18nNoCmt = codeNoComments(i18n);
   const missingFx = [];
@@ -5313,7 +5317,7 @@ section("I. 接线");
       if ((i18n.match(new RegExp(`"${k.replace(".", "\\.")}":`, "g")) ?? []).length !== 2) missingFx.push(k);
     }
   }
-  check(/function renderKeyMarks\(\) \{\s*tlKeysEl\.textContent = "";\s*renderLanes\(\);/.test(main) && /const sum = canAnimate\(n\) \? animSummary\(n\.obj\) : null;/.test(main) && /row\.addEventListener\("click", \(\) => selectLayer\(node\.id\)\)/.test(main), "按层动画条随关键帧标记一起重画（每次文档 / 选中变化），点行选中该层");
+  check(/function renderKeyMarks\(\) \{\s*tlKeysEl\.textContent = "";\s*renderLanes\(\);/.test(main) && /const sum = host\.canAnimate\(n\) \? animSummary\(n\.obj\) : null;/.test(main) && /row\.addEventListener\("click", \(\) => host\.selectLayer\(node\.id\)\)/.test(main), "按层动画条随关键帧标记一起重画（每次文档 / 选中变化），点行选中该层");
   check(/objEditOk\(et\("log\.keyPasted"[^\n]*\(o\) => pasteKeysAt\(o, clip, at\)\)/.test(main) && /keyClip = copyKeysAt\(node\.obj, nowTime\(\)\)/.test(main), "粘贴关键帧走结构编辑（可撤销），复制取当前时刻");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #35：i18n 成对（复制/粘贴文案）+ 动画条容器混写；成对性不可行为化）
   check(/<div id="tl-lanes" hidden><\/div>/.test(fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8")) && ["anim.copy", "anim.paste", "anim.copyNone", "anim.pasteNone", "log.keyCopied", "log.keyPasted", "log.keyPasteBad"].every((k) => (i18nNoCmt.match(new RegExp(`"${k.replace(".", "\\.")}":`, "g")) ?? []).length === 2), "页面有动画条容器；复制 / 粘贴文案中英文都有");
@@ -5321,14 +5325,14 @@ section("I. 接线");
   check(/structEdit\([^\n]*placeImages\(d, imgs, false\)\)/.test(main), "添加图片层走结构编辑（可撤销、整场景重挂）");
   check(/structEdit\([^\n]*placeVideos\(d, vids, false\)\)/.test(main) && /from "\.\/video"/.test(main), "添加视频层走结构编辑（可撤销、整场景重挂），转码 / 判型取 video.ts");
   check(/files\.every\(\(f\) => isVideoFile\(f\.file\)\)\)/.test(main), "拖入全是视频时走视频成层 / 新建");
-  check(/if \(doc\?\.video\) \{\s*const vs = await mountVideoStage\(stageEl, doc\.video\.bytes/.test(main), "视频壁纸工程挂编辑器自有 <video> 预览（时间轴 / 播放 / 逐帧复用同一套控制面）");
-  check(/edits\.push\(\{ kind: "video", label, before: \{ \.\.\.doc\.video \}, after \}\)/.test(main) && /if \(isVideoCmd\(cmd\)\) \{\n[^\n]*\n\s*setProjectVideo\(dir === "undo" \? cmd\.before : cmd\.after\)/.test(main), "裁剪 / 替换视频入撤销栈，撤销重做整段换回视频字节");
+  check(/if \(ed\.doc\?\.video\) \{\s*const vs = await mountVideoStage\(ed\.stageEl, ed\.doc\.video\.bytes/.test(main), "视频壁纸工程挂编辑器自有 <video> 预览（时间轴 / 播放 / 逐帧复用同一套控制面）");
+  check(/edits\.push\(\{ kind: "video", label, before: \{ \.\.\.ed\.doc\.video \}, after \}\)/.test(main) && /if \(isVideoCmd\(cmd\)\) \{\n[^\n]*\n\s*setProjectVideo\(dir === "undo" \? cmd\.before : cmd\.after\)/.test(main), "裁剪 / 替换视频入撤销栈，撤销重做整段换回视频字节");
   check(/readVideos\(\[src\], true, \{ start, end \}\)/.test(main), "应用裁剪按入出点重新编码（保留音轨）");
   check(/await createNew\(\[\], dir, \[file\], title, res\)/.test(main), "视频壁纸转场景：另选文件夹新建，视频铺底、分辨率取视频本身");
-  check(/if \(doc\?\.video\) return collectVideoProject\(doc, preview\)/.test(main) && /const canSave = \(\) => !!doc\?\.video \|\|/.test(main), "视频壁纸工程也自动保存 / 导出（视频 + 封面 + project.json）");
-  check(/frameAt: \(t\) => ed\.captureFrame\(\{ time: t, width: w, height: h, keepSize: true \}\)/.test(main) && /await seekLogged\(ed\.seek\(t0\)\)/.test(main), "录制视频：逐帧 captureFrame（不编码、保持尺寸），录完回到原时刻");
+  check(/if \(ed\.doc\?\.video\) return collectVideoProject\(ed\.doc, preview\)/.test(main) && /const canSave = \(\) => !!ed\.doc\?\.video \|\|/.test(main), "视频壁纸工程也自动保存 / 导出（视频 + 封面 + project.json）");
+  check(/frameAt: \(t\) => recEd\.captureFrame\(\{ time: t, width: w, height: h, keepSize: true \}\)/.test(main) && /await seekLogged\(recEd\.seek\(t0\)\)/.test(main), "录制视频：逐帧 captureFrame（不编码、保持尺寸），录完回到原时刻");
   check(/if \(opts\.time !== undefined\) await seekImpl\(opts\.time, false\)/.test(sm) && /captureFrame: \(opts = \{\}\) => captureFrameImpl\(opts\)/.test(sm), "引擎 captureFrame：定位不额外画帧，出图直接给 canvas");
-  check(/return Promise\.all\(pairs\.map\(\(p\) => p\.seek\(t\)\)\)|const ready = Promise\.all\(pairs\.map\(\(p\) => p\.seek\(t\)\)\)/.test(sm) && /for \(const p of rt\.videoPairs \?\? \[\]\) p\.setRate\(clockScale\)/.test(sm), "引擎 seek / 倍速同步视频贴图（等 seeked 再画）");
+  check(/return Promise\.all\(pairs\.map\(\(p\) => p\.seek\(t\)\)\)|const ready = Promise\.all\(pairs\.map\(\(p\) => p\.seek\(t\)\)\)/.test(sm) && /for \(const p of rt\.videoPairs \?\? \[\]\) p\.setRate\(/.test(sm), "引擎 seek / 倍速同步视频贴图（等 seeked 再画）");
   check(/materials\/\$\{name\}\.mp4/.test(sm) && /encodeTexVideo\(/.test(sm), "松散工程 materials/X.mp4 在内存里包成视频 .tex 走同一条路径");
   const vkeys = ["ly.addVideo", "new.video", "new.videoWallpaper", "kind.video", "vp.title", "vp.applyTrim", "vp.replace", "vp.toScene", "export.video", "rec.title", "rec.start", "log.recorded", "log.trimmed", "log.videoReady"];
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #36：i18n 成对：视频文案）
@@ -5337,7 +5341,7 @@ section("I. 接线");
     // [task-33 台账 #37 delete] 页面有视频入口 —— 用户可见行为已由 headless「AJ. 视频端到端」覆盖，文本断言删除
 
   check(/files\.every\(\(f\) => isImageFile\(f\.file\)\)\) \{\s*void dropImages\(files\.map\(\(f\) => f\.file\), dir\)/.test(main), "拖入全是图片时走图片成层 / 新建");
-  check(/dirty = false;\s*syncDocTitle\(\);/.test(main) && /function scheduleAutosave\(\)/.test(main), "自动保存成功后清掉脏标记");
+  check(/dirty = false;\s*(?:host\.)?syncDocTitle\(\);/.test(main) && /function scheduleAutosave\(\)/.test(main), "自动保存成功后清掉脏标记");
   check(/function markDirty\(\) \{\s*scheduleAutosave\(\);/.test(main), "每次编辑都排一次自动保存");
   const html = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   check(/id="tb-new"(?![^>]*disabled)/.test(html) && /id="ly-add"/.test(html) && /id="in-image" accept="image\/\*"/.test(html) && /id="ed-draft"/.test(html), "页面：新建可用，有添加图片 / 图片选择框 / 草稿横幅");
@@ -5347,7 +5351,7 @@ section("I. 接线");
   check(/<button type="button" class="ed-btn is-primary" id="empty-new" data-et="empty\.new">/.test(html),
     "页面：空态里有「新建项目」按钮（#empty-new）");
   check(/\$\<HTMLButtonElement>\("#empty-new"\)\.onclick = \(e\) => \{\s*e\.stopPropagation\(\);\s*openNewMenu\(\);\s*\};/.test(main) &&
-    /function openNewMenu\(\) \{\s*closeExportMenu\(\);/.test(main),
+    /(?:export )?function openNewMenu\(\) \{\s*(?:host\.)?closeExportMenu\(\);/.test(main),
     "空态「新建项目」先 stopPropagation 再 openNewMenu：document 的「点菜单外就关」不会再吞掉刚打开的模板菜单（「点新建项目没反应」的成因）");
   {
     const uiFiles = ["editor/ui/library-panel.ts", "editor/ui/plugin-panel.ts"].map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"));
@@ -5396,7 +5400,7 @@ section("I. 接线");
       "壁纸库条目直接在编辑器里打开并播放；先解绑上一个项目文件夹（不会把它自动保存进别的工程）");
     // [task-33 台账 #42 delete] ⌘S：有项目文件夹就写回，库条目先选文件夹另存为项目 —— 用户可见行为已由 headless「AW 段（库条目态按 ⌘S 走另存为项目：新建浏览器存储工程并接管，库里原 scene.json 一字节不改）」覆盖，文本断言删除
 
-    check(/\.\.\.renderSettings\.mountOptions\(\),/.test(main) && /properties: libItem \? \(wallpaperConfig\.overrides\(\)/.test(main),
+    check(/\.\.\.renderSettings\.mountOptions\(\),/.test(main) && /properties: ed\.libItem \? \(wallpaperConfig\.overrides\(\)/.test(main),
       "挂载带上渲染设置（帧率 / 音量 / 画质）与库条目的属性覆盖值");
     check(/instance\.setProperties\(values as Record<string, PropertyValue>\)/.test(main) && /reload: \(\) => void mountCurrent\(true\)/.test(main),
       "壁纸配置：场景就地热更，网页 / 视频保存后重挂");
@@ -5436,7 +5440,7 @@ section("I. 接线");
     const wrong = Object.entries(want).filter(([g, tab]) => tabOfGroup(g) !== tab).map(([g]) => g);
     check(wrong.length === 0, `检视器按功能分标签：属性 / 动画 / 模型 / 效果 / 逻辑（归错 ${json(wrong)}）`);
     check(/panelOf\(tabOf\(g\)\)\.appendChild\(el\)/.test(main) && /const info = panelOf\(INFO_INSPECTOR_TAB\);/.test(main) && /info\.appendChild\(rawGroup\(o\)\)/.test(main) && /mountInspectorTabs\(panels\);/.test(main), "分组按 tab 进各自面板；字段一览 + 原始 JSON 归「信息」页");
-    check(/const tabs = \[\.\.\.panels\.keys\(\)\]/.test(main) && /const active = panels\.has\(inspTab\) \? inspTab : tabs\[0\]\.id;/.test(main) && /uiPrefs\.set\("inspectorTab", t\.id\)/.test(main), "只显示有分组的标签；记住上次的标签，当前图层没有那一页时落到第一页");
+    check(/const tabs = \[\.\.\.panels\.keys\(\)\]/.test(main) && /const active = panels\.has\(ed\.inspTab\) \? ed\.inspTab : tabs\[0\]\.id;/.test(main) && /uiPrefs\.set\("inspectorTab", t\.id\)/.test(main), "只显示有分组的标签；记住上次的标签，当前图层没有那一页时落到第一页");
     check(/setAttribute\("role", "tablist"\)/.test(main) && /setAttribute\("role", "tab"\)/.test(main) && /setAttribute\("role", "tabpanel"\)/.test(main) && /e\.key === "ArrowRight"/.test(main), "标签条有 tablist / tab / tabpanel 语义，方向键切页");
     check(/return g\.tab && inspectorTabs\.get\(g\.tab\) \? g\.tab : DEFAULT_INSPECTOR_TAB;/.test(inspTs) && /inspectorTabs\.setFallback\(BUILTIN_INSPECTOR_TABS\)/.test(inspTs) && /"inspector\.tabs": inspectorTabs/.test(fs.readFileSync(path.join(ROOT, "editor/plugins/builtin/index.ts"), "utf8")), "标签也是贡献点（inspector.tabs）；未登记的标签退回「属性」页");
     const tabKeys = ["props", "anim", "model", "fx", "logic", "info"].map((t) => `insp.tab.${t}`);
@@ -5444,9 +5448,9 @@ section("I. 接线");
     check(tabKeys.every((k) => (i18nNoCmt.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length === 2), "检视器标签文案中英文都有");
   }
   check(/if \(app\?\.commands\.handleKey\(e\)\) \{\s*e\.preventDefault\(\);\s*return;/.test(main), "快捷键先过命令服务（插件可登记 / 覆盖），内核未起时走内置链");
-  check(/meta: \{ plugins: usedPlugins\(\) \}/.test(main) && /onPluginError: \(who, e\) => reportPluginError\(who, e, "export"\)/.test(main), "导出把用到的外部插件写进 project.json，钩子 / 规则出错按插件上报");
+  check(/meta: \{ plugins: host\.usedPlugins\(\) \}/.test(main) && /onPluginError: \(who, e\) => (?:host\.)?reportPluginError\(who, e, "export"\)/.test(main), "导出把用到的外部插件写进 project.json，钩子 / 规则出错按插件上报");
   check(/exporters\.onChange\(renderExportMenu\)/.test(main) && /particleTemplates\.onChange\(renderParticleMenu\)/.test(main) && /puppetGenerators\.onChange\(renderGeneratorMenu\)/.test(main) && /modelImporters\.onChange\(syncModelAccept\)/.test(main), "注册表变化即重绘导出菜单 / 粒子菜单 / 生成器菜单 / 模型文件框 accept");
-  check(/storeSource\(a\.storage\), \.\.\.\(hostUp \? \[dirSource\(\)\] : \[\]\)/.test(main) && /if \(hostUp\) m\.watch\(\);/.test(main), "外部插件：已安装（IndexedDB）+ dev 宿主插件目录，目录来源热重载");
+  check(/storeSource\(a\.storage\), \.\.\.\(ed\.hostUp \? \[dirSource\(\)\] : \[\]\)/.test(main) && /if \(ed\.hostUp\) m\.watch\(\);/.test(main), "外部插件：已安装（IndexedDB）+ dev 宿主插件目录，目录来源热重载");
   check(/id="tb-plugins"/.test(html) && /id="plugins-dlg"/.test(html) && /id="in-plugin" webkitdirectory/.test(html), "页面：插件按钮 + 管理面板 + 安装文件夹选择框");
   const plKeys = [...new Set([...fs.readFileSync(path.join(ROOT, "editor/ui/plugin-panel.ts"), "utf8").matchAll(/t\(\s*"((?:pl|log)\.[\w.]+)"/g)].map((m) => m[1]).concat(["pl.title", "pl.body", "pl.openDir", "pl.refresh", "pl.install", "pl.close", "pl.installConfirm", "pl.installNoPerms", "pl.installPerms", "pl.installHigh", "log.pluginError"], ["store", "dir", "memory"].map((s) => `pl.src.${s}`), ["active", "loading", "pending", "failed", "invalid", "disabled", "disposed"].map((s) => `pl.status.${s}`)))];
   const missingPl = plKeys.filter((k) => (i18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
@@ -5473,9 +5477,9 @@ section("I. 接线");
   const missingPt = [...new Set(ptKeys)].filter((k) => (i18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
   check(missingPt.length === 0, `粒子层文案中英文都有（缺 ${json(missingPt)}）`);
   check(/from "\.\/sound"/.test(main) && /overlay\.put\(path, new Uint8Array\(await file\.arrayBuffer\(\)\), path\);\s*return path;/.test(main) && /structEdit\(et\("log\.soundAdded"[^\n]*\n[^\n]*\n\s*for \(const it of items\) last = addSoundLayer\(d, it\.name, it\.path\)/.test(main), "添加声音层取 sound.ts、音频原字节写进叠加层（分组 = 自身路径）、走结构编辑");
-  check(/files\.every\(\(f\) => isAudioFile\(f\.file\)\)\) \{\s*void addSoundFiles\(files\.map\(\(f\) => f\.file\)\)/.test(main), "拖入全是音频时加声音层");
+  check(/files\.every\(\(f\) => isAudioFile\(f\.file\)\)\) \{\s*void (?:host\.)?addSoundFiles\(files\.map\(\(f\) => f\.file\)\)/.test(main), "拖入全是音频时加声音层");
   check(/\{ id: "sound", order: 600, when: \(n\) => n\.kind === "sound", render: soundGroup(?:, tab: "props")? \}/.test(main) && /objEdit\(et\("log\.soundEdited"[^\n]*setSoundField\(o, field, v\)\)/.test(main) && /replaceSoundFile\(o, path\)/.test(main), "声音层检视器有「声音」分组，模式 / 音量 / 开始静音 / 替换音频经 objEdit（可撤销）");
-  check(/const au = new Audio\(url\);/.test(main) && /stopPreview\(\);\s*overlay =/.test(main) && /\.\.\.renderSettings\.mountOptions\(\),/.test(main) && /value="0" \/>\s*<span id="volume-val"/.test(html), "试听用页面自己的 audio 元素，换文档即停；引擎音量跟「渲染」面板（默认 0 静音）");
+  check(/const au = new Audio\(url\);/.test(main) && /stopPreview\(\);\s*ed\.overlay =/.test(main) && /\.\.\.renderSettings\.mountOptions\(\),/.test(main) && /value="0" \/>\s*<span id="volume-val"/.test(html), "试听用页面自己的 audio 元素，换文档即停；引擎音量跟「渲染」面板（默认 0 静音）");
   // 试听停掉必须卸 src：媒体元素只要还挂着 src 就占着系统「正在播放」会话（暂停 /
   // muted 都不放手），于是系统与媒体桥读到的永远是「WebWallGL 编辑器」（无封面），
   // 用户播放器的封面全丢（Edge 实测：removeAttribute('src') + load() 才当场释放）。
@@ -5483,7 +5487,7 @@ section("I. 接线");
     /function stopPreview\(\) \{[\s\S]{0,700}?preview\.au\.removeAttribute\("src"\);[\s\S]{0,120}?preview\.au\.load\(\)/.test(mainNoCmt),
     "试听停止必须卸掉 src + load()，释放系统「正在播放」槽位（否则封面被预览页挡掉）",
   );
-  check(/id="ly-add-sound"/.test(html) && /id="in-sound" accept="\.mp3,\.ogg,\.wav,\.flac/.test(html) && /lyAddSoundEl\.disabled = lyAddEl\.disabled;/.test(main), "页面：添加声音层按钮 + 音频选择框，可用性跟随添加图片");
+  check(/id="ly-add-sound"/.test(html) && /id="in-sound" accept="\.mp3,\.ogg,\.wav,\.flac/.test(html) && /ed\.lyAddSoundEl\.disabled = ed\.lyAddEl\.disabled;/.test(main), "页面：添加声音层按钮 + 音频选择框，可用性跟随添加图片");
   const sndKeys = [...main.matchAll(/et\(\s*"((?:snd)\.[\w.]+)"/g)].map((m) => m[1]).concat(["ly.addSound", "log.soundAdded", "log.soundEdited", "log.soundMissing", "log.soundFailed", "insp.sound"], sndMod.PLAYBACK_MODES.map((m) => `snd.mode.${m}`));
   const missingSnd = [...new Set(sndKeys)].filter((k) => (i18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
   check(missingSnd.length === 0, `声音层文案中英文都有（缺 ${json(missingSnd)}）`);
@@ -5492,32 +5496,32 @@ section("I. 接线");
     // [task-33 台账 #52 delete] 提交（检视器 change —— 用户可见行为已由 headless「AC. 关键帧补完」覆盖，文本断言删除
 
   check(/\{ id: "anim", order: 300, when: canAnimate, render: animGroup(?:, tab: "anim")? \}/.test(main) && /enableAnim\(o, f, liveValue\(node, f\)\) : disableAnim\(o, f, liveValue\(node, f\)\)/.test(main) && /removeKey\(o, f, k\.frame\)/.test(main) && /setAnimOption\(o, f, "mode"/.test(main) && /setSmooth\(o, f, smooth\.checked\)/.test(main), "检视器「动画」分组：开关 / 打关键帧 / 删关键帧 / 模式 / 时长 / 插值，全走 objEdit");
-  check(/tlRangeEl\.addEventListener\("change", \(\) => \{\s*scrubbing = false;\s*if \(editor\) afterSeek\(/.test(main) && /afterSeek\(editor\.step\(1, 60\)\)/.test(main) && /function renderInspector\(\) \{\s*(?:if \(animSolo[^\n]*\n\s*)?inspectorEl\.textContent = "";\s*renderKeyMarks\(\);/.test(main), "拖完时间轴 / 逐帧后刷新动画层检视器；选中变化时重画时间轴关键帧标记");
-  check(/for \(const run of animRuns\) \{\s*if \(run\.layer === l && \(p as Record<string, unknown>\)\[run\.field\] !== undefined\) run\.held = true;/.test(sm) && /else run\.ctrl\.advance\(clockDt\);\s*if \(run\.held\) continue;/.test(sm) && /animSeekPending = true;\s*for \(const run of animRuns\) run\.held = false;/.test(sm), "引擎：热改动画字段后曲线写回暂停到下一次 seek（拖拽 / 输入跟手）");
+  check(/tlRangeEl\.addEventListener\("change", \(\) => \{\s*scrubbing = false;\s*if \(ed\.editor\) afterSeek\(/.test(main) && /afterSeek\(ed\.editor\.step\(1, 60\)\)/.test(main) && /function renderInspector\(\) \{\s*(?:if \(ed\.animSolo[^\n]*\n\s*)?ed\.inspectorEl\.textContent = "";\s*(?:host\.)?renderKeyMarks\(\);/.test(main), "拖完时间轴 / 逐帧后刷新动画层检视器；选中变化时重画时间轴关键帧标记");
+  check(/for \(const run of (?:ctx\.)?animRuns\) \{\s*if \(run\.layer === l && \(p as Record<string, unknown>\)\[run\.field\] !== undefined\) run\.held = true;/.test(sm) && /else run\.ctrl\.advance\(clockDt\);\s*if \(run\.held\) continue;/.test(sm) && /(?:animSeekPending = true|ctx\.setAnimSeekPending\(true\));\s*for \(const run of (?:ctx\.)?animRuns\) run\.held = false;/.test(sm), "引擎：热改动画字段后曲线写回暂停到下一次 seek（拖拽 / 输入跟手）");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #53：引擎读点：颜色曲线写到 textColor/tintBase）
   check(/if \(field === "color" && run\.layer\.isText\) run\.layer\.textColor = run\.layer\.color;/.test(smNoCmt) && /field === "color" && run\.layer\.matTint && run\.layer\.tintBase\) \{[\s\S]{0,200}?anim\.writeAnimSlot\(run\.layer\.tintBase, "color", out\);\s*applyBuiltinMatTint\(run\.layer\);/.test(smNoCmt), "引擎：颜色曲线写到文字层真正绘制的 textColor / 材质烘色层的 tintBase");
     // [task-33 台账 #54 delete] 时间轴关键帧标记可拖动 —— 用户可见行为已由 headless「AC. 关键帧补完」覆盖，文本断言删除
 
   check(/row\.addEventListener\("pointerdown", \(e\) => startTreeDrag\(e, n, row\)\)/.test(main) && /\(res = placeLayer\(d, n\.id, target\.id, where\)\) === "ok"/.test(main) && /if \(treeDragged\) return;/.test(main), "图层树行可拖：放下走 placeLayer 结构编辑，拖完不误触点选");
-  check(/isLockedObj\(o\) === on/.test(main) && /setLocked\(o, on\);/.test(main) && /setLockedEdit\(n, !isLocked\(n\.id\)\);/.test(main) && !/const locked = new Set/.test(main) && !/setLocked\(n\.obj, !isLocked\(n\.id\)\);\s*markDirty\(\);/.test(main), "锁定状态以文档 locktransforms 为准（页面不再另存一份），且切换走 objEdit 进撤销栈（A9）");
+  check(/isLockedObj\(o\) === on/.test(main) && /setLocked\(o, on\);/.test(main) && /setLockedEdit\(n, !(?:host\.)?isLocked\(n\.id\)\);/.test(main) && !/const locked = new Set/.test(main) && !/setLocked\(n\.obj, !isLocked\(n\.id\)\);\s*markDirty\(\);/.test(main), "锁定状态以文档 locktransforms 为准（页面不再另存一份），且切换走 objEdit 进撤销栈（A9）");
   check(/id="ly-group"/.test(fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8")) && /groupLayer\(d, n\.id, et\("layer\.groupName"\)\)/.test(main), "图层工具条「成组」");
-  check(/if \(viewTools\.snap && drag\.box && drag\.snap && !\(e\.metaKey \|\| e\.ctrlKey\)\) \{\s*const r = snapMove\(drag\.box, dx, dy, drag\.snap, 6 \/ viewTools\.scale\);/.test(main) && /screenDeltaToLocal\(Number\(drag\.id\), mx, my\)/.test(main) && /snapTargets\(sceneFrame\(fitEl\.value, r\.width \/ viewTools\.scale, r\.height \/ viewTools\.scale, res\.w, res\.h\), others\)/.test(main), "视口移动走吸附（⌘ / Ctrl 关），候选 = 画面框（按当前 fit）+ 其他层");
-  check(/if \(!l\.visible \|\| insideSelf\(l\)\) continue;/.test(main) && /handle \? \{ box: null, snap: null \}/.test(main) && /drag = null;\s*snapGuides = null;/.test(main), "吸附只对移动生效；自己与子层、隐藏层不当候选；松手清参考线");
-  check(/if \(e\.shiftKey \|\| e\.metaKey \|\| e\.ctrlKey\) return toggleSelect\(n\.id\);/.test(main) && /if \(e\.shiftKey && hits\.length\) \{\s*toggleSelect\(hits\[0\]\.id\);/.test(main) && /\.some\(\(h\) => isSelected\(h\.id\)\)/.test(main), "多选：树 ⇧/⌘ 点、画面 ⇧ 点加减选；拖任一选中层都能起拖");
-  check(/for \(const o of drag\.others\) \{\s*const od = editor\.screenDeltaToLocal\(Number\(o\.id\), mx, my\);/.test(main) && /commitMany\(et\("log\.multiMoved"/.test(main) && /if \(isBatch\(cmd\)\) \{\s*for \(const c of cmd\.cmds\) void applyPatch/.test(main), "多选移动：其余层按同一屏幕位移跟随，一步撤销（批量命令）");
+  check(/if \(viewTools\.snap && ed\.drag\.box && ed\.drag\.snap && !\(e\.metaKey \|\| e\.ctrlKey\)\) \{\s*const r = snapMove\(ed\.drag\.box, dx, dy, ed\.drag\.snap, 6 \/ viewTools\.scale\);/.test(main) && /screenDeltaToLocal\(Number\(ed\.drag\.id\), mx, my\)/.test(main) && /snapTargets\(sceneFrame\(fitEl\.value, r\.width \/ viewTools\.scale, r\.height \/ viewTools\.scale, res\.w, res\.h\), others\)/.test(main), "视口移动走吸附（⌘ / Ctrl 关），候选 = 画面框（按当前 fit）+ 其他层");
+  check(/if \(!l\.visible \|\| insideSelf\(l\)\) continue;/.test(main) && /handle \? \{ box: null, snap: null \}/.test(main) && /ed\.drag = null;\s*snapGuides = null;/.test(main), "吸附只对移动生效；自己与子层、隐藏层不当候选；松手清参考线");
+  check(/if \(e\.shiftKey \|\| e\.metaKey \|\| e\.ctrlKey\) return (?:host\.)?toggleSelect\(n\.id\);/.test(main) && /if \(e\.shiftKey && hits\.length\) \{\s*toggleSelect\(hits\[0\]\.id\);/.test(main) && /\.some\(\(h\) => isSelected\(h\.id\)\)/.test(main), "多选：树 ⇧/⌘ 点、画面 ⇧ 点加减选；拖任一选中层都能起拖");
+  check(/for \(const o of ed\.drag\.others\) \{\s*const od = ed\.editor\.screenDeltaToLocal\(Number\(o\.id\), mx, my\);/.test(main) && /commitMany\(et\("log\.multiMoved"/.test(main) && /if \(isBatch\(cmd\)\) \{\s*for \(const c of cmd\.cmds\) void applyPatch/.test(main), "多选移动：其余层按同一屏幕位移跟随，一步撤销（批量命令）");
   check(/groupLayers\(d, ids, et\("layer\.groupName"\)\)/.test(main) && /ids\.every\(\(id\) => removeLayer\(d, id\)\)/.test(main) && /alignDeltas\(items\.map\(\(i\) => i\.box\), mode\)/.test(main), "多选删除 / 复制 / 成组 / 对齐分布接线");
   // [task-33 台账 #55 delete] 默认不自动播放：打开文档与重挂都停在当前帧，只有点播放才走时钟（唯一例外：壁纸库条目即点即播） —— 用户可见行为已由 headless「AV 段（重开停在当前帧、点播放才走时钟）」覆盖，文本断言删除
 
-  check(/userPlaying = instance\.paused;\s*if \(userPlaying\) instance\.resume\(\);/.test(main) && /function pauseForStepping\(\) \{\s*userPlaying = false;/.test(main), "播放按钮记住用户意图；逐帧 / 拖时间轴会把它清掉");
+  check(/ed\.userPlaying = ed\.instance\.paused;\s*if \(ed\.userPlaying\) ed\.instance\.resume\(\);/.test(main) && /function pauseForStepping\(\) \{\s*ed\.userPlaying = false;/.test(main), "播放按钮记住用户意图；逐帧 / 拖时间轴会把它清掉");
   check(/<div id="tl-track">\s*<input id="tl-range"[^>]*\/>\s*<div id="tl-keys" aria-hidden="true"><\/div>/.test(html), "时间轴关键帧标记层叠在滑条上");
-  check(/rebaseClock\(t, performance\.now\(\)\);\s*resetUpscalingHistory = true;\s*animSeekPending = true;/.test(sm) && /for \(const run of animRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);\s*else run\.ctrl\.advance\(clockDt\);/.test(sm) && /for \(const run of overrideAnimRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);/.test(sm), "引擎 seek：下一帧字段 / 粒子 override 关键帧按绝对时间定位");
+  check(/(?:rebaseClock\(t, performance\.now\(\)\)|ctx\.rebaseClock\(t, performance\.now\(\)\));\s*(?:resetUpscalingHistory = true|ctx\.setResetUpscalingHistory\(true\));\s*(?:animSeekPending = true|ctx\.setAnimSeekPending\(true\));/.test(sm) && /for \(const run of animRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);\s*else run\.ctrl\.advance\(clockDt\);/.test(sm) && /for \(const run of overrideAnimRuns\) \{\s*if \(seekAnims\) run\.ctrl\.seekTime\(t\);/.test(sm), "引擎 seek：下一帧字段 / 粒子 override 关键帧按绝对时间定位");
   const animKeys = [...main.matchAll(/et\(\s*"((?:anim|insp\.anim|log\.anim|log\.key)[\w.]*)"/g)].map((m) => m[1]).concat(kfMod.ANIM_MODES.map((m) => `anim.mode.${m}`));
   const missingAnim = [...new Set(animKeys)].filter((k) => (i18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length !== 2);
   check(animKeys.length > 15 && missingAnim.length === 0, `关键帧文案中英文都有（缺 ${json(missingAnim)}）`);
   const ptSrc = fs.readFileSync(path.join(ROOT, "editor/particles.ts"), "utf8");
   check(!/local-assets|\.tex"/.test(ptSrc) && /export const PARTICLE_TEXTURE = "particle\/halo";/.test(ptSrc), "粒子模板只引用内置贴图名，不碰 local-assets / 官方素材文件");
   const typesTs = fs.readFileSync(path.join(ROOT, "renderer/src/types.ts"), "utf8");
-  check(/export const SYSTEM_FONT_FAMILIES/.test(typesTs) && !/export const SYSTEM_FONT_FAMILIES/.test(sm) && /SYSTEM_FONT_FAMILIES, TEXT_EM_SCALE \} from "\.\/types"/.test(sm), "系统字体映射表只有一份（types.ts），引擎与编辑器共用");
+  check(/export const SYSTEM_FONT_FAMILIES/.test(typesTs) && !/export const SYSTEM_FONT_FAMILIES/.test(sm) && /SYSTEM_FONT_FAMILIES, TEXT_EM_SCALE \} from "\.\.?\/types"/.test(sm), "系统字体映射表只有一份（types.ts），引擎与编辑器共用");
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   check(pkgJson.scripts?.["verify:editor"] === "node scripts/verify-editor.mjs", "package.json 有 verify:editor");
   const all = fs.readFileSync(path.join(ROOT, "scripts/verify-all.mjs"), "utf8");
@@ -5543,7 +5547,7 @@ section("CONTAINER. 容器层 / 全屏后期层 / passthrough（M5 A12）");
   const docMod = await loadEditorModule("doc");
   const kinds = await loadEditorModule("layer-kinds");
   const ctrSrc = fs.readFileSync(path.join(ROOT, "editor/container.ts"), "utf8");
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const ctrHtml = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   const ctrI18n = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
 
@@ -5583,7 +5587,7 @@ section("CONTAINER. 容器层 / 全屏后期层 / passthrough（M5 A12）");
   check(json(Object.keys(ctrObj).sort()) === json(["angles", "config", "id", "image", "name", "origin", "scale", "visible"]), `新容器的键集固定（${json(Object.keys(ctrObj).sort())}）`);
   check(JSON.stringify(ctrObj) === json({ angles: "0 0 0", config: { passthrough: true }, id: ctrId, image: "models/util/composelayer.json", name: "容器", origin: "960 540 0", scale: "1920 1080 1", visible: true }), `新容器的 JSON 逐字节等于期望（键序与工程口径一致：${json(ctrObj)}）`);
   // —— size / copybackground：两块 FBO 都只认 size（M5 补 A12b） ——
-  const ctrEngineRsrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const ctrEngineRsrc = readRendererSources();
   const sizeDoc = { type: "scene", scene: mkScene([]), roots: [], project: null };
   ctr.addContainerLayer(sizeDoc, { name: "容器", origin: "960 540 0", size: "1920 1080", scale: "1 1 1" });
   const sizeObj = sizeDoc.scene.objects[0];
@@ -5688,7 +5692,7 @@ section("CONTAINER. 容器层 / 全屏后期层 / passthrough（M5 A12）");
   // —— 页面接线（按钮 / 文案 / 结构编辑）——
   // [task-33 台账 #58 delete] 图层工具条有「加容器层」「加全屏后期层」两个按钮 —— 用户可见行为已由 headless「AT 段（加容器层 / 加全屏后期层）」覆盖，文本断言删除
 
-  check(/lyAddContainerEl\.disabled = lyAddEl\.disabled;/.test(mainSrc) && /lyAddPostEl\.disabled = lyAddEl\.disabled;/.test(mainSrc), "两个新按钮的可用性跟随添加图片层");
+  check(/ed\.lyAddContainerEl\.disabled = ed\.lyAddEl\.disabled;/.test(mainSrc) && /ed\.lyAddPostEl\.disabled = ed\.lyAddEl\.disabled;/.test(mainSrc), "两个新按钮的可用性跟随添加图片层");
   check(/from "\.\/container"/.test(mainSrc) && /structEdit\(et\("log\.containerAdded", \{ name \}\)/.test(mainSrc) && /addContainerLayer\(d, \{/.test(mainSrc), "加层走 structEdit + container.ts 的对象生成（可撤销、整场景重挂）");
   const ctrGroup = mainSrc.match(/id: "container",[\s\S]{0,200}?render: containerGroup,[\s\S]{0,40}?tab: "props"/);
   check(!!ctrGroup && ctrGroup[0].includes('order: 1250,') && ctrGroup[0].includes('n.kind === "container" || n.kind === "fullscreen-post" || !!n.obj.solid'), "检视器「容器」分组：容器 / 全屏后期 / 实心层都出旗标");
@@ -5716,14 +5720,14 @@ section("ALPHA. 透明层：自定义尺寸的空效果画布 editor/container.t
   const docMod = await loadEditorModule("doc");
   const kinds = await loadEditorModule("layer-kinds");
   const ctrSrc = fs.readFileSync(path.join(ROOT, "editor/container.ts"), "utf8");
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcNoCmt = codeNoComments(mainSrc);
   const mainSrcCode = codeOnly(mainSrc);
   const htmlSrc = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "editor/editor.css"), "utf8");
   const parseSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8");
-  const renderSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const renderSrc = readRendererSources();
 
   // —— 写进对象的每一格字段都必须有引擎侧读点（引擎改了哪条，这条就红）——
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #59：引擎读点：parse.js layerSize 是层尺寸读取点）
@@ -5785,7 +5789,7 @@ section("ALPHA. 透明层：自定义尺寸的空效果画布 editor/container.t
   check(alphaMax.length === 2 && alphaMax.every((v) => v === ctr.TRANSPARENT_LAYER_MAX), `对话框两个数字框的 max 与 TRANSPARENT_LAYER_MAX 同口径（${json(alphaMax)}）`);
   // [task-33 台账 #66 delete] 尺寸对话框有宽 / 高输入 + 取画布大小 + 添加 / 取消 —— 用户可见行为已由 headless「AT 段（尺寸对话框控件）」覆盖，文本断言删除
 
-  check(/lyAddAlphaEl\.disabled = lyAddEl\.disabled;/.test(mainSrc), "按钮可用性跟随添加图片层（没有场景 / 叠加层时是灰的）");
+  check(/ed\.lyAddAlphaEl\.disabled = ed\.lyAddEl\.disabled;/.test(mainSrc), "按钮可用性跟随添加图片层（没有场景 / 叠加层时是灰的）");
   check(/lyAddAlphaEl\.onclick = \(\) => openAlphaDialog\(\);/.test(mainSrc), "按钮打开尺寸对话框（先问尺寸，再加层）");
   check(/alphaOkEl\.disabled = !alphaSize\(\);/.test(mainSrc) && /if \(!Number\.isFinite\(w\) \|\| !Number\.isFinite\(h\) \|\| w < 1 \|\| h < 1\) return null;/.test(mainSrc), "尺寸非法（空 / 0 / NaN）时「添加」直接禁用，NaN 进不了 scene.json");
   // [task-33 台账 #67 delete] 「添加」把校验过的尺寸交给 addTransparent —— 用户可见行为已由 headless「AT 段（尺寸校验 → addTransparent：检视器「效果画布尺寸」= 640/360）」覆盖，文本断言删除
@@ -5793,7 +5797,7 @@ section("ALPHA. 透明层：自定义尺寸的空效果画布 editor/container.t
   check(/structEdit\(et\("log\.alphaAdded", \{ name, w: width, h: height \}\)/.test(mainSrc) && /addTransparentLayer\(d, \{/.test(mainSrc), "加层走 structEdit + container.ts 的对象生成（可撤销、整场景重挂、加完选中）");
   check(/alphaDlgEl\.addEventListener\("keydown"/.test(mainSrc) && /alphaWEl\.select\(\)/.test(mainSrc), "回车 = 添加、打开即聚焦宽输入框");
   check(/if \(e\.target === alphaDlgEl\) alphaDlgEl\.close\(\);/.test(mainSrc), "点对话框外面 = 取消（与 ui/confirm.ts 同一口径）");
-  check(/alphaWEl\.value = String\(Math\.round\(r\.w\)\)/.test(mainSrc) && /sceneResolution\(doc\?\.scene \?\? null\)/.test(mainSrc), "对话框默认值 = 当前画布尺寸（「取画布大小」用同一个来源）");
+  check(/alphaWEl\.value = String\(Math\.round\(r\.w\)\)/.test(mainSrc) && /sceneResolution\(ed\.doc\?\.scene \?\? null\)/.test(mainSrc), "对话框默认值 = 当前画布尺寸（「取画布大小」用同一个来源）");
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #68：CSS 样式文本级（.ed-alpha-form））
   check(cssSrc.includes(".ed-alpha-form"), "尺寸对话框有样式（.ed-alpha-form）");
 
@@ -6374,7 +6378,7 @@ section("J. 变异红测");
   const mePath = path.join(ROOT, "renderer/src/editor/mdl-edit.ts");
   const rt3 = await mdMut("  m.materials[0] = materialPath;", "  for (const x of d!.meshes!) x.materials[0] = materialPath;", "只改指定子网格", mePath);
   const P3 = await imp("renderer/vendor/we-scene/render/mdl-parse.js");
-  const t3 = (await imp("scripts/verify-editor-model.mjs")).modelTruth(LIB, "3477054430");
+  const t3 = truthOrCore((await imp("scripts/verify-editor-model.mjs")).modelTruth, LIB, "3477054430");
   const multi3 = t3?.objects.map((o) => t3.read(o.info.mdlPath)).find((b) => (P3.parseMDL(b).meshes?.length ?? 0) > 1);
   const after3 = multi3 && P3.parseMDL(rt3.meshRetexture(multi3, 1, rtMat, "t", rtImg).files[0].data);
   check(!!after3 && after3.meshes[0].materialPath === "materials/editor/t.json", "改全部子网格时「只有该子网格材质变」判据变红");
@@ -6399,22 +6403,23 @@ section("J. 变异红测");
     return loadRendererTs("renderer/src/editor/mdl-edit.ts", { [mePath]: mut });
   };
   const bm1 = await boneMut("k[b + 6 + c] *= 1 + wf * (s[c] - 1);", "k[b + 6 + c] *= s[c];", "缩放按权重淡出");
-  check((await boneEditCorpus(bm1, P3, mt4, [...pf4, ...mf4])).bad.length > 0, "缩放不按权重淡出时「目标轨道逐帧对账」判据变红");
+  const boneFx = hasLibrary() ? [...pf4, ...mf4] : ["core-synth"];
+  check((await boneEditCorpus(bm1, P3, mt4, boneFx)).bad.length > 0, "缩放不按权重淡出时「目标轨道逐帧对账」判据变红");
   const bm2 = await boneMut("const tr = a?.tracks[bone];", "const tr = a?.tracks[0];", "按骨号取轨道");
-  check((await boneEditCorpus(bm2, P3, mt4, [...pf4, ...mf4])).bad.length > 0, "轨道取错时「其余轨道逐字节不变」判据变红");
+  check((await boneEditCorpus(bm2, P3, mt4, boneFx)).bad.length > 0, "轨道取错时「其余轨道逐字节不变」判据变红");
   const bm3 = await boneMut("    if (loop) {\n      d %= span;\n      d = Math.min(d, span - d);\n    }\n", "", "loop 环绕距离");
   check(bm3.boneDeltaWeights(11, 0, 2, true)[10] === 0, "不环绕时「loop 首帧 = 末帧权重」判据变红");
   const bm4 = await boneMut("if (!(Number.isInteger(frame) && frame >= 0 && frame < frames)) return null;", "", "帧号校验");
-  check((await boneEditCorpus(bm4, P3, mt4, pf4.slice(0, 2))).bad.some((b) => b.includes("越界未拒")), "不校验帧号时「越界拒绝」判据变红");
+  check((await boneEditCorpus(bm4, P3, mt4, hasLibrary() ? pf4.slice(0, 2) : ["core-synth"])).bad.some((b) => b.includes("越界未拒")), "不校验帧号时「越界拒绝」判据变红");
   const bm5 = await mdMut("{ ...structuredClone(modelJson), puppet: mdlPath }", "structuredClone(modelJson)", "model json 副本改指向 .mdl 副本");
-  const pb5 = mt4(LIB, pf4[0]);
+  const pb5 = truthOrCore(mt4, LIB, pf4[0]);
   const pobj5 = pb5?.objects.find((o) => o.info.form === "puppet" && P3.parseMDL(pb5.read(o.info.mdlPath)).animations.length);
   const pbytes5 = pobj5 && pb5.read(pobj5.info.mdlPath);
   const r5 = pbytes5 && bm5.boneEditFiles({ puppet: "a.mdl" }, pbytes5, "k", { animId: P3.parseMDL(pbytes5).animations[0].id, bone: 0, frame: 0, delta: { r: [0, 0, 1] }, radius: 0 });
   check(!!r5 && JSON.parse(dec.decode(r5.files[0].data)).puppet === "a.mdl", "不改 puppet 指向时「puppet 副本指向 .mdl 副本」判据变红（应用了画面不变）");
 
   // W18b 片段编辑
-  const allFx = [...pf4, ...mf4];
+  const allFx = hasLibrary() ? [...pf4, ...mf4] : ["core-synth"];
   const clm1 = await boneMut("t.data.length >= 9 ? t.data.subarray(0, 9)", "t.data.length >= 18 ? t.data.subarray(9, 18)", "新建片段取首帧");
   check((await clipEditCorpus(clm1, P3, mt4, allFx)).bad.some((b) => b.includes("add 静止姿势")), "新建片段不取第 0 帧时「静止姿势」判据变红");
   const clm2 = await boneMut("if (!d || !anims || i <= 0) return null;", "if (!d || !anims || i < 0) return null;", "首个片段不许删");
@@ -6638,12 +6643,12 @@ section("FX-INLINE. 作品自带效果参数 editor/effects.ts（M1 A1/A2）");
       !!L?.effects?.[0]?.passes?.[0] && L.effects[0].passes[0].constantshadervalues === raw.objects[0].effects[0].passes[0].constantshadervalues,
       "引擎按**引用**持有 scene.json 的 constantshadervalues（A2 就地改值即当帧生效的前提）",
     );
-    const rndSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+    const rndSrc = readRendererSources();
     check(
       /const constMerged = \{ \.\.\.\(mp\.constants \|\| \{\}\), \.\.\.\(\(ov && ov\.constantshadervalues\) \|\| \{\}\) \}/.test(rndSrc),
       "渲染器每帧现读 ov.constantshadervalues（同一份对象 → 下一帧出帧就变）",
     );
-    const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene/editor-controls.ts"), "utf8");
     check(
       /const setEffectConstantsImpl = \(\s*id: number,\s*effect: number,\s*pass: number,/.test(smSrc) &&
         /const found = Object\.keys\(csv\)\.find\(\(k\) => k\.toLowerCase\(\) === key\.toLowerCase\(\)\);\s*if \(found === undefined\) continue;/.test(smSrc) &&
@@ -6658,11 +6663,11 @@ section("FX-INLINE. 作品自带效果参数 editor/effects.ts（M1 A1/A2）");
 
   // ---- 页面接线：内联参数提交走热更通道（hotAlways），并调引擎 setEffectConstants ----
   {
-    const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+    const mainSrc = readEditorSources();
     const mainSrcCode = codeOnly(mainSrc);
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #74：耦合事实：内联参数提交走 structEdit(..., hot=true) 的热路径；）
     check(
-      /function commitInlineParam\([\s\S]{0,1400}?void editor\?\.setEffectConstants\(Number\(layerId\), view\.effect, view\.pass, \{ \[param\.key\]: raw \}\)\.catch\(\(\) => \{\}\);\s*\},\s*true,\s*\);/.test(mainSrcCode),
+      /function commitInlineParam\([\s\S]{0,1400}?void ed\.editor\?\.setEffectConstants\(Number\(layerId\), view\.effect, view\.pass, \{ \[param\.key\]: raw \}\)\.catch\(\(\) => \{\}\);\s*\},\s*true,\s*\);/.test(mainSrcCode),
       "面板接线：内联参数提交 = structEdit(..., hot, true)（对象数组变了也走热路径）+ 引擎 setEffectConstants",
     );
     check(
@@ -6925,7 +6930,7 @@ section("M10. 插件面补完（D1–D6）");
 const marqueeMod = await loadEditorModule("marquee");
 const treeQueryMod = await loadEditorModule("tree-query");
 const clipboardMod = await loadEditorModule("clipboard");
-const mainSrcText = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+const mainSrcText = readEditorSources();
 // task-33 批 B：吃这份预处理文本的最后一条文本判据已删（行为面由 headless 覆盖），兄弟变量成孤儿 ⇒ 一并删除，接线闸「无孤儿」恢复绿。
 const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
 const htmlSrc = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
@@ -6998,9 +7003,9 @@ section("SELECT-2. 框选命中 / 选择集合合并 / 取消成组（C1）");
   check(/app\?\.commands\.handleKey\(e\)/.test(mainSrcText) && /\(e\.metaKey \|\| e\.ctrlKey\) && e\.key\.toLowerCase\(\) === "a"\) \{\s*e\.preventDefault\(\);\s*selectAllLayers\(\);/.test(mainSrcText) && /function selectAllLayers\(\)/.test(mainSrcText) && /selectMany\(ids\[0\], ids\.slice\(1\)\)/.test(mainSrcText), "⌘/Ctrl+A 全选：走 selectMany（主选 + 追加选区），命令服务没接住才轮到内建链");
   // [task-33 台账 #77 delete] 全选跳过锁定层（锁定层不能拖动 / 变换，进选区只会造成误操作） —— 用户可见行为已由 headless「AU 段（⌘A 全选跳过锁定层）」覆盖，文本断言删除
 
-  check(/if \(marquee \|\| !editor \|\| !doc \|\| doc\.type !== "scene" \|\| e\.button !== 0 \|\| e\.altKey\) return;/.test(mainSrcText) && /if \(handleAt\(gizmo, p\.x, p\.y\) \|\| overSelected\(p\.x, p\.y\)\) return;/.test(mainSrcText) && /if \(editor\.hitTestAt\(p\.x, p\.y\)\.some\(/.test(mainSrcText) && /!isLocked\(h\.id\)\)\) return;/.test(mainSrcText), "框选只在空画布起拖：手柄 / 已选层交给拖拽，点在别的层上是点选");
-  check(/stageEl\.addEventListener\("pointerdown", \(e\) => \{\s*if \(marquee/.test(mainSrcText) && /const m = marquee;\s*marquee = null;\s*if \(!m\.moved\) return;\s*suppressClick = true;/.test(mainSrcText) && /marqueeHits\(marqueeLayers, r\)/.test(mainSrcText) && /marqueeSelect\(/.test(mainSrcText), "松手才结算：没超过阈值当点击（不吞掉点选），结算走 marqueeHits + marqueeSelect");
-  check(/if \(marquee\) drawMarquee\(\);/.test(mainSrcText) && /overlayCtx\.setTransform\(dpr, 0, 0, dpr, \(cr\.left - sr\.left\) \* dpr \/ viewTools\.scale, \(cr\.top - sr\.top\) \* dpr \/ viewTools\.scale\);\s*viewTools\.guides\(overlayCtx,w,h,dpr\);\s*if \(marquee\) drawMarquee\(\);/.test(mainSrcText), "框选矩形画在选中框叠加层上（与手柄同一套坐标变换）");
+  check(/if \(marquee \|\| !ed\.editor \|\| !ed\.doc \|\| ed\.doc\.type !== "scene" \|\| e\.button !== 0 \|\| e\.altKey\) return;/.test(mainSrcText) && /if \(handleAt\(gizmo, p\.x, p\.y\) \|\| overSelected\(p\.x, p\.y\)\) return;/.test(mainSrcText) && /if \(ed\.editor\.hitTestAt\(p\.x, p\.y\)\.some\(/.test(mainSrcText) && /!isLocked\(h\.id\)\)\) return;/.test(mainSrcText), "框选只在空画布起拖：手柄 / 已选层交给拖拽，点在别的层上是点选");
+  check(/ed\.stageEl\.addEventListener\("pointerdown", \(e\) => \{\s*if \(marquee/.test(mainSrcText) && /const m = marquee;\s*marquee = null;\s*if \(!m\.moved\) return;\s*ed\.suppressClick = true;/.test(mainSrcText) && /marqueeHits\(marqueeLayers, r\)/.test(mainSrcText) && /marqueeSelect\(/.test(mainSrcText), "松手才结算：没超过阈值当点击（不吞掉点选），结算走 marqueeHits + marqueeSelect");
+  check(/if \(marquee\) drawMarquee\(\);/.test(mainSrcText) && /overlayCtx\.setTransform\(dpr, 0, 0, dpr, \(cr\.left - sr\.left\) \* dpr \/ viewTools\.scale, \(cr\.top - sr\.top\) \* dpr \/ viewTools\.scale\);\s*viewTools\.guides\(ed\.overlayCtx,w,h,dpr\);\s*if \(marquee\) drawMarquee\(\);/.test(mainSrcText), "框选矩形画在选中框叠加层上（与手柄同一套坐标变换）");
   check(/id="ly-ungroup"/.test(htmlSrc) && /lyUngroupEl\.onclick = \(\) => ungroupSelected\(\);/.test(mainSrcText) && /lyUngroupEl\.disabled = off \|\| !ungroupable\(\);/.test(mainSrcText) && /function ungroupable\(\)/.test(mainSrcText), "工具条「取消成组」：没有可拆的组时禁用");
   check(/ungroupAll\(d, ids\)/.test(mainSrcText) && /PLACE_BAD\[b\.reason\]/.test(mainSrcText), "取消成组走 ungroupAll，失败按 PlaceResult 提示（与拖放 / 成组同一套文案）");
 }
@@ -7031,16 +7036,16 @@ section("TREE-2. 树搜索 / 过滤 / 隔离 / 折叠全部（C2）");
   check(/id="tree-collapse"/.test(htmlSrc) && /id="tree-expand"/.test(htmlSrc) && /data-tools="layers"/.test(htmlSrc) && /treeCollapseEl\.onclick = \(\) => setAllCollapsed\(true\);/.test(mainSrcText) && /treeExpandEl\.onclick = \(\) => setAllCollapsed\(false\);/.test(mainSrcText) && /function setAllCollapsed\(all: boolean\)/.test(mainSrcText), "展开 / 折叠全部：整棵树一次性处理，按钮挂在图层面板自己的工具条上");
   check(/id="tree-isolate"/.test(htmlSrc) && /treeIsolateEl\.onclick = \(\) => toggleIsolate\(\);/.test(mainSrcText) && /function toggleIsolate\(\)/.test(mainSrcText) && /treeIsolateEl\.classList\.toggle\("is-on", isolateIds\.size > 0\)/.test(mainSrcText), "图层 isolate：按钮有开关态，再点一次恢复");
   check(/const isolateIds = new Set<string>\(\);/.test(mainSrcText) && /if \(isolateIds\.size\) \{\s*const v = treeIsolateView\(entries, \[\.\.\.isolateIds\]\);/.test(mainSrcText) && /syncPanelTools\(\$\("#ed-layers"\), panelTabs\.left\.current\(\)\);/.test(mainSrcText), "隔离状态是页面级视图状态（不进文档）；面板工具条补一次初始同步，避免错档显示");
-  check(/if \(!view\.visible\.size && view\.filtering\) \{\s*treeEl\.appendChild\(note\(et\("tree\.searchNone"\)\)\);/.test(mainSrcText) && /et\("tree\.count", \{ n: view\.visible\.size, total: doc\.objectCount \}\)/.test(mainSrcText) && /if \(match\) row\.classList\.add\("match"\);/.test(mainSrcText), "计数改成「可见 / 总数」，无匹配时给提示，命中行加 .match 高亮");
-  check(/\(view\.filtering \|\| !collapsed\.has\(n\.id\)\)/.test(mainSrcText) && /\.ed-node\.match \.ed-node-name \{/.test(cssSrc), "过滤中忽略折叠状态（否则命中项看不见）；命中高亮有配套样式");
-  check(/function renderTree\(\) \{\s*syncLayerTools\(\);/.test(mainSrcText) && /if \(!doc\) \{\s*treeEl\.appendChild\(note\(et\("layers\.none"\)\)\);/.test(mainSrcText), "树渲染原有分支（无文档 / 非场景）保持不动");
+  check(/if \(!view\.visible\.size && view\.filtering\) \{\s*ed\.treeEl\.appendChild\(treeNote\(et\("tree\.searchNone"\)\)\);/.test(mainSrcText) && /et\("tree\.count", \{ n: view\.visible\.size, total: ed\.doc\.objectCount \}\)/.test(mainSrcText) && /if \(match\) row\.classList\.add\("match"\);/.test(mainSrcText), "计数改成「可见 / 总数」，无匹配时给提示，命中行加 .match 高亮");
+  check(/\(view\.filtering \|\| !ed\.collapsed\.has\(n\.id\)\)/.test(mainSrcText) && /\.ed-node\.match \.ed-node-name \{/.test(cssSrc), "过滤中忽略折叠状态（否则命中项看不见）；命中高亮有配套样式");
+  check(/function renderTree\(\) \{\s*syncLayerTools\(\);/.test(mainSrcText) && /if \(!ed\.doc\) \{\s*ed\.treeEl\.appendChild\(treeNote\(et\("layers\.none"\)\)\);/.test(mainSrcText), "树渲染原有分支（无文档 / 非场景）保持不动");
 }
 
 section("LOCK-2. 锁定切换入撤销栈（A9）");
 {
-  check(/function setLockedEdit\(node: LayerNode, on: boolean\)/.test(mainSrcText) && /const verb = et\(on \? "log\.locked" : "log\.unlocked", \{ name: nodeName\(node\.id\) \}\);/.test(mainSrcText), "锁定切换先取好文案（锁定 / 解锁），再走编辑原语");
+  check(/function setLockedEdit\(node: LayerNode, on: boolean\)/.test(mainSrcText) && /const verb = et\(on \? "log\.locked" : "log\.unlocked", \{ name: host\.nodeName\(node\.id\) \}\);/.test(mainSrcText), "锁定切换先取好文案（锁定 / 解锁），再走编辑原语");
   check(/if \(isLockedObj\(o\) === on\) return false;\s*setLocked\(o, on\);\s*return true;/.test(mainSrcText), "★ mutate 幂等：期望值在点击时固定，撤销 / 重做带着快照重跑也不会翻回去");
-  check(/objEdit\(verb, node\.id, \(o\) => \{/.test(mainSrcText) && /setLockedEdit\(n, !isLocked\(n\.id\)\);/.test(mainSrcText), "改用 objEdit：锁定进撤销栈（历史上唯一的直接改文档写操作补齐）");
+  check(/objEdit\(verb, node\.id, \(o\) => \{/.test(mainSrcText) && /setLockedEdit\(n, !(?:host\.)?isLocked\(n\.id\)\);/.test(mainSrcText), "改用 objEdit：锁定进撤销栈（历史上唯一的直接改文档写操作补齐）");
   check(/isLockedObj\(o\) === on/.test(mainSrcText) && !/setLocked\(n\.obj, !isLocked\(n\.id\)\);\s*markDirty\(\);/.test(mainSrcText), "树行锁定按钮不再绕开 history 直接写文档");
   check(/objEdit\(verb, node\.id/.test(mainSrcText) && /log\.locked/.test(i18nSrc) && /log\.unlocked/.test(i18nSrc), "锁定 / 解锁都有日志文案（zh + en）");
 }
@@ -7255,7 +7260,7 @@ section("SCENE-SET. 场景设置面板（general 读写 / 保留未知键与非�
   check(docMod.generalSnapshot(scnA) === scnAfter, "重做后文档快照与入栈时的 after 逐字节一致");
 
   // ---- 页面接线：面板本体、菜单、撤销方向、切语言 ----
-  const scnMain = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const scnMain = readEditorSources();
   const scnHtml = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
   check(/import \{ mountSceneSettings \} from "\.\/scene-settings";/.test(scnMain), "外接面板与单测是同一份代码（页面 import 的就是 scene-settings.ts）");
   check(/id="tb-scene-opts"/.test(scnHtml) && /id="scene-menu-body"/.test(scnHtml), "视口工具条有「场景设置」按钮，弹出层有装面板的容器");
@@ -7523,7 +7528,7 @@ const fxLibMod = await loadEditorModule("effects");
   check(/if \(path === "\/api\/fx-library"\)/.test(HOST_TS) && /只读端点，需要 GET/.test(HOST_TS), "宿主端点 /api/fx-library 只收 GET（写方法一律 405）");
   const scanRegion = HOST_TS.slice(HOST_TS.indexOf("async function scanEffectLibrary"), HOST_TS.indexOf("export type FolderPicker"));
   check(scanRegion.length > 0 && !/writeFile|mkdir|copyFile|unlink|rename|appendFile/.test(scanRegion), "枚举实现只做 readdir / readFile：没有写入 / 建目录 / 复制调用");
-  const mainText = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainText = readEditorSources();
   // 只看效果浏览器那一段（到 addEffectTo 为止）：内置效果的既有实现本来就会 overlay.put 自己的四件文件，不算复制库文件
   const libRegion = mainText.slice(mainText.indexOf("效果库浏览器（M6"), mainText.indexOf("function addEffectTo"));
   check(libRegion.length > 0 && /addEffectRef\(/.test(libRegion), "编辑器效果浏览器区：只调 addEffectRef 往工程写引用");
@@ -7734,7 +7739,7 @@ section("OBJ-PASSTHRU. 对象属性直通层 editor/objprops.ts（M4 A5）");
 
   // ---- 检视器接线：分组注册 + 由规格表驱动 ----
   {
-    const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+    const mainSrc = readEditorSources();
     check(
       /import \{[^}]*objFieldStates[^}]*\} from "\.\/objprops";/.test(mainSrc) &&
         /function objPropsGroup\(node: LayerNode\): HTMLElement/.test(mainSrc) &&
@@ -7922,12 +7927,12 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
 
   // ---- 检视器 / 工具条接线 ----
   {
-    const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+    const mainSrc = readEditorSources();
     const mainSrcNoCmt = codeNoComments(mainSrc);
     const htmlSrc = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
     check(
-      /const lyAddLightEl = \$\<HTMLButtonElement\>\("#ly-add-light"\);\nlyAddLightEl\.onclick = \(\) => addKindLayer\("light"\);/.test(mainSrc) &&
-        /const lyAddCameraEl = \$\<HTMLButtonElement\>\("#ly-add-camera"\);\nlyAddCameraEl\.onclick = \(\) => addKindLayer\("camera"\);/.test(mainSrc),
+      /ed\.lyAddLightEl\.onclick = \(\) => addKindLayer\("light"\);/.test(mainSrc) &&
+        /ed\.lyAddCameraEl\.onclick = \(\) => addKindLayer\("camera"\);/.test(mainSrc),
       "工具条按钮接上创建路径（#ly-add-light / #ly-add-camera → addKindLayer）",
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #83：结构编辑链耦合：addKindLayer 走 structEdit+createLaye）
@@ -7936,7 +7941,7 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
       "addKindLayer 走 structEdit + createLayerOfKind（可撤销、可存库，与文字 / 粒子层同一条结构编辑链）",
     );
     check(
-      /lyAddLightEl\.disabled = lyAddEl\.disabled \|\| !canCreateLayerOfKind\("light"\);/.test(mainSrc) && /lyAddCameraEl\.disabled = lyAddEl\.disabled \|\| !canCreateLayerOfKind\("camera"\);/.test(mainSrc),
+      /ed\.lyAddLightEl\.disabled = ed\.lyAddEl\.disabled \|\| !canCreateLayerOfKind\("light"\);/.test(mainSrc) && /ed\.lyAddCameraEl\.disabled = ed\.lyAddEl\.disabled \|\| !canCreateLayerOfKind\("camera"\);/.test(mainSrc),
       "按钮可用性由注册表的能力位决定（没有 create 就是灰的）",
     );
     check(
@@ -8736,10 +8741,11 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
   }
 
   {
+    const stageTypesMod = await imp("renderer/src/scene/stage-types.ts");
     // ── B3 补：热替换登记去重的纯函数（同一挂点只留最新一条） ──
     const list = [{ k: "a", v: 1 }, { k: "b", v: 2 }];
     check(
-      slotMod.upsertRun(list, (x) => x.k === "a", { k: "a", v: 3 }) === true,
+      stageTypesMod.upsertRun(list, (x) => x.k === "a", { k: "a", v: 3 }) === true,
       "M12/B3 upsertRun：命中旧挂点时替换并返回 true（热替换）",
     );
     check(
@@ -8747,11 +8753,11 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
       "M12/B3 upsertRun：旧条目摘掉、新条目落在队列末尾，其它条目顺序不变",
     );
     check(
-      slotMod.upsertRun(list, (x) => x.k === "zz", { k: "c", v: 4 }) === false && list.length === 3,
+      stageTypesMod.upsertRun(list, (x) => x.k === "zz", { k: "c", v: 4 }) === false && list.length === 3,
       "M12/B3 upsertRun：没有旧挂点时返回 false（首次登记）",
     );
     const dup = [{ k: "a", v: 1 }, { k: "a", v: 2 }, { k: "b", v: 5 }];
-    slotMod.upsertRun(dup, (x) => x.k === "a", { k: "a", v: 9 });
+    stageTypesMod.upsertRun(dup, (x) => x.k === "a", { k: "a", v: 9 });
     check(
       dup.length === 2 && dup[0].k === "b" && dup[1].v === 9,
       "M12/B3 upsertRun：已经重复的登记也能收敛成一条（倒序摘除不留半份）",
@@ -8760,43 +8766,44 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
 
   // ── 接线断言：引擎侧必须真用这些纯模块（不允许长回内联副本） ──
   {
-    const smSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+    const smSrc = readSceneSources({ includeEditorControls: false });
+    const ecSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene/editor-controls.ts"), "utf8");
     const slotSrc = fs.readFileSync(path.join(ROOT, "renderer/src/editor/script-slot.ts"), "utf8");
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #85：M12 接线：从四个纯模块取实现）
     check(
-      smSrc.includes("from \"./editor/layer-order\"") &&
-        smSrc.includes("from \"./editor/overlay\"") &&
-        smSrc.includes("from \"./editor/overlay-gl\"") &&
-        smSrc.includes("from \"./editor/script-slot\""),
-      "M12 接线：scene-mount 从四个纯模块取实现（结构手术 / 几何 / GL pass / 脚本挂点）",
+      ecSrc.includes("from \"../editor/layer-order\"") &&
+        ecSrc.includes("from \"../editor/overlay\"") &&
+        ecSrc.includes("from \"../editor/overlay-gl\"") &&
+        ecSrc.includes("from \"../editor/script-slot\""),
+      "M12 接线：editor-controls 从四个纯模块取实现（结构手术 / 几何 / GL pass / 脚本挂点）",
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #86：M12/B3 接线：三类挂点走同一套热替换）
     check(
       /const slot = makeScriptSlot\(\s*layer,\s*"text",/.test(smSrc) &&
         /const slot = makeScriptSlot\(\s*layer,\s*`effects\[\$\{ei\}\]\.visible`,/.test(smSrc) &&
         /const slot = makeScriptSlot\(\s*layer,\s*field,/.test(smSrc) &&
-        smSrc.includes("setLayerScript(id: number | string, target: string, code: string)"),
+        ecSrc.includes("setLayerScript(id: number | string, target: string, code: string)"),
       "M12/B3 接线：文字 / effects[i].visible / 对象字段三类挂点都走同一套热替换挂点，并有 setLayerScript 出口",
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #87：M12/B3 接线：setLayerScript 只换该槽位）
     check(
-      smSrc.includes("const slot = editorScriptSlots.find((s) => s.layer === l && s.target === target)") &&
-        smSrc.includes("slot.swap(text)") &&
-        smSrc.includes("slot.current = null;"),
+      ecSrc.includes("const slot = editorScriptSlots.find((s) => s.layer === l && s.target === target)") &&
+        ecSrc.includes("slot.swap(text)") &&
+        ecSrc.includes("slot.current = null;"),
       "M12/B3 setLayerScript 按「图层 + 挂点」找槽位并只换这一代求值结果（不重挂场景）",
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #88：M12/B3 接线：宿主只做登记/撤报错/计跳过）
     check(
-      smSrc.includes("createScriptSlot({ layer, target, build, activate, host: scriptsOff ? slotHostNoCount : scriptSlotHost })") &&
-        smSrc.includes("register: (sb) => propSandboxes.push(sb)"),
+      ecSrc.includes("host: ctx.isScriptsOff() ? ctx.slotHostNoCount : ctx.scriptSlotHost") &&
+        smSrc.includes("register: (sb: any) => propSandboxes.push(sb)"),
       "M12/B3 接线：宿主只提供登记 / 撤报错 / 计跳过三件事，沙箱仍在引擎侧求值",
     );
     // [task-33 台账 #89 delete] ★ 关脚本时槽位不再重复计一次拦截（skipScript 已计；否则同一段脚本提示成「2 段脚本」） —— 用户可见行为已由 headless「W 段既有判据（已拦截 1 段脚本 + 诊断流 skipped 1；重复计一次会变 2）」覆盖，文本断言删除
 
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #90：M12/B3 接线：槽位在 makeScriptSlot 统一登记）
     check(
-      /const makeScriptSlot = \([\s\S]*?editorScriptSlots\.push\(slot\);[\s\S]*?return slot;/.test(smSrc) &&
-        smSrc.includes("editorScriptSlots.find((s) => s.layer === l && s.target === target)"),
+      ecSrc.includes("editorScriptSlots.push(slot);") &&
+        ecSrc.includes("editorScriptSlots.find((s) => s.layer === l && s.target === target)"),
       "★ M12/B3 接线：槽位在 makeScriptSlot 里统一登记 —— 三个挂点都进 editorScriptSlots，setLayerScript 才找得到（否则整条 API 恒 reject）",
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #91：M12/B3 接线：四张表都走 upsertRun 去重）
@@ -8809,13 +8816,13 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #92：M12/B3 接线：拆层摘掉稳定句柄）
     check(
-      smSrc.includes("const deadSandboxes = new Set<any>();") &&
-        /for \(let i = propSandboxes\.length - 1; i >= 0; i--\) if \(deadSandboxes\.has\(propSandboxes\[i\]\)\)/.test(smSrc) &&
-        /for \(const k of \[\.\.\.animEventSinks\.keys\(\)\]\) if \(ids\.has\(\(k as any\)\?\.id\)\) animEventSinks\.delete\(k\);/.test(smSrc),
+      ecSrc.includes("const deadSandboxes = new Set<any>();") &&
+        /for \(let i = ctx\.propSandboxes\.length - 1; i >= 0; i--\) \{\s*if \(deadSandboxes\.has\(ctx\.propSandboxes\[i\]\)\)/.test(ecSrc) &&
+        /for \(const k of \[\.\.\.ctx\.animEventSinks\.keys\(\)\]\) \{\s*if \(ids\.has\(\(k as \{ id\?: unknown \} \| undefined\)\?\.id\)\) ctx\.animEventSinks\.delete\(k\);\s*\}/.test(ecSrc),
       "★ M12/B3 接线：拆层时把被删层的稳定句柄从 propSandboxes / mediaHooks / resizeHooks 摘掉，并按图层清 animationEvent 广播表",
     );
     check(
-      /if \(ids\.has\(lid === "null" \? null : Number\(lid\)\)\) scriptIssues\.delete\(k\);/.test(smSrc),
+      /if \(ids\.has\(lid === "null" \? null : Number\(lid\)\)\) ctx\.scriptIssues\.delete\(k\);/.test(ecSrc),
       "★ M12/B3 接线：非数字 id 的层（键前缀 null|）热删后结构化报错也一起清（以前整类跳过，面板上留幽灵报错）",
     );
     check(
@@ -8838,13 +8845,13 @@ section("LIGHT-CAM. light / camera 图层入口 editor/layer-kinds.ts + objlayer
     );
     // TEXT-ONLY-BY-DESIGN（task-33 台账 #95：契约面：EditorControls 暴露增量装配与 overlay 切换）
     check(
-      smSrc.includes("addLayer(spec: EditorLayerAddSpec): Promise<EditorLayer>") &&
-        smSrc.includes("removeLayer(id: number | string): Promise<void>") &&
-        smSrc.includes("reorderLayer(id: number | string, toIndex: number): Promise<void>") &&
-        smSrc.includes("canHotAddLayer(spec: EditorLayerAddSpec): EditorHotAddCheck") &&
-        smSrc.includes("setOverlayMode(mode: EditorOverlayMode): Promise<EditorOverlayMode>") &&
-        smSrc.includes("getOverlayStats(): EditorOverlayStats") &&
-        smSrc.includes("setOverlayTarget(id: number | string | null)"),
+      ecSrc.includes("addLayer(spec: EditorLayerAddSpec): Promise<EditorLayer>") &&
+        ecSrc.includes("removeLayer(id: number | string): Promise<void>") &&
+        ecSrc.includes("reorderLayer(id: number | string, toIndex: number): Promise<void>") &&
+        ecSrc.includes("canHotAddLayer(spec: EditorLayerAddSpec): EditorHotAddCheck") &&
+        ecSrc.includes("setOverlayMode(mode: EditorOverlayMode): Promise<EditorOverlayMode>") &&
+        ecSrc.includes("getOverlayStats(): EditorOverlayStats") &&
+        ecSrc.includes("setOverlayTarget(id: number | string | null)"),
       "M12 接线：EditorControls 面暴露增量装配与 overlay 后端切换",
     );
     const editorSrc = fs.readFileSync(path.join(ROOT, "renderer/src/api/editor.ts"), "utf8");
@@ -8868,7 +8875,7 @@ section("DRAFT-2. 未保存编辑找回（draft.ts 存储 + 恢复横幅 + 自�
   const recMod = await loadEditorModule("recover");
   const drPath = path.join(ROOT, "editor/draft.ts");
   const drSrc = fs.readFileSync(drPath, "utf8");
-  const drMain = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const drMain = readEditorSources();
   const drMainNoCmt = codeNoComments(drMain);
   // task-33 批 B：同 mainSrcTextCode —— 唯一的消费者已删，孤儿声明随批 B 删除。
   const drHtml = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
@@ -9058,18 +9065,18 @@ section("DRAFT-2. 未保存编辑找回（draft.ts 存储 + 恢复横幅 + 自�
   const drTargetAt = drMain.indexOf("const autosaveTarget = ");
   const drTargetFn = drMain.slice(drTargetAt, drTargetAt + 600);
   check(drTargetAt > 0 && /autosaveTargetFor\(\{/.test(drTargetFn) && /savable: canSave\(\)/.test(drTargetFn)
-    && /hasDir: !!projectDir && dirWritable !== false/.test(drTargetFn) && /draftable: !!doc\?\.scene/.test(drTargetFn)
+    && /hasDir: !!ed\.projectDir && dirWritable !== false/.test(drTargetFn) && /draftable: !!ed\.doc\?\.scene/.test(drTargetFn)
     && /slot: currentDraftSlot\(\)/.test(drTargetFn),
     "自动保存目标按「有没有内容 / 文件夹可不可写 / 快照装不装得下 / 草稿槽」算出来");
   const drSched = drMain.slice(drMain.indexOf("function scheduleAutosave()"), drMain.indexOf("async function flushDraftSnapshot"));
-  check(!/if \(!projectDir/.test(drSched) && /const target = autosaveTarget\(\);/.test(drSched) && /if \(target === "none"\) \{/.test(drSched),
+  check(!/if \(!ed\.projectDir/.test(drSched) && /const target = autosaveTarget\(\);/.test(drSched) && /if \(target === "none"\) \{/.test(drSched),
     "scheduleAutosave 先算目标、不再因为「没有项目文件夹」直接放弃（C6 的放宽就在这）");
   check(/if \(target === "draft"\) void flushDraftSnapshot\(\);/.test(drMain) && /else void flushAutosave\(\);/.test(drMain),
     "两条路各有各的落点：文件夹走 flushAutosave，草稿走 flushDraftSnapshot");
   check(/async function flushDraftSnapshot\(force = false\)/.test(drMain) && /draftStore\.save\(d, slot\)/.test(drMain)
-    && /makeDraft\(snap, draftOriginFor\(\), overlay\?\.entry \?\? "scene\.json", overlay\?\.added\(\) \?\? \[\]/.test(drMain),
+    && /makeDraft\(snap, draftOriginFor\(\), ed\.overlay\?\.entry \?\? "scene\.json", ed\.overlay\?\.added\(\) \?\? \[\]/.test(drMain),
     "快照写的就是当前文档（标题 / 工程 / 场景 / 入口 / 叠加层文件）");
-  check(/warnNoAutosaveTarget\(\)/.test(drMain) && /if \(!doc \|\| warnedNoSaveFor === doc\) return;/.test(drMain)
+  check(/warnNoAutosaveTarget\(\)/.test(drMain) && /if \(!ed\.doc \|\| warnedNoSaveFor === ed\.doc\) return;/.test(drMain)
     && /log\(et\("log\.cannotSaveKind"/.test(drMain),
     "不写的时候明确提示一次，不静默（同一次打开只提示一次）");
   check(/probeWritable\(dir\)\.then\(/.test(drMain) && /dirWritable = false;/.test(drMain) && /log\.dirNotWritable/.test(drMain),
@@ -9405,35 +9412,36 @@ section("PARTICLE-V2. 粒子系统编辑器 v2：分组参数读写 / 未知组�
     /_applyModelSettings\(\) \{/.test(psSrc) && /this\.startTime = Math\.max\(0, Math\.min\(30, num\(model\.starttime, 0\)\)\)/.test(psSrc),
     "_applyModelSettings 覆盖 starttime 钳位（与构造函数同口径）",
   );
-  const smSrc2 = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
+  const smSrc2 = readSceneSources({ includeEditorControls: false });
+  const ecSrc2 = fs.readFileSync(path.join(ROOT, "renderer/src/scene/editor-controls.ts"), "utf8");
   check(
     /\(ps as \{ particlePath\?: string \}\)\.particlePath = particlePath;/.test(smSrc2),
     "引擎侧给每个粒子系统记文件路径（一个文件可挂多层，不能按 layer id 定位）",
   );
   check(
-    /const setParticleModelImpl = \(\s*path: string,\s*model: Record<string, unknown>\): Promise<void> =>/.test(smSrc2) &&
-      /const hit = particleSystems\.filter\(\(p\) => \(p as \{ particlePath\?: string \}\)\.particlePath === path\);/.test(smSrc2) &&
-      /if \(!hit\.length\) return Promise\.reject\(new Error\(`setParticleModel: no particle system for \$\{path\}`\)\);/.test(smSrc2) &&
-      /return renderOnce\(\);/.test(smSrc2.slice(smSrc2.indexOf("const setParticleModelImpl"))),
+    /const setParticleModelImpl = \(\s*path: string,\s*model: Record<string, unknown>\): Promise<void> =>/.test(ecSrc2) &&
+      /const hit = ctx\.particleSystems\.filter\(\(p\) => \(p as \{ particlePath\?: string \}\)\.particlePath === path\);/.test(ecSrc2) &&
+      /if \(!hit\.length\) return Promise\.reject\(new Error\(`setParticleModel: no particle system for \$\{path\}`\)\);/.test(ecSrc2) &&
+      /return renderOnce\(\);/.test(ecSrc2.slice(ecSrc2.indexOf("const setParticleModelImpl"))),
     "setParticleModel：按文件路径命中全部系统 → 没命中 reject → 补画一帧",
   );
-  check(/setParticleModel: setParticleModelImpl,/.test(smSrc2), "热更 API 挂进 editorImpl");
+  check(/setParticleModel: setParticleModelImpl,/.test(ecSrc2), "热更 API 挂进 editorImpl");
   check(/setParticleModel\(path, model\)/.test(fs.readFileSync(path.join(ROOT, "renderer/src/editor/controls.ts"), "utf8")), "经 editorOf 转发（页面只走公共出口）");
   check(/setParticleModel\(path: string, model: Record<string, unknown>\): Promise<void>;/.test(fs.readFileSync(path.join(ROOT, "renderer/src/api/types.ts"), "utf8")), "EditorControls 声明了 setParticleModel（分层契约）");
 
   // ---- 页面接线：分区、热更、字节级撤销、既有 6 个倍率没被改掉 ----
-  const mainSrc2 = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc2 = readEditorSources();
   const mainSrc2Code = codeOnly(mainSrc2);
   check(
-    /group\.appendChild\(particleFileSection\(node, editable\)\);/.test(mainSrc2) && /function particleFileSection\(node: LayerNode, editable: boolean\): HTMLElement/.test(mainSrc2),
+    /group\.appendChild\((?:host\.)?particleFileSection\(node, editable\)\);/.test(mainSrc2) && /function particleFileSection\(node: LayerNode, editable: boolean\): HTMLElement/.test(mainSrc2),
     "检视器粒子分区接上（既有 6 个倍率 + 颜色那条路径没被改掉）",
   );
   check(
-    /void editor\?\.setParticleModel\(path, parsed\)\.catch\(\(\) => \{\}\);/.test(mainSrc2) && /overlay\?\.put\(path, bytes, path\);/.test(mainSrc2),
+    /void (?:ed\.)?editor\?\.setParticleModel\(path, parsed\)\.catch\(\(\) => \{\}\);/.test(mainSrc2) && /ed\.overlay\?\.put\(path, bytes, path\);/.test(mainSrc2),
     "面板提交后：落盘（group = 文件自身路径，在 referencedParticles 里）+ 同一份对象交给引擎热更",
   );
   check(
-    /const cmd = fileCommand\(et\("pt\.fileEdited", \{ layer: nodeName\(node\.id\), field: ptFieldLabel\(view\) \}\), \{ path, bytes: enc\.encode\(before\) \}, \{ path, bytes \}\);/.test(mainSrc2),
+    /const cmd = fileCommand\(et\("pt\.fileEdited", \{ layer: (?:host\.)?nodeName\(node\.id\), field: ptFieldLabel\(view\) \}\), \{ path, bytes: enc\.encode\(before\) \}, \{ path, bytes \}\);/.test(mainSrc2),
     "粒子文件改动按「文件 + 字节」记一步撤销（文件不在 doc 里，结构快照装不下）",
   );
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #106：耦合事实：撤销/重做走同一 applyParticleBytes；用户可见撤销由 Z 覆）
@@ -9527,7 +9535,7 @@ section("PARTICLE-V2. 粒子系统编辑器 v2：分组参数读写 / 未知组�
 section("M9. 命令面板与无障碍（PALETTE）");
 {
   const palRead = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
-  const palMainSrc = palRead("editor/main.ts");
+  const palMainSrc = readEditorSources();
   const palHtmlSrc = palRead("editor/index.html");
   const palCssSrc = palRead("editor/editor.css");
   const palPanelSrc = palRead("editor/ui/command-palette.ts");
@@ -9618,9 +9626,9 @@ section("M9. 命令面板与无障碍（PALETTE）");
   // ── C5：图层树无障碍（roving tabindex + 方向键导航） ──
   check(/<div id="ed-tree" class="wb-panel-body is-scroll ed-tree" role="tree" aria-multiselectable="true">/.test(palHtmlSrc), "图层树容器 role=tree + aria-multiselectable（多选语义保留）");
   check(/treeEl\.setAttribute\("aria-label", et\("tree\.aria"\)\)/.test(palMainSrc), "树的无障碍名字跟着界面语言走（renderTree 里设 aria-label）");
-  check(/row\.setAttribute\("aria-level", String\(depth \+ 1\)\)/.test(palMainSrc) && /row\.setAttribute\("aria-selected", String\(n\.id === selectedId \|\| extraSel\.has\(String\(n\.id\)\)\)\)/.test(palMainSrc), "treeitem 带 aria-level / aria-selected（选择态与多选集合同源）");
-  check(/if \(n\.children\.length\) row\.setAttribute\("aria-expanded", String\(expanded\)\)/.test(palMainSrc) && /const expanded = !n\.children\.length \|\| \(view\.filtering \|\| !collapsed\.has\(n\.id\)\)/.test(palMainSrc), "有子层的行才带 aria-expanded；展开态 = 过滤中忽略折叠（既有口径不变）");
-  check(/row\.tabIndex = row\.dataset\.id === treeFocusId \? 0 : -1/.test(palMainSrc) && /treeFocusId = firstFocusable\(treeNavRows\(rows\), treeFocusId\)/.test(palMainSrc), "roving tabindex：全树只有焦点行 tabindex=0，焦点行不在视图里时退回第一行");
+  check(/row\.setAttribute\("aria-level", String\(depth \+ 1\)\)/.test(palMainSrc) && /row\.setAttribute\("aria-selected", String\(n\.id === ed\.selectedId \|\| ed\.extraSel\.has\(String\(n\.id\)\)\)\)/.test(palMainSrc), "treeitem 带 aria-level / aria-selected（选择态与多选集合同源）");
+  check(/if \(n\.children\.length\) row\.setAttribute\("aria-expanded", String\(expanded\)\)/.test(palMainSrc) && /const expanded = !n\.children\.length \|\| \(view\.filtering \|\| !ed\.collapsed\.has\(n\.id\)\)/.test(palMainSrc), "有子层的行才带 aria-expanded；展开态 = 过滤中忽略折叠（既有口径不变）");
+  check(/row\.tabIndex = row\.dataset\.id === ed\.treeFocusId \? 0 : -1/.test(palMainSrc) && /ed\.treeFocusId = firstFocusable\(treeNavRows\(rows\), ed\.treeFocusId\)/.test(palMainSrc), "roving tabindex：全树只有焦点行 tabindex=0，焦点行不在视图里时退回第一行");
   check(/const action = treeNav\(treeNavRows\(rows\), rows\.indexOf\(row\), e\.key\)/.test(palMainSrc) && /if \(!action\) return;/.test(palMainSrc) && /if \(action\.kind === "expand"\) return void setTreeExpanded\(target, true\)/.test(palMainSrc) && /if \(action\.kind === "collapse"\) return void setTreeExpanded\(target, false\)/.test(palMainSrc), "树键盘语义交给 tree-nav.ts；无处可去时不 preventDefault；←→ 改折叠集合后重绘");
   check(/e\.shiftKey \|\| e\.metaKey \|\| e\.ctrlKey/.test(palMainSrc) && /startTreeDrag\(/.test(palMainSrc) && !/document\./.test(palNavSrc), "既有交互未被吃掉：⇧/⌘ 多选与拖拽改父级仍在；tree-nav.ts 是不碰 DOM 的纯函数");
   check(/\.ed-tree \.ed-node:focus-visible \{/.test(palCssSrc) && /outline: 2px solid var\(--wb-accent/.test(palCssSrc), "树行有可见焦点样式（键盘导航看得见焦点）");
@@ -10150,7 +10158,7 @@ section("WARP. 操控变形 editor/warp.ts（钉子网格 / IDW 权重 / .mdl �
   );
 
   // ── 接线（main.ts 真用这套实现，不许内联副本；文案中英成对）──
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   const mainSrcNoCmt = codeNoComments(mainSrc);
   check(
     /from "\.\/warp"/.test(mainSrc) && /buildRig\(/.test(mainSrc) && /warpFiles\(/.test(mainSrc) && /nearestPin\(/.test(mainSrc) && /defaultLayout\(/.test(mainSrc),
@@ -10533,7 +10541,7 @@ section("GEOM. 几何与素材 editor/geometry.ts + editor/limbs.ts（P1）");
   );
 
   // ── 接线：main.ts 真用这两套实现（不许内联副本），P1 文案中英成对且都被引用 ──
-  const p1Main = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const p1Main = readEditorSources();
   const p1I18n = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const p1Pair = (k) => (p1I18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length;
   const p1Keys = [...new Set([...p1I18n.matchAll(/"(geo|log\.geo|sheet|log\.sheet)\.[A-Za-z0-9_.]+":/g)].map((m) => m[0].slice(1, -2)))];
@@ -10910,7 +10918,7 @@ section("SKEL. 骨架与权重 editor/skeleton.ts + editor/weights.ts（P2）");
   check(WT.skinValid(bendSkin, 2), "蒙皮复算用的 skin 满足不变量（4 槽 / Σ = 1 / 无全零）");
 
   // ── 接线：main.ts 真用模块实现，P2 文案中英成对 ──
-  const p2Main = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const p2Main = readEditorSources();
   const p2I18n = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const p2Pair = (k) => (p2I18n.match(new RegExp(`"${k.replace(/\./g, "\\.")}":`, "g")) ?? []).length;
   const p2Keys = [...new Set([...p2I18n.matchAll(/"(skel|log\.skel|wt|log\.wt)\.[A-Za-z0-9_.]+":/g)].map((m) => m[0].slice(1, -2)))];
@@ -10932,8 +10940,8 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
 {
   const parseSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/scene/parse.js"), "utf8");
   const layoutSrc = fs.readFileSync(path.join(ROOT, "renderer/vendor/we-scene/render/text-layout.js"), "utf8");
-  const mountSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene-mount.ts"), "utf8");
-  const mainA13 = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mountSrc = readSceneSources({ includeEditorControls: false });
+  const mainA13 = readEditorSources();
   const i18nSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const textPath = path.join(ROOT, "editor/text.ts");
   const soundPath = path.join(ROOT, "editor/sound.ts");
@@ -10978,7 +10986,7 @@ section("A13. 字段补全：文字布局 / 声音播放 / 关键帧 visible·vo
     /run\.layer\.visibleSelf = !!out;/.test(mountSrc) &&
       /run\.layer\.soundprops\.volume = out;/.test(mountSrc) &&
       /run\.layer\.textMaxwidth = out;/.test(mountSrc) &&
-      /\(scene as any\)\.cameraTransforms\.zoom = out;/.test(mountSrc),
+      /(?:\(scene as [^)]+\)|scene)\.cameraTransforms\.zoom = out;/.test(mountSrc),
     "宿主逐帧写回 renderer/src/scene-mount.ts:6949-6966：visible→visibleSelf / volume→soundprops.volume / maxwidth→textMaxwidth / zoom→cameraTransforms.zoom（四个都是 1 通道标量）",
   );
 
@@ -11380,7 +11388,7 @@ section("I18N-PAIR. zh / en 词条键集全等（缺键、多键、重复键都�
 section("KIND-I18N. 图层种类名成对（树徽标 / 检视器「类型」行不出现裸键）");
 {
   const kindsSrc = fs.readFileSync(path.join(ROOT, "editor/layer-kinds.ts"), "utf8");
-  const mainKindSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainKindSrc = readEditorSources();
   const i18nKindSrc = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const keyCount = (key) => (i18nKindSrc.match(new RegExp(`"${key.replace(/[.\-]/g, "\\$&")}":`, "g")) || []).length;
 
@@ -11424,11 +11432,11 @@ section("KIND-I18N. 图层种类名成对（树徽标 / 检视器「类型」行
 section("FX-STRUCT. 效果结构编辑 editor/effects-struct.ts + main.ts 接线（M1 A1 扩展）");
 {
   const structPath = path.join(ROOT, "editor/effects-struct.ts");
-  const mainPath = path.join(ROOT, "editor/main.ts");
+  const mainPath = path.join(ROOT, "editor/page-fx.ts");
   const i18nPath = path.join(ROOT, "editor/i18n.ts");
   const texts0 = {
     struct: fs.readFileSync(structPath, "utf8"),
-    main: fs.readFileSync(mainPath, "utf8"),
+    main: readEditorSources(),
     i18n: fs.readFileSync(i18nPath, "utf8"),
   };
 
@@ -11616,7 +11624,7 @@ section("FX-STRUCT. 效果结构编辑 editor/effects-struct.ts + main.ts 接线
 section("TEXT-SCRIPT. 文字脚本属性面板 editor/text-script-props.ts + main.ts 接线（task-7）");
 {
   const propsPath = path.join(ROOT, "editor/text-script-props.ts");
-  const mainPath = path.join(ROOT, "editor/main.ts");
+  const mainPath = path.join(ROOT, "editor/page-inspector.ts");
   const i18nPath = path.join(ROOT, "editor/i18n.ts");
   const texts0 = {
     props: fs.readFileSync(propsPath, "utf8"),
@@ -11707,7 +11715,7 @@ section("TEXT-SCRIPT. 文字脚本属性面板 editor/text-script-props.ts + mai
       "接线：改值走 textEdit（text 通道）→ 一条动作 = 一步撤销（同 A13 numRow）",
     );
     is(
-      /objEdit\(et\("log\.scriptPropAdded"/.test(panel) && /objEdit\(et\("log\.scriptPropRemoved"/.test(panel),
+      /(?:host\.)?objEdit\(et\("log\.scriptPropAdded"/.test(panel) && /(?:host\.)?objEdit\(et\("log\.scriptPropRemoved"/.test(panel),
       "接线：添加 / 删除各一条 objEdit（不在面板里直接改字节）",
     );
     is(/cell\.dataset\.kind = r\.kind;/.test(panel), "接线：DOM 标出控件类型（判据 / 样式都能分流）");
@@ -11836,7 +11844,7 @@ section("TEXT-SCRIPT. 文字脚本属性面板 editor/text-script-props.ts + mai
       which: "main",
       name: "改值绕开 textEdit（不再是一步撤销）",
       from: "void textEdit(node, key, [font], (ob) => setTextScriptProp(ob, key, v));",
-      to: 'void objEdit(et("tx.scriptprop.hint"), node.id, (ob) => setTextScriptProp(ob, key, v));',
+      to: 'void host.objEdit(et("tx.scriptprop.hint"), node.id, (ob) => setTextScriptProp(ob, key, v));',
     },
     {
       which: "main",
@@ -11874,10 +11882,11 @@ section("TEXT-SCRIPT. 文字脚本属性面板 editor/text-script-props.ts + mai
 // ───────────────────────────────────────────────────────────────────────────
 section("MODEL-UI. 模型线 UI 接线：新建片段自动挂层 / 片段拖拽 / 静止姿势 / W16 原图尺寸（task-12）");
 {
-  const mainPath = path.join(ROOT, "editor/main.ts");
+  const mainPath = path.join(ROOT, "editor/page-model.ts");
+  const inspPath = path.join(ROOT, "editor/page-inspector.ts");
   const i18nPath = path.join(ROOT, "editor/i18n.ts");
   const mdlEditSrc = fs.readFileSync(path.join(ROOT, "renderer/src/editor/mdl-edit.ts"), "utf8");
-  const texts0 = { main: fs.readFileSync(mainPath, "utf8"), i18n: fs.readFileSync(i18nPath, "utf8") };
+  const texts0 = { main: fs.readFileSync(mainPath, "utf8"), insp: fs.readFileSync(inspPath, "utf8"), i18n: fs.readFileSync(i18nPath, "utf8") };
 
   /**
    * 真跑切片：main.ts 里 task-12 的三个纯 helper 与**真实数据层** mdlRestPose 一起打成临时模块再跑
@@ -11910,7 +11919,7 @@ section("MODEL-UI. 模型线 UI 接线：新建片段自动挂层 / 片段拖拽
 
   // 真实模型字节（素材库 scene.pkg 里的 .mdl）：UI 的禁用口径必须由真数据层在真字节上背书
   const realMdls = [];
-  if (fs.existsSync(LIB)) {
+  if (hasLibrary() && fs.existsSync(LIB)) {
     for (const it of fs.readdirSync(LIB)) {
       if (realMdls.length >= 24) break;
       const pp = path.join(LIB, it, "scene.pkg");
@@ -11938,7 +11947,7 @@ section("MODEL-UI. 模型线 UI 接线：新建片段自动挂层 / 片段拖拽
       const i = main.indexOf(anchor);
       return i < 0 ? "" : main.slice(i, i + span);
     };
-    const once = (s) => main.split(s).length - 1;
+    const once = (s) => texts.main.split(s).length - 1 + texts.insp.split(s).length - 1;
 
     // ── 数据层读点（task-8 冻结）：UI 只是接线，口径必须与数据层同源 ──
     is(
@@ -11960,7 +11969,7 @@ section("MODEL-UI. 模型线 UI 接线：新建片段自动挂层 / 片段拖拽
     is(addWin.includes('addMdlClip(b, init, "rest", c0.id)'), "①新建片段仍走数据层 addMdlClip（不自己拼 .mdl）");
     is(addWin.includes("addedClipId = r?.id ?? null"), "①新片段 id 从 edit() 闭包交给 mutate()（commitMdlEdit 的 edit 先于 mutate）");
     is(
-      addWin.includes("getAnimLayers(o).length") && addWin.includes("addAnimLayer(doc, o, addedClipId, init.name)"),
+      addWin.includes("getAnimLayers(o).length") && addWin.includes("addAnimLayer(ed.doc, o, addedClipId, init.name)"),
       "①新建片段挂动画层（editor/model.ts:135 addAnimLayer；层表判定同 addClipWithLayer）",
     );
     is(addWin.includes('setAnimLayerField(o, idx, "visible", false)'), "①挂上的层 visible:false（=「未启用」，不会覆盖片段姿势）");
@@ -12350,7 +12359,7 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
 {
   section("task-17 ①. 导入取景用运行时相机实体（editor/gltf.ts meshView）");
   const gltfSrc = fs.readFileSync(path.join(ROOT, "editor/gltf.ts"), "utf8");
-  const mainSrc17 = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc17 = fs.readFileSync(path.join(ROOT, "editor/page-import.ts"), "utf8");
   const i18nSrc17 = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
   const G3 = await loadEditorModule("gltf");
 
@@ -12409,7 +12418,7 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
   // ① 的「不许静默回落」必须真的落成原因文案；i18n 三条 zh/en 各恰好一条
   const camWireBad = (src, i18n) => {
     const bad = [];
-    if (!/if \(!pixelUnits\) \{\s*const camView = meshView\(target\);\s*if \(camView\.source !== "entity"\) log\(et\(`gl\.cam\.\$\{camView\.source\}`, \{ n: camView\.entityCount \}\), "warn"\);/.test(src))
+    if (!/if \(!pixelUnits\) \{\s*const camView = meshView\(target\);\s*if \(camView\.source !== "entity"\) (?:host\.)?log\(et\(`gl\.cam\.\$\{camView\.source\}`, \{ n: camView\.entityCount \}\), "warn"\);/.test(src))
       bad.push("① 回落快照必须在导入路径给原因文案（log et(`gl.cam.${source}`)），不许静默用缺省");
     if (!/const fitScale = pixelUnits \? fitPuppetScale\(target\) : fitMeshScale\(target\);/.test(src))
       bad.push("① 取景/缩放不得回归：缺省 fit 口径必须原样保留（fitScale = pixelUnits ? fitPuppetScale : fitMeshScale）");
@@ -12424,7 +12433,7 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
     { which: "gltf", name: "① 实体视线不再参与摆放深度（回落成 scene.camera 快照距离）", from: "else if (ent) {", to: "else if (false && ent) {", expect: /摆放深度/ },
     { which: "gltf", name: "① 相机实体不再按可见性挑（丢 parse.js:957-969 的 visible 口径）", from: "const ent = cams.filter(visible).pop() ?? cams[0];", to: "const ent = cams.pop() ?? cams[0];", expect: /运行时相机实体/ },
     { which: "gltf", name: "① 取景来源不再区分实体/快照", from: 'source: ent ? "entity" : topEye || topCenter ? "snapshot" : "default",', to: 'source: "snapshot" as MeshCamSource,', expect: /运行时相机实体/ },
-    { which: "main", name: "① 回落快照不再给原因文案（静默用缺省）", from: 'if (camView.source !== "entity") log(et(`gl.cam.${camView.source}`, { n: camView.entityCount }), "warn");', to: "void camView;", expect: /原因文案/ },
+    { which: "main", name: "① 回落快照不再给原因文案（静默用缺省）", from: 'if (camView.source !== "entity") host.log(et(`gl.cam.${camView.source}`, { n: camView.entityCount }), "warn");', to: "void camView;", expect: /原因文案/ },
   ];
   for (const m of camMutations) {
     const src = m.which === "gltf" ? gltfSrc : mainSrc17;
@@ -12448,7 +12457,8 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
 // ───────────────────────────────────────────────────────────────────────────
 {
   section("task-17 ②. 导入确认对话框（gltfImportCheck / gltfClipLines / gltfImportCamLine + DOM 接线）");
-  const mainSrcB = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrcB = fs.readFileSync(path.join(ROOT, "editor/page-import.ts"), "utf8");
+  const wsSrcB = fs.readFileSync(path.join(ROOT, "editor/page-workspace.ts"), "utf8");
   const i18nSrcB = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
 
   // 真跑切片：把 main.ts 里三段纯逻辑剪出来现编译（不是 grep，是真的执行）
@@ -12509,13 +12519,13 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
     return bad;
   };
 
-  const dlgWireBad = (src, i18n) => {
+  const dlgWireBad = (src, i18n, dropSrc = wsSrcB) => {
     const bad = [];
     if (!/const gltfDlgEl = document\.createElement\("dialog"\);/.test(src) || !/gltfDlgEl\.className = "ed-dialog ed-gltf-import";/.test(src) || !/gltfDlgEl\.showModal\(\);/.test(src))
       bad.push('② 确认条必须是一个 <dialog class="ed-dialog"> 并且真的 showModal（复用既有 dialog 样式与 backdrop）');
     if (!/data-gltf-form/.test(src) || !/et\("md\.auto"\)[\s\S]{0,160}et\("md\.puppet"\)[\s\S]{0,160}et\("md\.mesh"\)/.test(src))
       bad.push("② 形态下拉必须复用既有三标签 md.auto / md.puppet / md.mesh");
-    if (!/defaultForm\(target, modelFormPick\)/.test(src) && !/modelFormPick \?\? defaultTarget\(target\)/.test(src))
+    if (!/defaultForm\(target, (?:ed\.)?modelFormPick\)/.test(src) && !/(?:ed\.)?modelFormPick \?\? (?:gm\.)?defaultTarget\(target\)/.test(src))
       bad.push("② 形态缺省必须回到既有自动判据（菜单选的 modelFormPick 优先，否则 defaultTarget(target)）");
     if (!/void importModelFiles\(files, form, gen, \{ fps: c\.fps, scaleMul: c\.scaleMul \}\);/.test(src))
       bad.push("② 确认必须走导入通道 importModelFiles(files, form, gen, { fps, scaleMul })（fps/缩放真的被消费）");
@@ -12524,7 +12534,7 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
     if (!/inModelEl\.onchange = \(\) => \{\s*const files = Array\.from\(inModelEl\.files \?\? \[\]\);\s*inModelEl\.value = "";\s*if \(files\.length\) openGltfImportDialog\(files, null\);\s*\};/.test(src))
       bad.push("② 文件选择器必须开确认条，不许直接导入");
     if (/void importModelFiles\(files, modelFormPick\)/.test(src)) bad.push("② 旧的直接导入路径必须已被确认条取代（不可两路并存）");
-    if (!/void importModelFiles\(files\.map\(\(f\) => f\.file\)\)/.test(src))
+    if (!/void importModelFiles\(files\.map\(\(f\) => f\.file\)\)/.test(dropSrc))
       bad.push("② 拖入的快速通道必须保持原样（确认条只服务文件选择器；拖入仍是原口径）");
     if (!/gltfClipLines\(m\.clips\)/.test(src) || !/et\("gl\.dlg\.probing"\)/.test(src) || !/et\("gl\.dlg\.noClips"\)/.test(src))
       bad.push("② 片段预览必须真跑解析（gltfClipLines(m.clips)）+ 解析中/无片段两种状态文案");
@@ -12553,7 +12563,7 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
     { which: "real", name: "② 非法帧率不再被拦（静默走缺省）", from: "if (!Number.isFinite(fps) || fps <= 0 || fps > 240)", to: "if (!Number.isFinite(fps) || fps <= 0)", expect: /帧率/ },
     { which: "real", name: "② 片段预览丢掉帧数", from: "`${c.name} · ${c.frameCount} 帧`", to: "c.name", expect: /帧数/ },
     { which: "wire", name: "② 确认后不再把 fps/缩放交给导入通道", from: "void importModelFiles(files, form, gen, { fps: c.fps, scaleMul: c.scaleMul });", to: "void importModelFiles(files, form, gen);", expect: /导入通道/ },
-    { which: "wire", name: "② 文件选择器绕过确认条直接导入", from: "if (files.length) openGltfImportDialog(files, null);", to: "if (files.length) void importModelFiles(files, modelFormPick);", expect: /确认条|直接导入/ },
+    { which: "wire", name: "② 文件选择器绕过确认条直接导入", from: "if (files.length) openGltfImportDialog(files, null);", to: "if (files.length) void importModelFiles(files, ed.modelFormPick);", expect: /确认条|直接导入/ },
     { which: "wire", name: "② 非法输入不再禁用确认按钮", from: "okEl.disabled = !ok.ok;", to: "okEl.disabled = false;", expect: /禁用/ },
   ];
   for (const m of dlgMutations) {
@@ -12569,7 +12579,7 @@ section("FX-CACHE. 换工程作废按路径做键的解析缓存（+ 工程字�
 // ─────────────── task-13 ①：片段事件时间轴（W18b）───────────────
 section("task-13 ①. 片段事件时间轴拖拽（editor/main.ts 纯逻辑真跑 + 接线守门 + 变异红测）");
 {
-  const mainPath13 = path.join(ROOT, "editor/main.ts");
+  const mainPath13 = path.join(ROOT, "editor/page-model.ts");
   const cssPath13 = path.join(ROOT, "editor/editor.css");
   const main13 = fs.readFileSync(mainPath13, "utf8");
   const i18n13 = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
@@ -12812,7 +12822,7 @@ section("task-13 ①. 片段事件时间轴拖拽（editor/main.ts 纯逻辑真�
 // ─────────────── task-27 ①：W16 贴图缩略图 + `.tex` 原图尺寸 ───────────────
 section("task-27 ①. W16 贴图缩略图 + `.tex` 原图尺寸（editor/main.ts 纯逻辑真跑 + 真实语料 + 接线守门 + 变异红测）");
 {
-  const mainPath27 = path.join(ROOT, "editor/main.ts");
+  const mainPath27 = path.join(ROOT, "editor/page-model.ts");
   const cssPath27 = path.join(ROOT, "editor/editor.css");
   const main27 = fs.readFileSync(mainPath27, "utf8");
   const i18n27 = fs.readFileSync(path.join(ROOT, "editor/i18n.ts"), "utf8");
@@ -12997,14 +13007,14 @@ section("task-27 ①. W16 贴图缩略图 + `.tex` 原图尺寸（editor/main.ts
     need(/const br = texSizeBranch\(file, b\);/.test(s), "`.tex` 尺寸分支没接进 originalTexSize（走纯分派）");
     need(/if \(br !== "bitmap"\) return br;/.test(s), "originalTexSize 没按分派表返回声明尺寸");
     need(/texFileOf\(name, assets\.list\(\)\)/.test(s), "贴图名→文件没走 texFileOf + assets.list()（又回去猜扩展名了）");
-    // 依赖契约：判据的注入名单必须与 main.ts 真实 import 一致
+    // 依赖契约：判据的注入名单必须与 page-model.ts 真实 import 一致
     need(
-      /texImageSize,\s*\n\s*texPreviewPixels,\s*\n\} from "\.\.\/renderer\/src\/api\/editor";/.test(src),
-      "main.ts 没从 api/editor 成对 import texImageSize / texPreviewPixels（判据注入契约会漂）",
+      /texImageSize,\s*texPreviewPixels[\s\S]{0,30}\} from "\.\.\/renderer\/src\/api\/editor";/.test(src),
+      "page-model.ts 没从 api/editor 成对 import texImageSize / texPreviewPixels（判据注入契约会漂）",
     );
     need(
       /import \{ FIF, decodeMipLevel, parseTex \} from "\.\.\/renderer\/src\/api\/core";/.test(src),
-      "main.ts 没从 api/core import FIF / decodeMipLevel / parseTex（内嵌图路径会断）",
+      "page-model.ts 没从 api/core import FIF / decodeMipLevel / parseTex（内嵌图路径会断）",
     );
     // 本轮要写进文档的结论必须在源码里留着（引擎读点 + 5/304 实测）
     need(/scene-mount\.ts:2218/.test(src) && /只命中 5 个/.test(src) && /304 个/.test(src), "贴图名→文件的实测结论（引擎读点 2218/2239 + 旧口径 5 个 / 阶梯 304 个）被删了");
@@ -13096,9 +13106,9 @@ section("task-28 A. 视口骨骼 gizmo（editor/main.ts 纯逻辑真跑 + 接线
 // TEXT-ONLY-BY-DESIGN：本段末的「真机段元判据」（断言 verify-editor-headless.mjs 里留着
 // 哪些断言文本）职责就是盯源码文本，只能文本级；不逐条加标记，段级标一次。
 {
-  const mainPath28 = path.join(ROOT, "editor/main.ts");
+  const mainPath28 = path.join(ROOT, "editor/page-rigging.ts");
   const i18nPath28 = path.join(ROOT, "editor/i18n.ts");
-  const main28 = fs.readFileSync(mainPath28, "utf8");
+  const main28 = readEditorSources();
   const i18n28 = fs.readFileSync(i18nPath28, "utf8");
   const A28 = "// ↓ task-28 A：视口骨骼 gizmo 纯逻辑";
   const B28 = "// ↑ task-28 A：视口骨骼 gizmo 纯逻辑结束";
@@ -13233,10 +13243,10 @@ section("task-28 A. 视口骨骼 gizmo（editor/main.ts 纯逻辑真跑 + 接线
     if (fc < 0 || fd < 0) bad.push("boneDrop / boneCancelDrag 定义缺失");
     else {
       const dd = strip28(raw.slice(fc, fd));
-      need(/void editor[\s\S]{0,40}setBonePose\([\s\S]{0,60}null\)/.test(s), "撤预览没把引擎姿势清回 null");
+      need(/void (?:ed\.)?editor[\s\S]{0,40}setBonePose\([\s\S]{0,90}null\)/.test(s), "撤预览没把引擎姿势清回 null");
       need(/if \(!d\.moved\) \{\s*boneClearPreview\(\);\s*return;/.test(dd), "没拖过也提交了（会产生空撤销步）");
-      need(/void applyBoneEdit\(/.test(dd), "松手没走 applyBoneEdit（不进撤销栈 / 不是一步 ⌘Z）");
-      need(/suppressClick = true;/.test(dd), "真拖过的松手没抑制随后的 click（会顺手换掉选中层）");
+      need(/void (?:host\.)?applyBoneEdit\(/.test(dd), "松手没走 applyBoneEdit（不进撤销栈 / 不是一步 ⌘Z）");
+      need(/(?:ed\.)?suppressClick = true;/.test(dd), "真拖过的松手没抑制随后的 click（会顺手换掉选中层）");
       need(!/for \(|while \(/.test(dd), "松手路径里有循环（一次手势会提交多次）");
     }
     // ③ Esc：零副作用（不提交、不产生空撤销步、预览清回 null、增量回基线）
@@ -13247,11 +13257,11 @@ section("task-28 A. 视口骨骼 gizmo（editor/main.ts 纯逻辑真跑 + 接线
       const cd = strip28(raw.slice(fe, feEnd));
       need(/boneClearPreview\(\)/.test(cd), "Esc 没清预览（引擎里留着未提交姿势）");
       need(!/applyBoneEdit|structEdit|pushUndo|commitMdlEdit/.test(cd), "Esc 取消产生了副作用（提交 / 撤销步）");
-      need(/bonePick = \{ \.\.\.bonePick, t: \[\.\.\.d\.t0\], r: \[\.\.\.d\.r0\] \}/.test(cd), "Esc 没把未提交增量退回基线");
+      need(/(?:ed\.)?bonePick = \{ \.\.\.(?:ed\.)?bonePick, t: \[\.\.\.d\.t0\], r: \[\.\.\.d\.r0\] \}/.test(cd), "Esc 没把未提交增量退回基线");
       need(/return true;/.test(cd), "Esc 没吃掉这次按键（会继续走后面的内置快捷键）");
       // 指针还按着就按了 Esc：松手后浏览器补的那次 click 会落回画面点选通道（换层 / 取消选中）。
       // 取消必须是零副作用 ⇒ 这里必须把 suppressClick 置位，让那次残留 click 不参与点选。
-      need(/suppressClick = true;/.test(cd), "Esc 取消后残留的 click 没被抑制（会顺手换掉选中层 / 取消选中）");
+      need(/(?:ed\.)?suppressClick = true;/.test(cd), "Esc 取消后残留的 click 没被抑制（会顺手换掉选中层 / 取消选中）");
     }
     // ④ 透视场景显式表态 + 命中环 / 光标反馈
     need(
@@ -13337,14 +13347,14 @@ section("task-28 A. 视口骨骼 gizmo（editor/main.ts 纯逻辑真跑 + 接线
     },
     {
       name: "拖动中直接写文档（一次手势多步撤销）",
-      from: "  bonePreview();\n  drawOverlay();\n  return true;",
-      to: "  void applyBoneEdit(d.layer, { animId: clip.id, bone: 0, frame: 0, delta: boneDeltaOf(bonePick), radius: 0 }, \"x\", \"y\");\n  drawOverlay();\n  return true;",
+      from: "  bonePreview();\n  host.drawOverlay();\n  return true;",
+      to: "  void host.applyBoneEdit(d.layer, { animId: clip.id, bone: 0, frame: 0, delta: boneDeltaOf(ed.bonePick!), radius: 0 }, \"x\", \"y\");\n  host.drawOverlay();\n  return true;",
       expect: /拖动中写了文档/,
     },
     {
       name: "Esc 取消变成提交（取消产生副作用）",
-      from: "  boneDrag = null;\n  boneClearPreview();\n  if (bonePick && same(bonePick.layer, d.layer))",
-      to: "  boneDrag = null;\n  void applyBoneEdit(d.layer, { animId: \"\", bone: 0, frame: 0, delta: boneDeltaOf(bonePick!), radius: 0 }, \"x\", \"y\");\n  if (bonePick && same(bonePick.layer, d.layer))",
+      from: "  ed.boneDrag = null;\n  boneClearPreview();\n  if (ed.bonePick && same(ed.bonePick.layer, d.layer))",
+      to: "  ed.boneDrag = null;\n  void host.applyBoneEdit(d.layer, { animId: \"\", bone: 0, frame: 0, delta: boneDeltaOf(ed.bonePick!), radius: 0 }, \"x\", \"y\");\n  if (ed.bonePick && same(ed.bonePick.layer, d.layer))",
       expect: /Esc 取消产生了副作用/,
     },
     {
@@ -13355,8 +13365,8 @@ section("task-28 A. 视口骨骼 gizmo（editor/main.ts 纯逻辑真跑 + 接线
     },
     {
       name: "Esc 后残留 click 没被抑制（取消会顺手换掉选中层）",
-      from: "  if (bonePick && same(bonePick.layer, d.layer)) bonePick = { ...bonePick, t: [...d.t0], r: [...d.r0] };\n  suppressClick = true;\n  renderInspector();",
-      to: "  if (bonePick && same(bonePick.layer, d.layer)) bonePick = { ...bonePick, t: [...d.t0], r: [...d.r0] };\n  renderInspector();",
+      from: "  if (ed.bonePick && same(ed.bonePick.layer, d.layer)) ed.bonePick = { ...ed.bonePick, t: [...d.t0], r: [...d.r0] };\n  ed.suppressClick = true;\n  host.renderInspector();",
+      to: "  if (ed.bonePick && same(ed.bonePick.layer, d.layer)) ed.bonePick = { ...ed.bonePick, t: [...d.t0], r: [...d.r0] };\n  host.renderInspector();",
       expect: /Esc 取消后残留的 click 没被抑制/,
     },
   ];
@@ -13371,7 +13381,7 @@ section("task-28 A. 视口骨骼 gizmo（editor/main.ts 纯逻辑真跑 + 接线
     check(all.length > 0, `变异「${m.name}」被咬红${all.length ? "" : "（没红！）"}`);
     if (all.length) check(all.some((x) => m.expect.test(x)), `变异「${m.name}」由目标判据咬红：${all[0]}`);
   }
-  check(fs.readFileSync(mainPath28, "utf8") === main28, "变异全程未落盘：main.ts 与判据读到的逐字一致（sha256 等价）");
+  check(readEditorSources() === main28, "变异全程未落盘：editor 源码与判据读到的逐字一致（sha256 等价）");
   const { createHash } = await import("node:crypto");
   console.log(`  · task-28 A main.ts sha256=${createHash("sha256").update(fs.readFileSync(mainPath28)).digest("hex").slice(0, 16)}…`);
 }
@@ -13497,14 +13507,14 @@ section("task-28 B. 跨文档粘贴的缺失资源检测（editor/clipboard.ts �
     },
     {
       name: "粘贴后不做缺失检测（L5 整条失效）",
-      from: "  const missing = missingPasteResources(clipRefPaths(clip), overlay?.list() ?? []);",
+      from: "  const missing = missingPasteResources(clipRefPaths(clip), ed.overlay?.list() ?? []);",
       to: "  const missing: string[] = [];",
       expect: /④缺失检测不在粘贴之后|④没走纯函数 clipRefPaths/,
     },
     {
       name: "缺失检测阻断粘贴（把提示当成错误）",
-      from: "  const missing = missingPasteResources(clipRefPaths(clip), overlay?.list() ?? []);",
-      to: "  const missing = missingPasteResources(clipRefPaths(clip), overlay?.list() ?? []);\n  if (missing.length) return false;",
+      from: "  const missing = missingPasteResources(clipRefPaths(clip), ed.overlay?.list() ?? []);",
+      to: "  const missing = missingPasteResources(clipRefPaths(clip), ed.overlay?.list() ?? []);\n  if (missing.length) return false;",
       expect: /④缺失提示后面把粘贴结果改回失败/,
     },
     {
@@ -13543,7 +13553,7 @@ section("task-28 B. 跨文档粘贴的缺失资源检测（editor/clipboard.ts �
 // ───────────────────────────────────────────────────────────────────────────
 {
   const asHeadSrc = fs.readFileSync(path.join(ROOT, "scripts/verify-editor-headless.mjs"), "utf8");
-  const asMainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const asMainSrc = readEditorSources();
   check(/var asName = "AS\. 视口骨骼 gizmo/.test(asHeadSrc) && /section\(asName\)/.test(asHeadSrc), "真机侧有「视口骨骼 gizmo」用例（--headless 跑）");
   check(
     /async function boneGizmoE2E\(\)\s*\{/.test(asHeadSrc) && /await boneGizmoE2E\(\);/.test(asHeadSrc),
@@ -13660,11 +13670,11 @@ const wsMod = await loadEditorModule("write-sig");
     "write-sig：fileSig 对内容与长度都敏感（同长不同内容不会被当成没变）",
   );
   // 接线：main.ts 不再有全局表；护栏必须在 writeToDirectory **之后**（提前到前面会挡正常路径）
-  const mainSrc = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const mainSrc = readEditorSources();
   // TEXT-ONLY-BY-DESIGN（task-33 台账 #111：反死代码：writtenSig 0 处引用）
   check(!/writtenSig/.test(mainSrc), "main.ts：全局按路径的 writtenSig 已删干净（0 处引用）");
   const iWrite = mainSrc.indexOf("if (changed.length) await writeToDirectory(dir, changed);");
-  const iGuard = mainSrc.indexOf("if (dir !== projectDir || doc !== snap) return ok;", iWrite);
+  const iGuard = mainSrc.indexOf("if (dir !== ed.projectDir || ed.doc !== snap) return ok;", iWrite);
   const iRecord = mainSrc.indexOf("for (const f of changed) sigFor(dir).set(f.path, fileSig(f.data));", iWrite);
   check(iWrite > 0 && iGuard > iWrite && iRecord > iGuard, "main.ts：换目录护栏在 writeToDirectory 之后、记账之前");
   check(
@@ -13683,7 +13693,7 @@ const wsMod = await loadEditorModule("write-sig");
 // ───────────────────────────────────────────────────────────────────────────
 section("SRC-CODE-ONLY. 源码文本判据的输入预处理（防注释 / 字符串假绿）");
 {
-  const src = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const src = readEditorSources();
   const nLines = (t) => t.split("\n").length;
 
   // 1) 三态机本身：剥注释 / 剥字符串而保留代码；正则与模板不误伤；长度与行号逐字不变

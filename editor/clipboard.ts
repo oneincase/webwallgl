@@ -1,9 +1,8 @@
 // 图层剪贴板（A10）：把选中的整棵子树序列化，粘贴时重新分配 id 并保持层级 / 父子关系。
 // 纯数据层，不碰 DOM；跨文档靠内存载荷 + localStorage 兜底（刷新 / 换标签页后仍能粘贴）。
 
-import { rebuildTree, type EditorDoc, type SceneObject } from "./doc";
+import { rebuildTree, referencedEffects, type EditorDoc, type SceneObject } from "./doc";
 import { referencedModels } from "./create";
-import { referencedEffects } from "./effects";
 import { referencedParticles } from "./particles";
 import { referencedSounds } from "./sound";
 import { referencedFonts } from "./text";

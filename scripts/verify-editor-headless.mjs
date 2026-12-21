@@ -20,7 +20,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ROOT, imp } from "./lib/verify-kit.mjs";
+import { ROOT, imp, readEditorSources } from "./lib/verify-kit.mjs";
 
 const FIXTURE = process.env.WE_EDITOR_ITEM || "beach";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1765,7 +1765,7 @@ async function runCreateAndDraft(ctx) {
   check(errsU.length === 0, `脚本流程除故意制造的错误外无错误${errsU.length ? `：${errsU.slice(0, 2).join(" / ")}` : ""}`);
 
   await cdp.send("Page.navigate", {
-    url: `${origin}/renderer/index.html?type=scene&src=${savedU[0]}&mediaBase=${origin}/media/dev&fit=cover&renderDpr=1&muted=true&loop=true`,
+    url: `${origin}/renderer/index.html?type=scene&src=${savedU[0]}&mediaBase=${origin}/media/dev&fit=cover&renderDpr=1&muted=true&loop=true&scriptTrust=trusted`,
   });
   await waitFor(`window.__wp && window.__sceneLayers && window.__sceneLayers.length === 2`, 90000);
   await new Promise((r) => setTimeout(r, 1500));
@@ -2128,7 +2128,7 @@ async function runCreateAndDraft(ctx) {
   check(edPlain.frac > 0.12 && edPlain.color[0] > 200 && edPlain.color[1] < 60, `编辑器重新打开：红字在原位（${edPlain.frac.toFixed(3)} / ${edPlain.color}）`);
 
   await cdp.send("Page.navigate", {
-    url: `${origin}/renderer/index.html?type=scene&src=${savedY[0]}&mediaBase=${origin}/media/dev&fit=cover&renderDpr=1&muted=true&loop=true`,
+    url: `${origin}/renderer/index.html?type=scene&src=${savedY[0]}&mediaBase=${origin}/media/dev&fit=cover&renderDpr=1&muted=true&loop=true&scriptTrust=trusted`,
   });
   await waitFor(`window.__wp && window.__sceneLayers && window.__sceneLayers.length === 2`, 90000);
   await new Promise((r) => setTimeout(r, 1500));
@@ -4804,7 +4804,7 @@ async function fxStructE2E() {
   section(arName);
   if (hlState.dead && process.env.WE_E2E_FROM !== "AR") hlSkip("AR", arName); else try {
   var arWire = fxStructWireBad(
-    fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8"),
+    readEditorSources(),
     fs.readFileSync(path.join(ROOT, "editor/effects-struct.ts"), "utf8"),
   );
   check(arWire.length === 0, `接线守卫：结构编辑只有一条重挂路径 + 文件字节与文档快照同一条命令（${arWire.length} 处失败${arWire.length ? "：" + arWire.slice(0, 2).join(" / ") : ""}）`);

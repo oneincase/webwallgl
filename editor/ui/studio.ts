@@ -1,7 +1,6 @@
 import { getLang, onChangeLang } from "../../bench/i18n";
 import type { EditorDoc, LayerNode } from "../doc";
 import type { SceneAssets } from "../open";
-import { versions, removeVersion } from "../versions";
 export const tr = (zh: string, en: string) => (getLang() === "zh" ? zh : en);
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
   const e = document.createElement(tag);
@@ -299,6 +298,7 @@ export function studio(host: Host) {
         );
         const list = el("section");
         p.body.append(list);
+        const { versions, removeVersion } = await import("../versions");
         for (const v of await versions()) {
           if (p.signal.aborted) return;
           const img = el("img");

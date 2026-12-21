@@ -1,21 +1,20 @@
 // 编辑器的视频处理：识别 / 探测 / 统一成 H.264 mp4 / 裁剪 / 视频层文件 / 场景录制。
 // 官方 WE 的视频贴图（.tex flags 32）与视频壁纸只认 mp4 + H.264，所以进工程的视频一律先归一；
-// 已是 mp4 + avc 且不裁剪时原字节保留（零损失）。浏览器内编解码全部走 mediabunny（WebCodecs）。
-import {
-  ALL_FORMATS,
-  BlobSource,
-  BufferTarget,
-  CanvasSource,
-  Conversion,
-  ConversionCanceledError,
-  Input,
-  MP4,
-  Mp4OutputFormat,
-  Output,
-  QUALITY_HIGH,
-  WebMOutputFormat,
-  canEncodeVideo,
-} from "mediabunny";
+// 已是 mp4 + avc 且不裁剪时原字节保留（零损失）。mediabunny 仅在触发视频操作时按需懒加载。
+
+type MediabunnyModule = typeof import("mediabunny");
+let mbPromise: Promise<MediabunnyModule> | null = null;
+let canceledCtor: MediabunnyModule["ConversionCanceledError"] | null = null;
+
+async function loadMediabunny(): Promise<MediabunnyModule> {
+  if (!mbPromise) {
+    mbPromise = import("mediabunny").then((m) => {
+      canceledCtor = m.ConversionCanceledError;
+      return m;
+    });
+  }
+  return mbPromise;
+}
 
 export const VIDEO_FILE_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)$/i;
 
@@ -33,6 +32,7 @@ export type VideoProbe = {
 };
 
 export async function probeVideo(blob: Blob): Promise<VideoProbe> {
+  const { ALL_FORMATS, BlobSource, Input, MP4 } = await loadMediabunny();
   const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
   try {
     const track = await input.getPrimaryVideoTrack();
@@ -71,6 +71,16 @@ export type NormalizeOptions = {
 
 /** 统一成 WE 认的 mp4 + H.264；能直接拷贝的轨道不重编码 */
 export async function normalizeVideo(file: Blob, name: string, opts: NormalizeOptions = {}): Promise<VideoInput> {
+  const {
+    ALL_FORMATS,
+    BlobSource,
+    BufferTarget,
+    Conversion,
+    Input,
+    Mp4OutputFormat,
+    Output,
+    QUALITY_HIGH,
+  } = await loadMediabunny();
   const probe = await probeVideo(file);
   const audioOk = opts.keepAudio || !probe.hasAudio;
   if (probe.mp4 && probe.codec === "avc" && audioOk && !opts.trim) {
@@ -116,7 +126,9 @@ export async function normalizeVideo(file: Blob, name: string, opts: NormalizeOp
   }
 }
 
-export const isCanceled = (e: unknown) => e instanceof ConversionCanceledError;
+export const isCanceled = (e: unknown) =>
+  (canceledCtor !== null && e instanceof canceledCtor) ||
+  (e instanceof Error && e.name === "ConversionCanceledError");
 
 export const VIDEO_SLUG_PREFIX = "video-";
 export const isEditorVideoModel = (path: unknown) =>
@@ -172,6 +184,16 @@ export type RecordResult = { blob: Blob; ext: "mp4" | "webm"; frames: number };
 
 /** 逐帧录制：H.264 mp4 优先，浏览器不支持 H.264 编码时回退 VP9 webm */
 export async function recordVideo(o: RecordOptions): Promise<RecordResult> {
+  const {
+    BufferTarget,
+    CanvasSource,
+    ConversionCanceledError,
+    Mp4OutputFormat,
+    Output,
+    QUALITY_HIGH,
+    WebMOutputFormat,
+    canEncodeVideo,
+  } = await loadMediabunny();
   const width = Math.max(2, Math.round(o.width / 2) * 2);
   const height = Math.max(2, Math.round(o.height / 2) * 2);
   const mp4 = await canEncodeVideo("avc", { width, height });

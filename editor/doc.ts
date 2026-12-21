@@ -636,3 +636,19 @@ export function restoreGeneral(scene: Record<string, unknown> | null, json: stri
   if (g && typeof g === "object" && !Array.isArray(g)) scene.general = g;
   else delete scene.general;
 }
+
+/** 文档当前引用的效果文件（资源表据此决定写进来的效果三件套是否进保存清单） */
+export function referencedEffects(doc: EditorDoc | null): Set<string> {
+  const out = new Set<string>();
+  const objs = doc?.scene?.objects;
+  if (!Array.isArray(objs)) return out;
+  for (const o of objs as SceneObject[]) {
+    if (!Array.isArray(o.effects)) continue;
+    for (const e of o.effects) {
+      if (e && typeof e === "object" && typeof (e as { file?: unknown }).file === "string") {
+        out.add((e as { file: string }).file);
+      }
+    }
+  }
+  return out;
+}

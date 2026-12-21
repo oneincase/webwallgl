@@ -53,6 +53,23 @@ export function motionPanel(dock: HTMLElement, host: Host) {
     end = 3,
     span = 3;
   let head: HTMLElement | null = null;
+  let dragging = false;
+  let pendingRender = false;
+  const startDrag = (
+    el: HTMLElement,
+    e: PointerEvent,
+    move: (x: number, y: number) => void,
+    end: (x: number, y: number) => void,
+  ) => {
+    dragging = true;
+    drag(el, e, move, end, () => {
+      dragging = false;
+      if (pendingRender) {
+        pendingRender = false;
+        render();
+      }
+    });
+  };
   const button = (key: string) => panel.querySelector<HTMLButtonElement>(`[data-tool="${key}"]`)!;
   const tool = (key: string, label: string, tip: string, pressed?: boolean) =>
     `<button type="button" data-tool="${key}" title="${et(tip)}" aria-label="${et(tip)}" ${pressed === undefined ? "" : `aria-pressed="${pressed}"`}>${label}</button>`;
@@ -100,6 +117,8 @@ export function motionPanel(dock: HTMLElement, host: Host) {
       loop = false;
       path = false;
       head = null;
+      dragging = false;
+      pendingRender = false;
       selected = [];
       tracks = [];
       panel.replaceChildren();
@@ -110,6 +129,11 @@ export function motionPanel(dock: HTMLElement, host: Host) {
   open.onclick = () => toggle(panel.hidden);
   function render() {
     if (panel.hidden) return;
+    if (dragging) {
+      pendingRender = true;
+      return;
+    }
+    pendingRender = false;
     const scroll = panel.querySelector(".mt-scroll");
     const sx = scroll?.scrollLeft ?? 0,
       sy = scroll?.scrollTop ?? 0;
@@ -269,7 +293,7 @@ export function motionPanel(dock: HTMLElement, host: Host) {
             if (!picked) selected = [ref];
             highlight();
             const dots = Array.from(panel.querySelectorAll<HTMLElement>(".mt-key.picked"));
-            drag(
+            startDrag(
               dot,
               e,
               (dx) => {
@@ -306,7 +330,7 @@ export function motionPanel(dock: HTMLElement, host: Host) {
         sheet.append(box);
         const sr = sheet.getBoundingClientRect();
         const old = e.shiftKey ? selected : [];
-        drag(
+        startDrag(
           sheet,
           e,
           (dx, dy) => {
@@ -393,20 +417,34 @@ export function motionPanel(dock: HTMLElement, host: Host) {
   };
 }
 
-function drag(el: HTMLElement, e: PointerEvent, move: (x: number, y: number) => void, end: (x: number, y: number) => void) {
+function drag(
+  el: HTMLElement,
+  e: PointerEvent,
+  move: (x: number, y: number) => void,
+  end: (x: number, y: number) => void,
+  onDone?: () => void,
+) {
   el.setPointerCapture(e.pointerId);
   el.onpointermove = (p) => move(p.clientX - e.clientX, p.clientY - e.clientY);
   el.onpointerup = (p) => {
     el.onpointermove = null;
     el.onpointerup = null;
     el.onpointercancel = null;
-    end(p.clientX - e.clientX, p.clientY - e.clientY);
+    try {
+      end(p.clientX - e.clientX, p.clientY - e.clientY);
+    } finally {
+      onDone?.();
+    }
   };
   el.onpointercancel = () => {
     el.onpointermove = null;
     el.onpointerup = null;
     el.onpointercancel = null;
-    move(0, 0);
-    el.querySelector(".mt-marquee")?.remove();
+    try {
+      move(0, 0);
+      el.querySelector(".mt-marquee")?.remove();
+    } finally {
+      onDone?.();
+    }
   };
 }

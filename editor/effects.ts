@@ -17,6 +17,8 @@
 // constantshadervalues 按参数的 pass 序号落到对应 pass 上。
 
 import type { EditorDoc, SceneObject } from "./doc";
+import { referencedEffects } from "./doc";
+export { referencedEffects };
 import { createRegistry } from "./core";
 import { expandShader } from "./shader-lib";
 
@@ -1053,11 +1055,4 @@ export function setInlineParam(obj: SceneObject, effect: number, pass: number, k
   return true;
 }
 
-/** 文档当前引用的效果文件（资源表据此决定写进来的效果三件套是否进保存清单） */
-export function referencedEffects(doc: EditorDoc | null): Set<string> {
-  const out = new Set<string>();
-  const objs = doc?.scene?.objects;
-  if (!Array.isArray(objs)) return out;
-  for (const o of objs as SceneObject[]) for (const e of effectsOf(o) ?? []) if (typeof e?.file === "string") out.add(e.file);
-  return out;
-}
+export { referencedEffects as _referencedEffectsCompat };
