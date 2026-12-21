@@ -1055,4 +1055,36 @@ export function setInlineParam(obj: SceneObject, effect: number, pass: number, k
   return true;
 }
 
+/** Read the user property name bound to an effect pass constant (`{ user, value }`), or null. */
+export function effectParamBinding(obj: SceneObject, effect: number, pass: number, key: string): string | null {
+  const target = passesOf(effectsOf(obj)?.[effect])?.[pass];
+  const real = constantKeyOf(target, key);
+  if (!real) return null;
+  const cur = target?.constantshadervalues?.[real];
+  if (!cur || typeof cur !== "object" || Array.isArray(cur) || !("user" in cur)) return null;
+  const u = (cur as { user?: unknown }).user;
+  if (typeof u === "string" && u) return u;
+  if (u && typeof u === "object" && "name" in u && typeof (u as { name?: unknown }).name === "string") {
+    return (u as { name: string }).name || null;
+  }
+  return null;
+}
+
+/** Detach `{ user }` binding on a single effect pass constant while preserving its snapshot value and any script/animation wrapper. */
+export function unbindEffectParam(obj: SceneObject, effect: number, pass: number, key: string): boolean {
+  const target = passesOf(effectsOf(obj)?.[effect])?.[pass];
+  const real = constantKeyOf(target, key);
+  const csv = target?.constantshadervalues;
+  if (!csv || !real) return false;
+  const cur = csv[real];
+  if (!cur || typeof cur !== "object" || Array.isArray(cur) || !("user" in cur)) return false;
+  const wrap = { ...(cur as Record<string, unknown>) };
+  delete wrap.user;
+  const rest = Object.keys(wrap).filter((k) => k !== "value");
+  if (rest.length) csv[real] = wrap;
+  else if (wrap.value !== undefined) csv[real] = wrap.value;
+  else delete csv[real];
+  return true;
+}
+
 export { referencedEffects as _referencedEffectsCompat };

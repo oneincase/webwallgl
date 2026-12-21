@@ -413,7 +413,12 @@ export function createSceneEditorFactory(): SceneEditorExtensionFactory {
           if (found === undefined) continue;
           const cur = csv[found];
           if (cur && typeof cur === "object" && !Array.isArray(cur) && "value" in (cur as object)) {
-            (cur as { value: unknown }).value = value;
+            if ("user" in (cur as object) && !("script" in (cur as object)) && !("animation" in (cur as object))) {
+              csv[found] = value;
+            } else {
+              if ("user" in (cur as object)) delete (cur as { user?: unknown }).user;
+              (cur as { value: unknown }).value = value;
+            }
           } else {
             csv[found] = value;
           }

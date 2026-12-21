@@ -704,6 +704,7 @@ export function createRenderer(canvas, opts = {}) {
   const compUni = {
     mvp: gl.getUniformLocation(compProg, 'u_MVP'),
     tex: gl.getUniformLocation(compProg, 'u_Tex'),
+    color: gl.getUniformLocation(compProg, 'u_Color4'),
     blendPrep: gl.getUniformLocation(compProg, 'u_BlendPrep'),
   }
   // [we-scene patch] LIGHTING 直射光变体的 uniform 表（COPY_LIT_FRAG）。
@@ -2751,6 +2752,9 @@ export function createRenderer(canvas, opts = {}) {
           gl.activeTexture(gl.TEXTURE0)
           gl.bindTexture(gl.TEXTURE_2D, srcEntry.tex)
           gl.uniform1i(compUni.tex, 0)
+          if (compUni.color !== null && compUni.color !== undefined) {
+            gl.uniform4f(compUni.color, 1, 1, 1, 1)
+          }
           // 历史缓冲拷贝是纯直通，不需要 Screen/Multiply 预处理
           if (compUni.blendPrep !== null && compUni.blendPrep !== undefined) {
             gl.uniform1i(compUni.blendPrep, 0)
@@ -3077,7 +3081,16 @@ export function createRenderer(canvas, opts = {}) {
     // [issue #23] 外扩链等比放回（chainScale，见 compositeLayer 注释）：
     // FBO 全域 =「内容 + 2P」，对称外扩 ⇒ 内区恰好落回原层矩形，padding 区
     // 显示到层矩形之外，与 WE 的溢出观感一致。
-    compositeLayer(compProg, curInput.tex, [1, 1, 1, 1], layer, cam, viewProj, width, height, !!layer.isContainer && !layer.groupTex && !usePassthrough, null, null,
+    // passthrough 与无贴图透明容器（usePassthrough / !texObj && !groupTex && !solid）
+    // 在 copy 阶段未应用 layer.alpha（color4[3]）：drawBackdropToFBO 强制 alpha=1，
+    // transparentTex 乘任何颜色仍为 0。链尾按普通 over 或加法缩放 rgb 补回整层透明度；
+    // 有贴图 / groupTex / solid 的层已在 copy 阶段乘过 color4，链尾保持 [1,1,1,1]。
+    const compColor = (usePassthrough || (!texObj && !layer.groupTex && !layer.solid))
+      ? (layer.isContainer && !layer.groupTex && !usePassthrough && !layer.containerAlphaMeaningful
+          ? [color4[3], color4[3], color4[3], color4[3]]
+          : [1, 1, 1, color4[3]])
+      : [1, 1, 1, 1]
+    compositeLayer(compProg, curInput.tex, compColor, layer, cam, viewProj, width, height, !!layer.isContainer && !layer.groupTex && !usePassthrough, null, null,
       padPx > 0 ? [chainW / fboW, chainH / fboH] : null)
   }
 

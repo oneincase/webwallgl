@@ -654,10 +654,11 @@ const COMPOSITE_FRAG = `#version 300 es
 precision mediump float;
 in vec2 v_UV;
 uniform sampler2D u_Tex;
+uniform vec4 u_Color4;
 uniform int u_BlendPrep;
 out vec4 fragColor;
 void main() {
-  vec4 c = texture(u_Tex, v_UV);
+  vec4 c = texture(u_Tex, v_UV) * u_Color4;
   if (u_BlendPrep == 1) c.rgb *= c.a;
   else if (u_BlendPrep == 2) c.rgb = mix(vec3(1.0), c.rgb, c.a);
   fragColor = c;

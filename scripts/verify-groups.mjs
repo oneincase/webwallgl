@@ -1408,6 +1408,13 @@ checkCorpus(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length
   const cl = rsrcRenderer.slice(rsrcRenderer.indexOf("function compositeLayer"), rsrcRenderer.indexOf("function setFrameBasis"));
   check(/uniform1i\(\s*uni\.blendPrep\s*,\s*blendPrep\s*\)/.test(cl),
     "compositeLayer 必须把 blendPrep 写进 uniform，否则 shader 永远拿到 0");
+  check(/uniform\s+vec4\s+u_Color4\s*;/.test(rsrc2.slice(rsrc2.indexOf("const COMPOSITE_FRAG"), rsrc2.indexOf("const BACKDROP_FRAG"))) &&
+    /texture\(\s*u_Tex\s*,\s*v_UV\s*\)\s*\*\s*u_Color4/.test(rsrc2.slice(rsrc2.indexOf("const COMPOSITE_FRAG"), rsrc2.indexOf("const BACKDROP_FRAG"))),
+    "COMPOSITE_FRAG 必须带 u_Color4 并乘上纹理采样（否则 passthrough/空容器整层 alpha 丢失）");
+  check(/color\s*:\s*gl\.getUniformLocation\(\s*compProg\s*,\s*'u_Color4'\s*\)/.test(rsrcRenderer) &&
+    /gl\.uniform4f\(\s*compUni\.color\s*,\s*1\s*,\s*1\s*,\s*1\s*,\s*1\s*\)/.test(rsrcRenderer) &&
+    /usePassthrough\s*\|\|\s*\(\s*!texObj\s*&&\s*!layer\.groupTex\s*&&\s*!layer\.solid\s*\)/.test(rsrcRenderer),
+    "renderer 必须绑定 compUni.color、copyCommand 复位为 1，并在 passthrough/空透明容器链尾合成传入 color4[3]");
   check(/u_Opacity/.test(rsrc2) && /src\.a\s*\*\s*u_Opacity/.test(rsrc2),
     "COMPOSITE_BLEND_FRAG 必须用 src.a * u_Opacity（否则 Overlay/ColorBurn 特殊混合丢掉层 alpha）");
   check(/uniform1f\(\s*compBlendUni\.opacity\s*,\s*color4\[3\]\s*\)/.test(cl),

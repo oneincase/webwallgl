@@ -9,6 +9,8 @@ export type SchemaFormOptions = {
   values: Record<string, EffectValue | undefined>;
   label(p: EffectParam): string;
   commit(key: string, value: EffectValue): void;
+  binding?(p: EffectParam): string | null;
+  unbind?(key: string): void;
   disabled?: boolean;
 };
 
@@ -31,6 +33,21 @@ export function schemaForm(o: SchemaFormOptions): HTMLElement {
     const l = document.createElement("label");
     l.textContent = o.label(p);
     if (p.uniform) l.title = p.uniform;
+    const bound = o.binding?.(p);
+    if (bound) {
+      const tag = document.createElement("button");
+      tag.type = "button";
+      tag.className = "ed-fx-bind";
+      tag.dataset.fxBind = bound;
+      tag.textContent = `${bound} ⛓`;
+      tag.title = bound;
+      tag.disabled = !!o.disabled || !o.unbind;
+      tag.onclick = (e) => {
+        e.preventDefault();
+        o.unbind?.(p.key);
+      };
+      l.append(tag);
+    }
     const val = o.values[p.key] ?? fallbackValue(p);
     const box = document.createElement("div");
     box.className = "ed-fx-param";

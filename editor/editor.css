@@ -1266,6 +1266,23 @@ input.ed-al-name {
 .ed-fx-params > label {
   color: var(--wb-fg-mute);
 }
+.ed-fx-bind {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 10px;
+  cursor: pointer;
+  text-align: left;
+}
+.ed-fx-bind:hover {
+  text-decoration: underline;
+}
 
 .ed-fx-param {
   display: flex;

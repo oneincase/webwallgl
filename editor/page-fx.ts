@@ -5,7 +5,7 @@
 import { tr } from "./ui/studio";
 import { getLang } from "../bench/i18n";
 import { et, hasText } from "./i18n";
-import { addEffect, addEffectRef, clearPassCombo, effectById, effectCatalog, effectFileOf, effectFiles, effectNote, effectViews, encodeValue, externalValues, groupEffectsByCategory, inlinePassViews, inspectEffectPasses, mergedCombos, moveEffect, referencedEffects, removeEffect, setEffectParam, setInlineParam, setEffectVisible, setPassCombo, type EffectDef, type EffectParam, type EffectPassSeed, type EffectValue, type EffectView, type InlinePassParams, type InlinePassView, type PassCombos } from "./effects";
+import { addEffect, addEffectRef, clearPassCombo, effectById, effectCatalog, effectFileOf, effectFiles, effectNote, effectParamBinding, effectViews, encodeValue, externalValues, groupEffectsByCategory, inlinePassViews, inspectEffectPasses, mergedCombos, moveEffect, referencedEffects, removeEffect, setEffectParam, setInlineParam, setEffectVisible, setPassCombo, unbindEffectParam, type EffectDef, type EffectParam, type EffectPassSeed, type EffectValue, type EffectView, type InlinePassParams, type InlinePassView, type PassCombos } from "./effects";
 import { applyDocSync, bindsOf, fboNamesOf, isStructEditable, materialCandidates, materialOfPass, parseEffectDoc, passesOf, planBind, planMaterial, planPassAdd, planPassMove, planPassRemove, planTarget, type FxIo, type FxOutcome, type FxPlan } from "./effects-struct";
 import { textOf } from "./core";
 import { layerKindInfo } from "./layer-kinds";
@@ -675,9 +675,46 @@ function effectsGroup(node: LayerNode): HTMLElement {
       const values = v.def ? v.values : externalValues(node.obj, v.index, params);
       const commit = (key: string, next: EffectValue) => {
         const p = params.find((x) => x.key === key)!;
-        objEdit(et("log.fxParam", { name: label, param: fxParamLabel(p) }), node.id, (o) => setEffectParam(o, v.index, key, next, v.def ? undefined : params));
+        const passIdx = p.pass ?? 0;
+        const raw = encodeValue(p, next) as unknown;
+        const wasBound = effectParamBinding(node.obj, v.index, passIdx, key) !== null;
+        const fxEntry = Array.isArray(node.obj.effects) ? (node.obj.effects as Array<{ passes?: unknown[] }>)[v.index] : undefined;
+        const passObj = Array.isArray(fxEntry?.passes) ? (fxEntry.passes[passIdx] as { constantshadervalues?: Record<string, unknown> } | undefined) : undefined;
+        const csv = passObj?.constantshadervalues;
+        const hasConst = !!csv && Object.keys(csv).some((k) => k.toLowerCase() === key.toLowerCase());
+        const canHot = hasConst && !wasBound;
+        host.structEdit(
+          et("log.fxParam", { name: label, param: fxParamLabel(p) }),
+          (d) => {
+            const n = findNode(d.roots, node.id);
+            if (!n) return undefined;
+            if (!setEffectParam(n.obj, v.index, key, next, v.def ? undefined : params)) return undefined;
+            unbindEffectParam(n.obj, v.index, passIdx, key);
+            return n.id;
+          },
+          canHot
+            ? () => {
+                void ed.editor?.setEffectConstants(Number(node.id), v.index, passIdx, { [key]: raw }).catch(() => {});
+              }
+            : undefined,
+          canHot,
+        );
       };
-      item.appendChild(schemaForm({ params, values, label: fxParamLabel, commit, disabled: !editable }));
+      const unbind = (key: string) => {
+        const p = params.find((x) => x.key === key)!;
+        objEdit(et("att.unbind"), node.id, (o) => unbindEffectParam(o, v.index, p.pass ?? 0, key));
+      };
+      item.appendChild(
+        schemaForm({
+          params,
+          values,
+          label: fxParamLabel,
+          commit,
+          binding: (p) => effectParamBinding(node.obj, v.index, p.pass ?? 0, p.key),
+          unbind,
+          disabled: !editable,
+        }),
+      );
       if (!v.def) item.appendChild(note(et("fx.externalTunable")));
     }
     // 署名行：改写 / 移植自他人作品的效果（如 cuiliuti）显示「作者：…」+ 出处说明
@@ -764,7 +801,9 @@ function commitInlineParam(
     (d) => {
       const n = findNode(d.roots, layerId);
       if (!n) return undefined;
-      return setInlineParam(n.obj, view.effect, view.pass, param.key, next, view.params) ? n.id : undefined;
+      if (!setInlineParam(n.obj, view.effect, view.pass, param.key, next, view.params)) return undefined;
+      unbindEffectParam(n.obj, view.effect, view.pass, param.key);
+      return n.id;
     },
     () => {
       // 引擎侧改的通常就是文档里那份常量对象（同一引用），这里再写一次是为了补画一帧，
@@ -1230,6 +1269,8 @@ function inlineFxSection(node: LayerNode, editable: boolean): HTMLElement {
           values: v.values,
           label: fxParamLabel,
           disabled: !editable,
+          binding: (p) => effectParamBinding(node.obj, v.effect, v.pass, p.key),
+          unbind: (k) => objEdit(et("att.unbind"), node.id, (o) => unbindEffectParam(o, v.effect, v.pass, k)),
           commit: (k, next) => {
             const p = v.params.find((x) => x.key === k)!;
             commitInlineParam(node.id, v, p, next);

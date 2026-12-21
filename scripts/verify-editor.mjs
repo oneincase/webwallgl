@@ -1688,6 +1688,20 @@ const uniformNotes = (frag) => {
   check(f.setEffectParam(o, 0, "amount", 0.9) && o.effects[0].passes[0].constantshadervalues.amount === 0.9, "setEffectParam：直接值");
   o.effects[0].passes[0].constantshadervalues.color = { user: "fxcolor", value: "1 1 1" };
   check(f.setEffectParam(o, 0, "color", [0, 1, 0]) && json(o.effects[0].passes[0].constantshadervalues.color) === json({ user: "fxcolor", value: "0 1 0" }), "setEffectParam：{user,value} 包装只改 value，绑定保留");
+  check(f.effectParamBinding(o, 0, 0, "COLOR") === "fxcolor", "effectParamBinding：大小写不敏感读取 user 绑定名");
+  o.effects[0].passes[0].constantshadervalues.amount = { user: "fxamt", script: "return 1;", value: 0.9 };
+  check(
+    f.unbindEffectParam(o, 0, 0, "COLOR") &&
+      o.effects[0].passes[0].constantshadervalues.color === "0 1 0" &&
+      f.effectParamBinding(o, 0, 0, "color") === null,
+    "unbindEffectParam：纯 {user,value} 拆包回快照值并移除绑定",
+  );
+  check(
+    f.unbindEffectParam(o, 0, 0, "amount") &&
+      json(o.effects[0].passes[0].constantshadervalues.amount) === json({ script: "return 1;", value: 0.9 }) &&
+      !f.unbindEffectParam(o, 0, 0, "amount"),
+    "unbindEffectParam：共存在 script 时只删 user 保留脚本；未绑定返回 false",
+  );
   check(!f.setEffectParam(o, 0, "nope", 1) && !f.setEffectParam(o, 9, "amount", 1), "未知参数 / 越界序号拒绝");
   o.effects.push({ file: "effects/waterripple/effect.json", visible: { user: "rip", value: false }, passes: [{ constantshadervalues: { speed: 2 } }] });
   check(!f.setEffectParam(o, 2, "speed", 1), "非本库效果不改参数");
@@ -6669,6 +6683,13 @@ section("FX-INLINE. 作品自带效果参数 editor/effects.ts（M1 A1/A2）");
     check(
       /function commitInlineParam\([\s\S]{0,1400}?void ed\.editor\?\.setEffectConstants\(Number\(layerId\), view\.effect, view\.pass, \{ \[param\.key\]: raw \}\)\.catch\(\(\) => \{\}\);\s*\},\s*true,\s*\);/.test(mainSrcCode),
       "面板接线：内联参数提交 = structEdit(..., hot, true)（对象数组变了也走热路径）+ 引擎 setEffectConstants",
+    );
+    const schemaSrc = fs.readFileSync(path.join(ROOT, "editor/ui/schema-form.ts"), "utf8");
+    check(
+      /unbindEffectParam\(n\.obj,\s*view\.effect,\s*view\.pass,\s*param\.key\)/.test(mainSrcCode) &&
+        /unbindEffectParam\(n\.obj,\s*v\.index,\s*passIdx,\s*key\)/.test(mainSrcCode) &&
+        /\.className\s*=\s*"ed-fx-bind"/.test(schemaSrc),
+      "面板接线：效果 Section 1 / Section 2 提交均热更并解开 {user} 绑定，且 schemaForm 显示绑定标记",
     );
     check(
       /group\.appendChild\(inlineFxSection\(node, editable\)\);/.test(mainSrc) &&
