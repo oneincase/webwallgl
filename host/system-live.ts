@@ -152,6 +152,7 @@ let bridgeBuf = "";
 let bridgeSeq = 0;
 let bridgeRespawns = 0;
 let bridgeShuttingDown = false;
+let serviceEpoch = 0;
 let bridgeSessionReady = false;
 let audioDisabledByFallback = false;
 const pending = new Map<
@@ -588,21 +589,32 @@ async function initBridgeSession(enableAudio: boolean) {
   }
 }
 
-async function startBridgeWithFallback(bin: string): Promise<boolean> {
+async function startBridgeWithFallback(bin: string, epoch: number): Promise<boolean> {
+  if (epoch !== serviceEpoch) return false;
   try {
     spawnBridge(bin, audioDisabledByFallback ? ["--no-audio"] : []);
     await initBridgeSession(!audioDisabledByFallback);
+    if (epoch !== serviceEpoch) {
+      stopBridge("SIGKILL");
+      service.backend = "none";
+      return false;
+    }
     return true;
   } catch (e) {
     const audioTimedOut = !audioDisabledByFallback && e instanceof BridgeCallError && e.code === "timeout";
     stopBridge(audioTimedOut ? "SIGKILL" : "SIGTERM");
     service.backend = "none";
-    if (audioTimedOut) {
+    if (audioTimedOut && epoch === serviceEpoch) {
       audioDisabledByFallback = true;
       audioStatus = "unavailable";
       try {
         spawnBridge(bin, ["--no-audio"]);
         await initBridgeSession(false);
+        if (epoch !== serviceEpoch) {
+          stopBridge("SIGKILL");
+          service.backend = "none";
+          return false;
+        }
         return true;
       } catch {
         stopBridge("SIGKILL");
@@ -677,15 +689,21 @@ export async function startLiveSystemService(): Promise<LiveStartResult> {
   }
   service.started = true;
   bridgeShuttingDown = false;
+  const epoch = serviceEpoch;
 
   startPromise = (async (): Promise<LiveStartResult> => {
     const bin = await resolveBridgeBin();
+    if (epoch !== serviceEpoch) {
+      return { backend: "none", bin: null, reason: "disabled" };
+    }
     if (!bin) {
       service.backend = "none";
-      if (process.platform === "darwin") {
+      if (process.platform === "darwin" && epoch === serviceEpoch) {
         await pollWindow();
-        windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
-        windowTimer.unref?.();
+        if (epoch === serviceEpoch) {
+          windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
+          windowTimer.unref?.();
+        }
       }
       return {
         backend: "none",
@@ -694,12 +712,17 @@ export async function startLiveSystemService(): Promise<LiveStartResult> {
       };
     }
 
-    const ok = await startBridgeWithFallback(bin);
+    const ok = await startBridgeWithFallback(bin, epoch);
+    if (epoch !== serviceEpoch) {
+      return { backend: "none", bin, reason: "disabled" };
+    }
 
     if (process.platform === "darwin") {
       await pollWindow();
-      windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
-      windowTimer.unref?.();
+      if (epoch === serviceEpoch) {
+        windowTimer ??= setInterval(() => void pollWindow(), WINDOW_POLL_MS);
+        windowTimer.unref?.();
+      }
     }
 
     return {
@@ -789,6 +812,7 @@ export async function controlNowPlaying(action: MediaControl): Promise<LiveMedia
 }
 
 export function stopLiveSystemService() {
+  serviceEpoch++;
   stopBridge("SIGKILL");
   if (windowTimer) {
     clearInterval(windowTimer);

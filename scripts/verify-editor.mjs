@@ -467,6 +467,7 @@ async function loadHostModule(srcText) {
             contents: `
               export const onAudioFrame = () => () => {};
               export const startLiveSystemService = async () => ({ backend: "none" });
+              export const stopLiveSystemService = () => {};
               export const getAudioStatus = () => "off";
               export const getCachedArtwork = () => null;
               export const getCachedMedia = () => ({});

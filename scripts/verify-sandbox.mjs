@@ -525,7 +525,7 @@ check(
       `isolated Worker 正常文字脚本返回值传回宿主（res=${JSON.stringify(okTxt.updateResult)}）`,
     );
 
-    // 5b: 三条负向逃逸向量在 isolated Worker 中一律拿不到宿主全局/网络/DOM
+    // 5b: 三条负向逃逸向量及原型链探测在 isolated Worker 中一律拿不到宿主全局/网络/DOM
     delete globalThis.__isoLeakFlag;
     const probeEscape = await isoHost.evaluateIsolatedProbe(
       "text",
@@ -534,17 +534,18 @@ check(
         "  var fnFetch = 'blocked'; try { fnFetch = Function('return typeof fetch')(); } catch (e) { fnFetch = 'err'; }",
         "  var arrHost = 'blocked'; try { arrHost = [].constructor.constructor('return typeof __wp + \":\" + typeof process + \":\" + typeof require')(); } catch (e) { arrHost = 'err'; }",
         "  var indDom = 'blocked'; try { indDom = (0,eval)('typeof document + \":\" + typeof window + \":\" + typeof XMLHttpRequest + \":\" + typeof WebSocket'); } catch (e) { indDom = 'err'; }",
+        "  var protoLeak = 'blocked'; try { protoLeak = Function('var p=Object.getPrototypeOf(globalThis); return typeof Reflect.get(p,\"fetch\",globalThis)+\":\"+typeof Reflect.get(p,\"postMessage\",globalThis)+\":\"+typeof Reflect.get(p,\"self\",globalThis)')(); } catch (e) { protoLeak = 'err'; }",
         "  try { [].constructor.constructor('this.__isoLeakFlag = true')(); } catch (e) {}",
-        "  return fnFetch + '|' + arrHost + '|' + indDom;",
+        "  return fnFetch + '|' + arrHost + '|' + indDom + '|' + protoLeak;",
         "}",
       ].join("\n"),
       {},
       { updateArg: "" },
     );
     check(
-      probeEscape.updateResult === "undefined|undefined:undefined:undefined|undefined:undefined:undefined:undefined" &&
+      probeEscape.updateResult === "undefined|undefined:undefined:undefined|undefined:undefined:undefined:undefined|undefined:undefined:undefined" &&
         globalThis.__isoLeakFlag === undefined,
-      `isolated Worker 负向逃逸（Function / [].constructor.constructor / (0,eval)）均拿不到宿主/网络/DOM（实得 ${JSON.stringify(probeEscape.updateResult)}）`,
+      `isolated Worker 负向逃逸与原型链访问均拿不到宿主/网络/DOM（实得 ${JSON.stringify(probeEscape.updateResult)}）`,
     );
     delete globalThis.__isoLeakFlag;
 
@@ -772,7 +773,7 @@ if (process.argv.includes("--headless")) {
         box.id = "m2-stage";
         box.style.cssText = "position:fixed;left:0;top:0;width:320px;height:240px;z-index:99;background:#000;";
         document.body.appendChild(box);
-        window.__m2Run = async (modeOpt) => {
+        window.__m2Run = async (modeOpt, scriptCode = "export function update(){ return 0.25; }") => {
           const { mount } = await import('/renderer/src/api/index.ts');
           if (window.__m2Inst) { await window.__m2Inst.destroy({ releasePkgCache: true }); window.__m2Inst = null; }
           const scene = {
@@ -785,7 +786,7 @@ if (process.argv.includes("--headless")) {
               size: "320 240",
               scale: "1 1 1",
               angles: "0 0 0",
-              alpha: { value: 1.0, script: "export function update(){ return 0.25; }" },
+              alpha: { value: 1.0, script: scriptCode },
             }],
           };
           const files = {
@@ -796,7 +797,7 @@ if (process.argv.includes("--headless")) {
             "materials/box.png": bin,
           };
           const source = {
-            key: "m2-" + String(modeOpt ?? "default"),
+            key: "m2-" + String(modeOpt ?? "default") + "-" + Math.random().toString(36).slice(2, 7),
             async project() { return JSON.parse(new TextDecoder().decode(files["project.json"])); },
             async scenePkg() { return new Uint8Array(0); },
             async sceneDir() {
@@ -815,6 +816,7 @@ if (process.argv.includes("--headless")) {
             source,
             fit: "fill",
             fps: 30,
+            maxScriptErrors: 1,
             ...(modeOpt !== undefined ? { scriptTrust: modeOpt } : {}),
             onDiagnostic: (m, l) => diags.push(l + ":" + m),
             onError: (e) => errs.push(String(e)),
@@ -828,10 +830,11 @@ if (process.argv.includes("--headless")) {
       { returnByValue: true },
     );
 
-    const runGpuMode = async (modeOpt) => {
+    const runGpuMode = async (modeOpt, scriptCode) => {
+      const arg2 = scriptCode === undefined ? "" : ", " + JSON.stringify(scriptCode);
       const meta = JSON.parse(
         await session.evaluate(
-          `(async () => JSON.stringify(await window.__m2Run(${modeOpt === undefined ? "undefined" : JSON.stringify(modeOpt)})))()`,
+          `(async () => JSON.stringify(await window.__m2Run(${modeOpt === undefined ? "undefined" : JSON.stringify(modeOpt)}${arg2})))()`,
           { awaitPromise: true },
         ),
       );
@@ -841,13 +844,16 @@ if (process.argv.includes("--headless")) {
     const offRes = await runGpuMode(undefined);
     const isoRes = await runGpuMode("isolated");
     const trRes = await runGpuMode("trusted");
+    const isoBrokenRes = await runGpuMode("isolated", "export function init(){ thisScene.getLayer('missing').visible = false; } export function update(v){ return v; }");
+    const trBrokenRes = await runGpuMode("trusted", "export function init(){ throw new Error('broken-init'); } export function update(v){ return v; }");
 
     const escapeScriptText = [
       "export function update() {",
       '  var a = Function("return typeof fetch + \':\' + typeof XMLHttpRequest + \':\' + typeof WebSocket")();',
       '  var b = [].constructor.constructor("return typeof __wp + \':\' + typeof localStorage + \':\' + typeof window")();',
       '  var c = (0, eval)("typeof document + \':\' + typeof indexedDB + \':\' + typeof BroadcastChannel");',
-      '  return a + "|" + b + "|" + c;',
+      '  var d = Function("var p=Object.getPrototypeOf(globalThis); return typeof Reflect.get(p,\'fetch\',globalThis)+\':\'+typeof Reflect.get(p,\'postMessage\',globalThis)+\':\'+typeof Reflect.get(p,\'navigator\',globalThis)+\':\'+typeof Reflect.get(p,\'self\',globalThis)")();',
+      '  return a + "|" + b + "|" + c + "|" + d;',
       "}",
     ].join("\n");
     const escapeProbe = JSON.parse(
@@ -869,8 +875,20 @@ if (process.argv.includes("--headless")) {
     check(isoRes.info?.scriptTrust === "isolated" && isoRes.stats?.mode === "isolated" && (isoRes.px?.[0] ?? 999) > 30 && (isoRes.px?.[0] ?? 999) < 110, `实机 isolated Worker 模式脚本 alpha=0.25 渲染生效（R=${isoRes.px?.[0]}）`);
     check(trRes.info?.scriptTrust === "trusted" && trRes.stats?.mode === "trusted" && (trRes.px?.[0] ?? 999) > 30 && (trRes.px?.[0] ?? 999) < 110, `实机 trusted 模式脚本 alpha=0.25 渲染生效（R=${trRes.px?.[0]}）`);
     check(
-      escapeProbe.updateResult === "undefined:undefined:undefined|undefined:undefined:undefined|undefined:undefined:undefined",
-      `实机 Edge isolated Worker 三条逃逸向量全部不可达宿主与网络（实得 ${JSON.stringify(escapeProbe)}）`,
+      isoBrokenRes.errs.length === 0 &&
+        (isoBrokenRes.px?.[0] ?? 0) > 200 &&
+        isoBrokenRes.diags.some((d) => d.startsWith("warn:")),
+      `实机 isolated 模式脚本 init 报错不阻断挂载且不触发致命 onError（errs=${JSON.stringify(isoBrokenRes.errs)}, R=${isoBrokenRes.px?.[0]}）`,
+    );
+    check(
+      trBrokenRes.errs.length === 0 &&
+        (trBrokenRes.px?.[0] ?? 0) > 200 &&
+        trBrokenRes.diags.some((d) => d.startsWith("warn:")),
+      `实机 trusted 模式脚本 init 达熔断上限不阻断挂载且不触发致命 onError（errs=${JSON.stringify(trBrokenRes.errs)}, R=${trBrokenRes.px?.[0]}）`,
+    );
+    check(
+      escapeProbe.updateResult === "undefined:undefined:undefined|undefined:undefined:undefined|undefined:undefined:undefined|undefined:undefined:undefined:undefined",
+      `实机 Edge isolated Worker 四组逃逸与原型链向量全部不可达宿主与网络（实得 ${JSON.stringify(escapeProbe)}）`,
     );
     const workerProtoProbe = JSON.parse(
       await session.evaluate(

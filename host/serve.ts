@@ -10,6 +10,7 @@ import { createReadStream, promises as fs } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { createHostMiddleware, type FolderPicker } from "./wallpaper-host";
+import { stopLiveSystemService } from "./system-live";
 
 export const DEFAULT_PORT = 1431;
 
@@ -179,6 +180,12 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     server,
     port,
     origin: `http://${shownHost}:${port}`,
-    close: () => new Promise((ok) => server.close(() => ok())),
+    close: () =>
+      new Promise((ok) => {
+        server.close(() => {
+          stopLiveSystemService();
+          ok();
+        });
+      }),
   };
 }

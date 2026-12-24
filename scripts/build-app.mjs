@@ -32,8 +32,9 @@ if (!existsSync(join(dist, "editor", "index.html"))) {
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, "site"), { recursive: true });
 
+const LIB_DIRS = new Set(["lib", "lib-core", "lib-editor"]);
 for (const entry of readdirSync(dist)) {
-  if (entry === "lib") continue;
+  if (LIB_DIRS.has(entry)) continue;
   cpSync(join(dist, entry), join(out, "site", entry), { recursive: true });
 }
 

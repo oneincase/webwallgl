@@ -71,11 +71,12 @@ check(RECOVER_MAX === 3 && RECOVER_WINDOW_MS === 60_000, "默认限频常数：6
     /autoRecover\?: boolean/.test(fs.readFileSync(path.join(ROOT, "renderer/src/api/types.ts"), "utf8")) &&
       /recoverFromContextLoss/.test(mountSrc) &&
       /allowRecover\(recoverStamps/.test(mountSrc) &&
+      /if \(recoveringSeq !== null\) \{[\s\S]{0,240}?cancelRecoveryWait\?\.\(\);\s*\}/.test(mountSrc) &&
       /savedQuality/.test(mountSrc) &&
       /savedProps/.test(mountSrc) &&
       /savedPaused/.test(mountSrc) &&
       /savedVolume/.test(mountSrc),
-    "api/mount 实现带限频、重入互斥锁及状态快照还原的 recoverFromContextLoss",
+    "api/mount 实现带限频、重入互斥锁、非上下文失败解锁及状态快照还原的 recoverFromContextLoss",
   );
   check(/autoRecover:\s*false/.test(edMainSrc), "编辑器宿主显式关闭库自愈 autoRecover:false（沿用文档级恢复）");
 }

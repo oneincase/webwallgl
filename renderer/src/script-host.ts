@@ -360,23 +360,48 @@ ${ipcSetup}
 
 // Lock down host-escape, network, DOM, and IPC primitives BEFORE compiling any untrusted SceneScript.
 const BLOCKED_GLOBALS = [
-  "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts",
+  "self", "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts",
   "navigator", "location", "indexedDB", "caches", "BroadcastChannel",
   "SharedWorker", "Worker", "localStorage", "sessionStorage",
   "window", "document", "parent", "top", "frames", "opener", "origin",
   "postMessage", "close", "process", "require", "module", "exports",
   "__dirname", "__filename", "global", "Buffer", "Deno", "Bun", "__wp",
-  "alert", "confirm", "prompt", "open"
+  "alert", "confirm", "prompt", "open",
+  "WebAssembly", "RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel",
+  "FontFace", "FontFaceSet", "Image", "Audio", "OffscreenCanvas", "createImageBitmap",
+  "FileReader", "FileReaderSync", "Blob", "URL", "URLSearchParams",
+  "Request", "Response", "Headers", "AbortController", "ServiceWorker",
+  "NavigationPreloadManager", "performance", "crypto", "SubtleCrypto",
+  "Atomics", "SharedArrayBuffer", "MessageChannel", "MessagePort",
+  "Notification", "Permissions", "StorageManager", "IDBFactory", "CacheStorage",
+  "EventTarget", "WorkerGlobalScope", "DedicatedWorkerGlobalScope", "Window"
 ];
-for (const name of BLOCKED_GLOBALS) {
-  try {
-    Object.defineProperty(globalThis, name, {
-      value: undefined,
-      writable: false,
-      configurable: false,
-    });
-  } catch {
-    try { globalThis[name] = undefined; } catch {}
+const lockTarget = (obj) => {
+  for (const name of BLOCKED_GLOBALS) {
+    try {
+      Object.defineProperty(obj, name, {
+        value: undefined,
+        writable: false,
+        configurable: false,
+      });
+    } catch {
+      try { obj[name] = undefined; } catch {}
+    }
+  }
+};
+lockTarget(globalThis);
+for (let proto = Object.getPrototypeOf(globalThis); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+  for (const name of BLOCKED_GLOBALS) {
+    if (!Object.prototype.hasOwnProperty.call(proto, name)) continue;
+    try {
+      Object.defineProperty(proto, name, {
+        value: undefined,
+        writable: false,
+        configurable: false,
+      });
+    } catch {
+      try { delete proto[name]; } catch {}
+    }
   }
 }
 
@@ -962,7 +987,9 @@ async function createIsolatedTransport(
       iframe.setAttribute("sandbox", "allow-scripts");
       iframe.style.display = "none";
       const boot = buildWorkerBootstrapSource("iframe");
-      iframe.srcdoc = `<!doctype html><html><body><script>${boot.replace(/<\/script>/gi, "<\\/script>")}</script></body></html>`;
+      iframe.srcdoc =
+        '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\';"></head>' +
+        `<body><script>${boot.replace(/<\/script>/gi, "<\\/script>")}</script></body></html>`;
       document.body.appendChild(iframe);
       let onMessage: ((ev: MessageEvent) => void) | null = null;
       return wrapStandardMessageEndpoint(
@@ -1088,7 +1115,21 @@ function wrapStandardMessageEndpoint(
 
   const call = async (msg: Record<string, unknown>, slotId: number, timeoutMs: number, phase: string) => {
     if (terminated) throw new Error("ScriptHost already terminated");
-    await ready;
+    const bootTimeoutMs = Math.max(timeoutMs, 2000);
+    let bootTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        ready,
+        new Promise<never>((_, reject) => {
+          bootTimer = setTimeout(
+            () => reject(new ScriptTimeoutError(`slot#${slotId}.ready`, bootTimeoutMs)),
+            bootTimeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (bootTimer !== undefined) clearTimeout(bootTimer);
+    }
     if (terminated) throw new Error("ScriptHost terminated before call");
     const callId = nextCallId++;
     return new Promise<any>((resolve, reject) => {
@@ -1201,6 +1242,7 @@ export function createScriptHost(opts: ScriptHostOptions = {}): ScriptHost {
           const err = e instanceof Error ? e : new Error(String(e));
           slotOnError?.(err, phase);
           onError?.(err, phase);
+          if (!slotOnError) onDiag?.(err.message, "warn");
           if (wrappedErrs >= maxErrors && !tripped) {
             raw.disabled = true;
             tripped = true;

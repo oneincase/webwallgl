@@ -526,10 +526,7 @@ export async function mountAssetsStage(params: {
     maxErrors: cfg.maxScriptErrors,
     wtext,
     onDiagnostic: (msg, level) =>
-      reportDiag(rt, cfg, msg, level === "error" ? "error" : level === "warn" ? "warn" : "info"),
-    onError: (err) => {
-      rt.onError?.(err);
-    },
+      reportDiag(rt, cfg, msg, level === "info" ? "info" : "warn"),
   });
   cleanup.push(() => scriptHost.dispose());
   reportDiag(rt, cfg, `script trust: ${trustMode}`, "info");

@@ -353,6 +353,11 @@ export function createScene(
           );
         }
       }
+      if (recoveringSeq !== null) {
+        // Remount during recovery failed with a non-ContextLostError (e.g. WEBGL2_UNAVAILABLE or asset fetch error):
+        // clear the 15s recovery wait immediately so it does not emit a duplicate timeout error.
+        cancelRecoveryWait?.();
+      }
       try {
         o.onError?.(err);
       } catch {

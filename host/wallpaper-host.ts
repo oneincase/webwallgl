@@ -78,6 +78,7 @@ import {
   readFrontWindow,
   readNowPlaying,
   startLiveSystemService,
+  stopLiveSystemService,
   type MediaControl,
 } from "./system-live";
 
@@ -1555,6 +1556,7 @@ export function wallpaperHost(): Plugin {
   const use = (server: ViteDevServer | PreviewServer) => {
     handler ??= createHostMiddleware({ logger: server.config.logger });
     server.middlewares.use(handler);
+    server.httpServer?.once("close", () => stopLiveSystemService());
   };
   return {
     name: "we-scene-renderer:wallpaper-host",
