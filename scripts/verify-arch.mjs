@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
-import { readSceneSources } from "./lib/verify-kit.mjs";
+import { readSceneSources, readText } from "./lib/verify-kit.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, "..");
@@ -44,7 +44,7 @@ const listFiles = (dir, ext) => {
 // ---------- 1 & 2. import 边界与显式 .js ----------
 const jsFiles = listFiles(VENDOR, ".js");
 for (const f of jsFiles) {
-  const src = fs.readFileSync(f, "utf8");
+  const src = readText(f);
   const rel = path.relative(VENDOR, f);
   const re = /(?:^|[^\w$])import\s+(?:[^'"]+?\s+from\s+)?['"]([^'"]+)['"]|export\s+[^'"]*?\sfrom\s+['"]([^'"]+)['"]/g;
   let m;
@@ -65,7 +65,7 @@ for (const f of jsFiles) {
 
 // host/ 不得 import 引擎与 renderer/src（bench 允许：测试台是引擎的只读消费方）—— .ts 与 .mjs 同查
 for (const f of listFiles(path.join(ROOT, "host"), ".ts").concat(listFiles(path.join(ROOT, "host"), ".mjs"))) {
-  const src = fs.readFileSync(f, "utf8");
+  const src = readText(f);
   const bad = /from\s+['"][^'"]*renderer\/(vendor|src)/.exec(src);
   check(!bad, `host/${path.basename(f)}：宿主模拟不得 import 引擎或渲染器源码`);
 }
@@ -74,7 +74,7 @@ for (const f of listFiles(path.join(ROOT, "host"), ".ts").concat(listFiles(path.
 const SHARED_DIR = path.join(ROOT, "shared");
 if (fs.existsSync(SHARED_DIR)) {
   for (const f of listFiles(SHARED_DIR, ".ts")) {
-    const src = fs.readFileSync(f, "utf8");
+    const src = readText(f);
     const bad = /from\s+['"][^'"]*(renderer|bench|editor)\//.exec(src);
     check(!bad, `${path.relative(ROOT, f)}：工作台外壳不得 import renderer / bench / editor`);
   }
@@ -87,7 +87,7 @@ if (fs.existsSync(EDITOR_DIR)) {
   const PROBES = /\b(__wp|__wpStats|__sceneLayers|__textWidgets|__objScripts)\b/;
   for (const f of listFiles(EDITOR_DIR, ".ts")) {
     const rel = path.relative(ROOT, f);
-    const src = fs.readFileSync(f, "utf8");
+    const src = readText(f);
     const importRe = /from\s+['"]([^'"]*renderer\/[^'"]*)['"]/g;
     let m;
     while ((m = importRe.exec(src))) {
@@ -105,14 +105,14 @@ if (fs.existsSync(EDITOR_DIR)) {
   const relTo = (from, spec) => path.relative(ROOT, path.resolve(path.dirname(from), spec)).split(path.sep).join("/");
   // 内核零依赖：editor/core 只准 import 自己
   for (const f of listFiles(path.join(EDITOR_DIR, "core"), ".ts")) {
-    for (const { spec } of specsOf(fs.readFileSync(f, "utf8"))) {
+    for (const { spec } of specsOf(readText(f))) {
       check(spec.startsWith("./"), `${path.relative(ROOT, f)}：插件内核不得 import 内核外模块 —— "${spec}"`);
     }
   }
   // 插件 / 服务 / SDK / UI 部件不得反向依赖页面装配（main.ts）
   for (const sub of ["plugins", "services", "sdk", "ui"]) {
     for (const f of listFiles(path.join(EDITOR_DIR, sub), ".ts")) {
-      for (const { spec } of specsOf(fs.readFileSync(f, "utf8"))) {
+      for (const { spec } of specsOf(readText(f))) {
         if (!spec.startsWith(".")) continue;
         check(!/^editor\/main(\.ts)?$/.test(relTo(f, spec)), `${path.relative(ROOT, f)}：插件层不得 import editor/main.ts —— "${spec}"`);
       }
@@ -120,7 +120,7 @@ if (fs.existsSync(EDITOR_DIR)) {
   }
   // SDK 只转出类型（运行时只有恒等函数），外部插件打包时才不会把编辑器真源带进去
   for (const f of listFiles(path.join(EDITOR_DIR, "sdk"), ".ts")) {
-    for (const { spec, typeOnly } of specsOf(fs.readFileSync(f, "utf8"))) {
+    for (const { spec, typeOnly } of specsOf(readText(f))) {
       check(typeOnly, `${path.relative(ROOT, f)}：SDK 只准 import type / export type —— "${spec}"`);
     }
   }
@@ -130,7 +130,7 @@ if (fs.existsSync(EDITOR_DIR)) {
 const EXAMPLES_DIR = path.join(ROOT, "examples/plugins");
 if (fs.existsSync(EXAMPLES_DIR)) {
   for (const f of listFiles(EXAMPLES_DIR, ".ts")) {
-    const src = fs.readFileSync(f, "utf8");
+    const src = readText(f);
     for (const m of src.matchAll(/(?:^|\n)\s*(?:import|export)\s+[^'"]*?from\s+['"]([^'"]+)['"]/g)) {
       const rel = path.relative(ROOT, path.resolve(path.dirname(f), m[1])).split(path.sep).join("/");
       const ok = !m[1].startsWith(".") ? false : rel.startsWith("examples/") || /^editor\/sdk(\/index(\.ts)?)?$/.test(rel);
@@ -153,7 +153,7 @@ for (const f of jsFiles) {
 const entryHtml = path.join(ROOT, "renderer/index.html");
 check(fs.existsSync(entryHtml), "契约面：renderer/index.html 必须存在（主项目 rollup 入口）");
 if (fs.existsSync(entryHtml)) {
-  const html = fs.readFileSync(entryHtml, "utf8");
+  const html = readText(entryHtml);
   check(html.includes("/renderer/src/main.ts"), "契约面：renderer/index.html 必须引用 /renderer/src/main.ts");
 }
 
@@ -293,7 +293,7 @@ function scanWpMembers(block, lineBase) {
   return out;
 }
 
-const mainTs = fs.readFileSync(path.join(ROOT, "renderer/src/main.ts"), "utf8");
+const mainTs = readText(path.join(ROOT, "renderer/src/main.ts"));
 // window.__wp = { setWallpaper(cfg) {...}, ... } —— 取赋值开始到配对右花括号之间的块，
 // 用 scanWpMembers 按花括号深度收集**直接成员**（缩进无关；方法简写与属性语法都算成员）。
 const wpStart = mainTs.indexOf("window.__wp = {");
@@ -384,8 +384,8 @@ check(
 // 1.3.6 之前 createMediaSource / mediaColor / mediaSource / sniffMediaType
 // 四个运行时导出全都漏在 entry.d.ts 外，实测就是 TS2305。
 {
-  const indexTs = fs.readFileSync(path.join(ROOT, "renderer/src/api/index.ts"), "utf8");
-  const entryDts = fs.readFileSync(path.join(ROOT, "renderer/src/api/entry.d.ts"), "utf8");
+  const indexTs = readText(path.join(ROOT, "renderer/src/api/index.ts"));
+  const entryDts = readText(path.join(ROOT, "renderer/src/api/entry.d.ts"));
   // 值导出：`export { a, b } from "./x"`（跳过 `export type { ... }`）
   const runtime = new Set();
   const reExportRe = /export\s+\{([^}]*)\}\s+from/g;
@@ -426,7 +426,7 @@ check(
 // 2026-09-03 库化改造：这段逻辑从 scene-mount 搬到 api/source.ts 的 httpSource
 // （docs/LIBRARY-PLAN.md §7.4），守卫随逻辑搬家，判据本身不改弱。
 {
-  const source = fs.readFileSync(path.join(ROOT, "renderer/src/api/source.ts"), "utf8");
+  const source = readText(path.join(ROOT, "renderer/src/api/source.ts"));
   const rootIdx = source.indexOf('"scene.pkg"');
   const nestedIdx = source.indexOf('"scenes/scene.pkg"');
   check(rootIdx >= 0 && nestedIdx > rootIdx, "httpSource 必须先拉根目录 scene.pkg，再试 scenes/scene.pkg");
@@ -456,7 +456,7 @@ check(
 // `pkg.getEntry(parsedPkg, …)` 都会让那张贴图/模型在松散形态下静默缺席
 // （包形态毫发无损，所以只有拿松散条目 A/B 才看得出）。数值面见 verify-loose。
 {
-  const mount = fs.readFileSync(path.join(ROOT, "renderer/src/scene/assets.ts"), "utf8");
+  const mount = readText(path.join(ROOT, "renderer/src/scene/assets.ts"));
   const direct = [...mount.matchAll(/pkg\.getEntry\(parsedPkg/g)].length;
   check(direct <= 2, `scene/assets.ts 只剩 readAsset 与 assetExists 两处直接 getEntry（实得 ${direct} 处）`);
   check(
@@ -464,7 +464,7 @@ check(
     "readAsset 必须按形态分流（松散=按名 HTTP、包=零拷贝视图）",
   );
   check(/sceneEntry = await sceneDir\.read\(sceneDir\.entry/.test(mount), "松散形态必须直接用 file 声明的入口，不再猜候选表");
-  const types = fs.readFileSync(path.join(ROOT, "renderer/src/api/types.ts"), "utf8");
+  const types = readText(path.join(ROOT, "renderer/src/api/types.ts"));
   check(/export type SceneDirAssets/.test(types) && /sceneDir\?\(signal\?: AbortSignal\)/.test(types), "Source 契约必须暴露可选 sceneDir（可选=不破坏既有宿主实现）");
 }
 
@@ -472,9 +472,9 @@ check(
 // store 若只在挂载时量一次，窗口改比例后相机仍按旧宽高比算，CSS 再把旧
 // framebuffer 拉伸 → 看起来像没适配。渲染循环必须每帧 syncCanvasSize。
 {
-  const shell = fs.readFileSync(path.join(ROOT, "renderer/src/shell.ts"), "utf8");
-  const loopSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene/loop.ts"), "utf8");
-  const media = fs.readFileSync(path.join(ROOT, "renderer/src/media.ts"), "utf8");
+  const shell = readText(path.join(ROOT, "renderer/src/shell.ts"));
+  const loopSrc = readText(path.join(ROOT, "renderer/src/scene/loop.ts"));
+  const media = readText(path.join(ROOT, "renderer/src/media.ts"));
   check(/export function syncCanvasSize/.test(shell), "shell.ts 必须导出 syncCanvasSize（画布 backing store 对齐窗口）");
   // 2026-09-03 库化第 2 步：state 单例 → Runtime 实例（rt 首参），守卫模式随之更新
   check(
@@ -495,9 +495,9 @@ check(
 // 可用上下文。整页渲染器 clear() 时 wrap.innerHTML="" 删掉画布所以不踩；
 // 库形态没有 wrap，画布被留下复用 —— 于是「切清晰度后壁纸黑屏且零报错」。
 {
-  const apiMount = fs.readFileSync(path.join(ROOT, "renderer/src/api/mount.ts"), "utf8");
-  const sceneAssets = fs.readFileSync(path.join(ROOT, "renderer/src/scene/assets.ts"), "utf8");
-  const media = fs.readFileSync(path.join(ROOT, "renderer/src/media.ts"), "utf8");
+  const apiMount = readText(path.join(ROOT, "renderer/src/api/mount.ts"));
+  const sceneAssets = readText(path.join(ROOT, "renderer/src/scene/assets.ts"));
+  const media = readText(path.join(ROOT, "renderer/src/media.ts"));
   // [2026-10 契约变更] 这条规则从「调用方传 reuse=false」升级为「**函数内部建过就换**」：
   // loseContext 异步生效，任何调用方都可能拿着死画布来（不只是 remountCurrent），
   // 把判断收进 ensureSceneCanvas 才是唯一可靠的位置。守卫跟着契约搬家（不变量 6）。
@@ -558,9 +558,9 @@ check(
 // 重置解码管线，实测 3840×2160@60fps 素材最坏帧间隔 84ms；双元素降到 33ms，
 // 而进程 RSS 峰值只从 128MB 升到 130MB —— 备用元素平时不赋 src）。
 {
-  const media = fs.readFileSync(path.join(ROOT, "renderer/src/media.ts"), "utf8");
-  const apiMount = fs.readFileSync(path.join(ROOT, "renderer/src/api/mount.ts"), "utf8");
-  const rendererJs = fs.readFileSync(path.join(VENDOR, "render/renderer.js"), "utf8");
+  const media = readText(path.join(ROOT, "renderer/src/media.ts"));
+  const apiMount = readText(path.join(ROOT, "renderer/src/api/mount.ts"));
+  const rendererJs = readText(path.join(VENDOR, "render/renderer.js"));
 
   // mountMedia 必须在读取 canvas / 建 GL 上下文之前就把 video 分流走
   const mm = (media.match(/export function mountMedia[\s\S]*?\n}/) || [""])[0];
@@ -637,7 +637,7 @@ check(
 // Vite async middleware 在 Promise resolve 时若 body 还在传，html-fallback
 // 会掐掉大 scene.pkg。必须等可读流结束，禁止 createReadStream().pipe(res) 立刻返回。
 {
-  const host = fs.readFileSync(path.join(ROOT, "host/wallpaper-host.ts"), "utf8");
+  const host = readText(path.join(ROOT, "host/wallpaper-host.ts"));
   check(/function pipeFile/.test(host), "wallpaper-host 必须以 pipeFile 等流结束后再结束 middleware");
   check(
     !/createReadStream\([^)]*\)\.pipe\(\s*res\s*\)/.test(host),
@@ -649,7 +649,7 @@ check(
 // 2887099508 一加载就 video play fail AbortError、点耳朵没声音，就是这两处 stub。
 {
   const mount = readSceneSources({ includeEditorControls: false });
-  const textSrc = fs.readFileSync(path.join(VENDOR, "render/text.js"), "utf8");
+  const textSrc = readText(path.join(VENDOR, "render/text.js"));
   check(
     /soundprops\?\.startsilent/.test(mount),
     "scene-mount 声音层必须按 startsilent 决定是否自动 play",
@@ -666,10 +666,10 @@ check(
 
 // pause/resume/改自定义配置不得整包重挂；大 pkg 不得每入口再拷一份。
 {
-  const main = fs.readFileSync(path.join(ROOT, "renderer/src/main.ts"), "utf8");
+  const main = readText(path.join(ROOT, "renderer/src/main.ts"));
   const mount = readSceneSources({ includeEditorControls: false });
-  const container = fs.readFileSync(path.join(VENDOR, "pkg/container.js"), "utf8");
-  const host = fs.readFileSync(path.join(ROOT, "host/wallpaper-host.ts"), "utf8");
+  const container = readText(path.join(VENDOR, "pkg/container.js"));
+  const host = readText(path.join(ROOT, "host/wallpaper-host.ts"));
   const resume = (main.match(/  resume\(\) \{[\s\S]*?\n  \w+\(/) || [""])[0];
   check(
     resume.length > 0 && !/mount(Wallpaper)?\(\s*rt,?\s*rt\.cfg\s*\)/.test(resume),
@@ -705,8 +705,8 @@ check(
 // entry.d.ts 相同 —— 导出清单机器比对 + 类型本体只能来自 ./types，外加一条分层
 // 断言：公共包只准依赖引擎与 ./types，触碰装配层即分层倒置（底座反依赖编排）。
 {
-  const coreTs = fs.readFileSync(path.join(ROOT, "renderer/src/api/core.ts"), "utf8");
-  const coreDts = fs.readFileSync(path.join(ROOT, "renderer/src/api/core.d.ts"), "utf8");
+  const coreTs = readText(path.join(ROOT, "renderer/src/api/core.ts"));
+  const coreDts = readText(path.join(ROOT, "renderer/src/api/core.d.ts"));
   const runtime = new Set();
   const reExportRe = /export\s+\{([^}]*)\}\s+from/g;
   let m;
@@ -737,12 +737,12 @@ check(
       `api/core.ts 不得 import 引擎与 ./types 之外的模块 —— "${spec}"（公共包反依赖装配层 = 分层倒置）`,
     );
   }
-  const editorTs = fs.readFileSync(path.join(ROOT, "renderer/src/api/editor.ts"), "utf8");
+  const editorTs = readText(path.join(ROOT, "renderer/src/api/editor.ts"));
   check(
     /export\s+\*\s+from\s+["']\.\/index["']/.test(editorTs),
     "api/editor.ts 必须 export * from ./index（编辑器包 = 播放包超集，见 EDITOR-PLAN §0.5）",
   );
-  const editorDts = fs.readFileSync(path.join(ROOT, "renderer/src/api/editor.d.ts"), "utf8");
+  const editorDts = readText(path.join(ROOT, "renderer/src/api/editor.d.ts"));
   check(
     /export\s+\*\s+from\s+["']\.\/webwallgl["']/.test(editorDts),
     "api/editor.d.ts 必须 re-export 播放包类型（./webwallgl），编辑器包与播放包类型不许分叉",
@@ -809,12 +809,12 @@ check(
     scan.SCENE_PKG_PATHS.includes("gifscene.pkg"),
     "SCENE_PKG_PATHS 必须含 gifscene.pkg（WE 的 GIF 导入模板场景，渲染器 PKG_PATHS 也认）",
   );
-  const hostScanSrc = fs.readFileSync(path.join(ROOT, "host/wallpaper-host.ts"), "utf8");
+  const hostScanSrc = readText(path.join(ROOT, "host/wallpaper-host.ts"));
   check(
     /we-library-scan/.test(hostScanSrc) && /classifyWallpaper/.test(hostScanSrc),
     "wallpaper-host 扫库必须用共用分类模块（别在端点里另写一份判据）",
   );
-  const benchScanSrc = fs.readFileSync(path.join(ROOT, "scripts/perf-bench.mjs"), "utf8");
+  const benchScanSrc = readText(path.join(ROOT, "scripts/perf-bench.mjs"));
   check(
     /we-library-scan/.test(benchScanSrc) && /classifyWallpaper/.test(benchScanSrc),
     "perf-bench 扫库必须用共用分类模块（否则与测试台 / 原生三份判据发散）",
@@ -842,20 +842,20 @@ check(
       continue;
     }
     for (const name of need) check(typeof mod[name] === "function", `M12 ${rel} 必须导出 ${name}`);
-    const src = fs.readFileSync(abs, "utf8");
+    const src = readText(abs);
     check(
       !/from\s+"[^"]*we-scene/.test(src) && !/\b(window|document)\s*\./.test(src),
       `M12 ${rel} 必须是纯模块（不得 import 引擎 vendor、不得碰 window/document）`,
     );
   }
   // overlay-gl 允许用 WebGL 类型，但**不得在模块顶层**求值 DOM / 建上下文
-  const glSrc = fs.readFileSync(path.join(ROOT, "renderer/src/editor/overlay-gl.ts"), "utf8");
+  const glSrc = readText(path.join(ROOT, "renderer/src/editor/overlay-gl.ts"));
   check(
     !/^\s*(?:const|let|var)\s+\w+\s*=\s*(?:window|document)\b/m.test(glSrc),
     "M12 overlay-gl.ts 不得在顶层求值 window/document（GL 上下文只能由 createOverlayPass 收进来）",
   );
   // 公开面：四个新类型 + 九个新成员必须出现在编辑器包出口
-  const editorApi = fs.readFileSync(path.join(ROOT, "renderer/src/api/editor.ts"), "utf8");
+  const editorApi = readText(path.join(ROOT, "renderer/src/api/editor.ts"));
   for (const t of ["EditorOverlayMode", "EditorOverlayStats", "EditorLayerAddSpec", "EditorHotAddCheck"]) {
     check(editorApi.includes(t), `M12 新类型 ${t} 必须从 renderer/src/api/editor.ts 出口导出（页面不许 import 深层实现）`);
   }
@@ -870,9 +870,9 @@ check(
     "renderer/src/scene/scripts.ts",
     "renderer/src/scene/loop.ts",
   ];
-  const editorControlsSrc = fs.readFileSync(path.join(ROOT, "renderer/src/scene/editor-controls.ts"), "utf8");
+  const editorControlsSrc = readText(path.join(ROOT, "renderer/src/scene/editor-controls.ts"));
   for (const rel of baseSceneFiles) {
-    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    const src = readText(path.join(ROOT, rel));
     const badImport =
       /from\s+["'][^"']*\/editor\//.test(src) ||
       /from\s+["'][^"']*editor-controls["']/.test(src) ||
@@ -912,7 +912,7 @@ check(
         "removeCameraPathClip",
       ];
       for (const name of need) check(typeof mod[name] === "function", `M12/B7 ${rel} 必须导出 ${name}`);
-      const src = fs.readFileSync(abs, "utf8");
+      const src = readText(abs);
       check(!/\b(window|document)\s*\./.test(src), `M12/B7 ${rel} 不得碰 window/document（离线判据与引擎侧都要能直接跑）`);
       check(
         /from\s+"\.\.\/\.\.\/vendor\/we-scene\/render\/camera-path\.js"/.test(src),
@@ -936,7 +936,7 @@ check(
       const p = path.join(dir, e.name);
       if (e.isDirectory()) scanGlsl(p);
       else if (e.name.endsWith(".ts") && !e.name.endsWith(".d.ts")) {
-        const s = fs.readFileSync(p, "utf8");
+        const s = readText(p);
         // 内联 GLSL 判据：模板串里同时有 uniform 声明与 GLSL 主输出/引擎内建
         for (const m of s.matchAll(/`([^`]*\buniform\s+\w+\s+\w+[^`]*)`/g)) {
           if (/gl_FragColor|gl_Position|texSample2D|texture2D|g_ModelViewProjectionMatrix|g_Texture0\b/.test(m[1])) {
@@ -961,7 +961,7 @@ check(
     for (const dir of libDirs) {
       for (const f of fs.readdirSync(dir)) {
         if (!/\.(?:mjs|js)$/.test(f)) continue;
-        const txt = fs.readFileSync(path.join(dir, f), "utf8");
+        const txt = readText(path.join(dir, f));
         if (/\/\/[ \t]*原作作者|\/\/[ \t]*版权与出处/.test(txt)) distHits.push(`${dir}/${f}（署名注释残留）`);
       }
     }
@@ -975,7 +975,7 @@ check(
   // 缓存；全文件直查 GL 的白名单只有两处：创建时初始化 + 合成源惰性兜底。
   // 新增直查（尤其 renderLayer 的逐帧上传路径）会让多视频层壁纸稳态 CPU 回升 ——
   // 请改读缓存；确需新位点时更新这里的上限并注释写明。
-  const rendererSrc = fs.readFileSync(path.join(VENDOR, "render/renderer.js"), "utf8");
+  const rendererSrc = readText(path.join(VENDOR, "render/renderer.js"));
   const direct = rendererSrc.split("getParameter(gl.MAX_TEXTURE_SIZE)").length - 1;
   check(
     direct <= 2,

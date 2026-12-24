@@ -38,7 +38,7 @@ for (const reqScript of [
 // 1. 合规扫描：确保 git 已跟踪文件和工作区未混入受限后缀或系统垃圾文件
 try {
   const tracked = execSync("git ls-files", { cwd: ROOT, encoding: "utf8" })
-    .split("\n")
+    .split(/\r?\n/)
     .filter(Boolean);
   const forbiddenExt = /\.(pkg|tex|mp4|webm|gif)$/i;
   const badTracked = tracked.filter((f) => forbiddenExt.test(f) || path.basename(f) === ".DS_Store");

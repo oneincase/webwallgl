@@ -60,6 +60,9 @@ export function createChecker({ echo = false } = {}) {
 /** 共享 TextDecoder（各脚本此前各自 new 一个） */
 export const dec = new TextDecoder();
 
+/** 读取 UTF-8 文本并统一归一化 CRLF → LF（避免 Windows git checkout 换行符干扰正则断言） */
+export const readText = (filePath) => fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+
 /** 读取壁纸库内 item 的任意文件；不存在返回 null */
 export function readItemFile(itemId, ...rel) {
   const p = join(itemDir(itemId), ...rel);
@@ -95,12 +98,12 @@ export function hasLibrary(root = LIB) {
 export function readSceneSources({ includeEditorControls = true } = {}) {
   const parts = [];
   const mountPath = join(ROOT, "renderer/src/scene-mount.ts");
-  if (fs.existsSync(mountPath)) parts.push(fs.readFileSync(mountPath, "utf8"));
+  if (fs.existsSync(mountPath)) parts.push(readText(mountPath));
   const sceneDir = join(ROOT, "renderer/src/scene");
   for (const name of safeReadDir(sceneDir).sort()) {
     if (!name.endsWith(".ts") || name.endsWith(".d.ts")) continue;
     if (!includeEditorControls && name === "editor-controls.ts") continue;
-    parts.push(fs.readFileSync(join(sceneDir, name), "utf8"));
+    parts.push(readText(join(sceneDir, name)));
   }
   return parts.join("\n");
 }
@@ -110,10 +113,10 @@ export function readEditorSources() {
   const parts = [];
   const edDir = join(ROOT, "editor");
   const mainPath = join(edDir, "main.ts");
-  if (fs.existsSync(mainPath)) parts.push(fs.readFileSync(mainPath, "utf8"));
+  if (fs.existsSync(mainPath)) parts.push(readText(mainPath));
   for (const name of safeReadDir(edDir).sort()) {
     if (name.startsWith("page-") && name.endsWith(".ts") && !name.endsWith(".d.ts")) {
-      parts.push(fs.readFileSync(join(edDir, name), "utf8"));
+      parts.push(readText(join(edDir, name)));
     }
   }
   return parts.join("\n");
@@ -130,5 +133,5 @@ export function readRendererSources() {
   const files = safeReadDir(renderDir)
     .filter((f) => f === "renderer.js" || /^renderer-[a-z0-9-]+\.js$/.test(f))
     .sort((a, b) => (a === "renderer.js" ? -1 : b === "renderer.js" ? 1 : a.localeCompare(b)));
-  return files.map((f) => fs.readFileSync(join(renderDir, f), "utf8")).join("\n");
+  return files.map((f) => readText(join(renderDir, f))).join("\n");
 }
