@@ -32,6 +32,7 @@ export type {
   AntiAliasingMode,
   ParticleQuality,
   PostQuality,
+  ShadowQuality,
   QualityOptions,
   ResolvedQuality,
   OcclusionRectLike,

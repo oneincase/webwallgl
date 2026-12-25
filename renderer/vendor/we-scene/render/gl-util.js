@@ -30,10 +30,15 @@ function linkProgram(gl, vsSrc, fsSrc, opts) {
     // 失败路径要自己收尾：这三个对象已经创建出来了，不删就一直是活上下文里的垃圾
     // （docs/ENGINE-REVIEW-2026-10.md §3.1 —— 失败时 progCache 也不会留引用，没人再删它）
     const log = gl.getProgramInfoLog(p)
+    const lost = typeof gl.isContextLost === 'function' && gl.isContextLost()
     gl.deleteProgram(p)
     gl.deleteShader(vs)
     gl.deleteShader(fs)
-    throw new Error('着色器链接失败: ' + log)
+    const err = new Error('着色器链接失败: ' + (log || (lost ? '<context lost>' : '<empty infoLog>')))
+    err.shaderStage = 'link'
+    err.infoLog = log || ''
+    err.contextLost = lost
+    throw err
   }
   // 链接成功后可释放 shader：程序已持有编译产物，shader 只是中间物。这是 GL 的标准做法，
   // 也避免「每编译一个程序留两个 shader 对象」的长期占用（300+ 效果的场景量级可观）。
@@ -176,8 +181,17 @@ function tryCompile(gl, type, src) {
 }
 
 function compile(gl, type, src) {
+  const stage = type === gl.VERTEX_SHADER ? 'vertex' : 'fragment'
   const first = tryCompile(gl, type, src)
   if (first.s) return first.s
+  const lostBeforeRepair = typeof gl.isContextLost === 'function' && gl.isContextLost()
+  if (lostBeforeRepair) {
+    const err = new Error(`着色器编译失败: [${stage}] <context lost>`)
+    err.shaderStage = stage
+    err.infoLog = first.log || ''
+    err.contextLost = true
+    throw err
+  }
   // 转译器漏掉的 HLSL 隐式转换按报错就地修（见 glsl-repair.js）
   let fixed = repairCache.get(src)
   if (fixed === undefined) {
@@ -194,7 +208,13 @@ function compile(gl, type, src) {
     const t = tryCompile(gl, type, fixed)
     if (t.s) return t.s
   }
-  throw new Error('着色器编译失败: ' + first.log)
+  const lostAfter = typeof gl.isContextLost === 'function' && gl.isContextLost()
+  const detail = first.log || (lostAfter ? '<context lost>' : '<empty infoLog>')
+  const err = new Error(`着色器编译失败: [${stage}] ${detail}`)
+  err.shaderStage = stage
+  err.infoLog = first.log || ''
+  err.contextLost = lostAfter
+  throw err
 }
 
 function parseVec3Local(s) {

@@ -223,6 +223,168 @@ console.log("\n[4] hlsl2glsl 比较采样器转译与渲染器接线 / glReg 守
     "mdl.js 实现 3D 网格阴影接收与比较纹理采样");
 }
 
+console.log("\n[4b] MDL 惰性阴影着色器 / 无阴影基准 / 失败回退与真实报错保真");
+{
+  const { createMDLRenderer } = await imp("renderer/vendor/we-scene/render/mdl.js");
+  function makeMdlMockGL(opts = {}) {
+    const log = [];
+    const compiled = [];
+    const K = {
+      MAX_VERTEX_UNIFORM_VECTORS: 0x8869,
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      DEPTH_TEST: 0x0b71,
+      LEQUAL: 0x0203,
+      BLEND: 0x0be2,
+      FUNC_ADD: 0x8006,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      ONE: 1,
+      TEXTURE0: 0x84c0,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE_BINDING_2D: 0x8069,
+      ACTIVE_TEXTURE: 0x84e0,
+      VIEWPORT: 0x0ba2,
+      ARRAY_BUFFER: 0x8892,
+      ELEMENT_ARRAY_BUFFER: 0x8893,
+      FLOAT: 0x1406,
+      STATIC_DRAW: 0x88e4,
+      TRIANGLES: 0x0004,
+      UNSIGNED_SHORT: 0x1403,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812f,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+    };
+    const gl = { ...K, __log: log, __compiled: compiled };
+    gl.isContextLost = () => !!opts.contextLost;
+    gl.getParameter = (p) => {
+      if (p === K.MAX_VERTEX_UNIFORM_VECTORS) return opts.maxVecs ?? 1024;
+      if (p === K.VIEWPORT) return [0, 0, 256, 256];
+      if (p === K.ACTIVE_TEXTURE) return K.TEXTURE0;
+      return null;
+    };
+    gl.createShader = (type) => ({ type, src: "" });
+    gl.shaderSource = (s, src) => { s.src = src; };
+    gl.compileShader = (s) => { compiled.push({ type: s.type, src: s.src }); };
+    gl.getShaderParameter = (s) => {
+      if (opts.contextLost) return false;
+      if (s.type === K.FRAGMENT_SHADER && opts.failBaseFrag && !/u_shadowAtlas/.test(s.src)) return false;
+      if (s.type === K.FRAGMENT_SHADER && opts.failShadowFrag && /u_shadowAtlas/.test(s.src)) return false;
+      return true;
+    };
+    gl.getShaderInfoLog = (s) => {
+      if (opts.contextLost) return "";
+      if (s.type === K.FRAGMENT_SHADER && opts.failBaseFrag && !/u_shadowAtlas/.test(s.src)) return opts.failBaseFrag;
+      if (s.type === K.FRAGMENT_SHADER && opts.failShadowFrag && /u_shadowAtlas/.test(s.src)) return opts.failShadowFrag;
+      return "";
+    };
+    gl.createProgram = () => ({ shaders: [] });
+    gl.attachShader = (p, s) => { p.shaders.push(s); };
+    gl.getProgramParameter = () => !opts.contextLost && !opts.failLink;
+    gl.getProgramInfoLog = () => (opts.failLink ? String(opts.failLink) : "");
+    gl.getUniformLocation = (p, name) => ({ p, name });
+    gl.createVertexArray = () => ({});
+    gl.createBuffer = () => ({});
+    for (const m of [
+      "bindAttribLocation", "linkProgram", "detachShader", "deleteShader", "deleteProgram",
+      "deleteVertexArray", "deleteBuffer", "deleteTexture", "deleteFramebuffer",
+      "bindVertexArray", "bindBuffer", "bufferData", "enableVertexAttribArray",
+      "disableVertexAttribArray", "vertexAttribPointer", "vertexAttrib3f",
+      "useProgram", "uniform1f", "uniform1i", "uniform1fv", "uniform2f", "uniform3f",
+      "uniform4f", "uniform3fv", "uniform4fv", "uniformMatrix3fv", "uniformMatrix4fv",
+      "activeTexture", "bindTexture", "enable", "disable", "blendEquation",
+      "blendFuncSeparate", "depthMask", "depthFunc", "drawElements",
+    ]) {
+      gl[m] = (...a) => log.push({ name: m, args: a });
+    }
+    return gl;
+  }
+  const simpleMdl = {
+    bones: [],
+    meshes: null,
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    boneIdx: new Float32Array(12),
+    weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    normals: null,
+    tangents: null,
+    uv2: null,
+    vertexCount: 3,
+    indices: new Uint16Array([0, 1, 2]),
+    indexCount: 3,
+    indexType: "u16",
+    parts: null,
+  };
+  const ID4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+  // 1) 无阴影场景：仅编译无阴影 MDL_FRAG（不含 u_shadowAtlas），且惰性状态为 uninit
+  {
+    const gl = makeMdlMockGL();
+    const r = createMDLRenderer(gl);
+    const frags0 = gl.__compiled.filter((s) => s.type === gl.FRAGMENT_SHADER);
+    check(frags0.length === 1 && !/u_shadowAtlas/.test(frags0[0].src),
+      "createMDLRenderer 默认仅编译无阴影 MDL_FRAG（不含 u_shadowAtlas / sampler2DShadow）");
+    check(r.shadowStats().state === "uninit", "构造期不预编阴影 shader（state=uninit）");
+
+    r.draw(ID4, simpleMdl, {}, null);
+    const fragsAfterNoShadow = gl.__compiled.filter((s) => s.type === gl.FRAGMENT_SHADER);
+    check(fragsAfterNoShadow.length === 1 && r.shadowStats().state === "uninit",
+      "无阴影绘制不触发 MDL_SHADOW_FRAG 编译");
+
+    r.draw(ID4, simpleMdl, { shadow: { active: true, atlasTex: { id: "atlas" }, vp: ID4 } }, null);
+    const fragsAfterShadow = gl.__compiled.filter((s) => s.type === gl.FRAGMENT_SHADER);
+    check(fragsAfterShadow.length === 2 && /u_shadowAtlas/.test(fragsAfterShadow[1].src) && r.shadowStats().state === "ready",
+      "首次 active shadow 绘制惰性编译 MDL_SHADOW_FRAG（state=ready）");
+    r.dispose();
+  }
+
+  // 2) 阴影 shader 被驱动拒绝（如 ANGLE D3D11/FXC 报错）：不阻断 puppet，自动回退 MDL_FRAG 并保真 infoLog
+  {
+    const gl = makeMdlMockGL({ failShadowFrag: "ERROR: 0:42: SampleCmp gradient failure (X3570)" });
+    const fallbackErrs = [];
+    const r = createMDLRenderer(gl, { onShadowFallback: (e) => fallbackErrs.push(e) });
+    check(r.shadowStats().state === "uninit", "阴影 shader 失败场景下 createMDLRenderer 正常完成");
+
+    gl.__log.length = 0;
+    r.draw(ID4, simpleMdl, { shadow: { active: true, atlasTex: { id: "atlas" }, vp: ID4 } }, null);
+    const draws1 = gl.__log.filter((c) => c.name === "drawElements").length;
+    const compilesAfterFirst = gl.__compiled.filter((s) => /u_shadowAtlas/.test(s.src)).length;
+    r.draw(ID4, simpleMdl, { shadow: { active: true, atlasTex: { id: "atlas" }, vp: ID4 } }, null);
+    const compilesAfterSecond = gl.__compiled.filter((s) => /u_shadowAtlas/.test(s.src)).length;
+    check(draws1 === 1 && r.shadowStats().state === "failed" && fallbackErrs.length === 1,
+      `阴影 shader 编译失败时回退无阴影基准仍完成 drawElements（draws=${draws1}, state=${r.shadowStats().state}）`);
+    check(/X3570/.test(r.shadowStats().error || ""),
+      `阴影回退保留真实 GLSL infoLog（实得 ${r.shadowStats().error}）`);
+    check(compilesAfterFirst > 0 && compilesAfterSecond === compilesAfterFirst,
+      `阴影 shader 失败后熔断，后续帧不再重复尝试编译（${compilesAfterFirst} → ${compilesAfterSecond}）`);
+    r.dispose();
+  }
+
+  // 3) 基准片元编译失败或上下文丢失：立即终止骨数减半重试并暴露真实原因（不误导成「骨数降到 24」）
+  {
+    const glFragErr = makeMdlMockGL({ failBaseFrag: "ERROR: 0:9: simulated frag compile error" });
+    let errFrag = null;
+    try { createMDLRenderer(glFragErr); } catch (e) { errFrag = e; }
+    const vertCompileCalls = glFragErr.__compiled.filter((s) => s.type === glFragErr.VERTEX_SHADER).length;
+    check(errFrag && vertCompileCalls === 1 && /simulated frag compile error/.test(errFrag.message) && !/骨数已降到 24/.test(errFrag.message),
+      `片元编译失败立即停止减半重试（vertex 仅编 ${vertCompileCalls} 次）并带上真实 infoLog：${errFrag?.message}`);
+
+    const glLost = makeMdlMockGL({ contextLost: true });
+    let errLost = null;
+    try { createMDLRenderer(glLost); } catch (e) { errLost = e; }
+    const lostCompileCalls = glLost.__compiled.filter((s) => s.type === glLost.VERTEX_SHADER).length;
+    check(errLost && lostCompileCalls === 1 && /上下文已丢失|context lost/i.test(errLost.message),
+      `WebGL 上下文已丢失时立即停止重试并准确上报：${errLost?.message}`);
+  }
+}
+
 if (process.argv.includes("--headless")) {
   await runHeadless();
 } else {
@@ -520,11 +682,124 @@ async function runHeadless() {
       const compPx = new Uint8Array(4);
       r.gl.readPixels(128, 128, 1, 1, r.gl.RGBA, r.gl.UNSIGNED_BYTE, compPx);
       const compErr = r.gl.getError();
+      const compMdlShadowState = mr.shadowStats().state;
+
+      // 5E: 3D MDL 网格真实阴影接收（触发 MDL_SHADOW_FRAG 惰性编译并验证明暗反差）
+      const recvMdl = {
+        bones: [], animations: [],
+        positions: new Float32Array([0, 0, 0, 256, 0, 0, 256, 256, 0, 0, 256, 0]),
+        uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+        boneIdx: new Uint8Array(16),
+        weights: new Float32Array(16),
+        normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+        vertexCount: 4,
+        indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+        indexCount: 6,
+        indexType: 'u16',
+      };
+      mr.upload(recvMdl);
+      r.setShadowQuality('high');
+      r.setPuppetRenderer((l, mvp, o) => {
+        const useRecv = l.name === 'mdlRecv';
+        mr.draw(mvp, useRecv ? recvMdl : quadMdl, {
+          time: o.time,
+          meshTextures: o.meshTextures || null,
+          keepZ: !!o.keepZ,
+          model: o.model || null,
+          shadow: o.shadow || null,
+          color: [l.color[0], l.color[1], l.color[2], l.alpha],
+        }, o.fallbackTex || tex);
+      });
+      const sceneMdlShadow = {
+        general: {
+          clearcolor: '0 0 0',
+          ambientcolor: '0.1 0.1 0.1',
+          orthogonalprojection: { width: 256, height: 256 },
+          lightconfig: { directionalshadow: 1, pointshadow: 1, spotcookie: 0 },
+        },
+        lightconfig: { directionalshadow: 1, pointshadow: 1, spotcookie: 0 },
+        layers: [
+          {
+            id: 201, name: 'mdlRecv', visible: true,
+            origin: [128, 128, 0], size: [256, 256], scale: [1, 1, 1], angles: [0, 0, 0],
+            color: [1, 1, 1], alpha: 1, brightness: 1, alignment: 'center',
+            textureName: 'white', puppet: recvMdl, effects: [],
+          },
+          {
+            id: 202, name: 'mdlBlk', visible: true, solid: true, castShadow: true,
+            origin: [80, 128, 80], size: [64, 64], scale: [1, 1, 1], angles: [0, 0, 0],
+            color: [0.1, 0.1, 0.1], alpha: 1, brightness: 1, alignment: 'center', effects: [],
+          },
+          {
+            id: 203, name: 'sun', isLight: true, lightType: 'directional', lightLane: 'v1', visible: true,
+            origin: [160, 128, 600], size: [0, 0], scale: [1, 1, 1], angles: [0, -0.785398, 0], color: [1, 1, 1],
+            lightRadius: 4000, intensity: 6.5, exponent: 1,
+            lightParams: { castshadow: true, cascadeDistance: 1200, outerCone: 0 },
+          },
+        ],
+      };
+      await r.render(sceneMdlShadow, textures, 256, 256, 0.1, 'contain');
+      const mdlUmbraPx = new Uint8Array(4);
+      const mdlLitPx = new Uint8Array(4);
+      r.gl.readPixels(160, 128, 1, 1, r.gl.RGBA, r.gl.UNSIGNED_BYTE, mdlUmbraPx);
+      r.gl.readPixels(230, 128, 1, 1, r.gl.RGBA, r.gl.UNSIGNED_BYTE, mdlLitPx);
+      const mdlShadowErr = r.gl.getError();
+      const mdlShadowStateAfter = mr.shadowStats().state;
+
+      // 5F: 无阴影需求的 2D puppet 骨骼网格：完全不编译 MDL_SHADOW_FRAG，正常出像素且零 glError
+      const mr2d = mdlMod.createMDLRenderer(r.gl);
+      const ident4 = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+      const puppet2d = {
+        bones: [{ id: 0, parent: -1, matrix: ident4 }],
+        invBindWorld: [ident4],
+        animations: [],
+        positions: new Float32Array([-64, -64, 0, 64, -64, 0, 64, 64, 0, -64, 64, 0]),
+        uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+        boneIdx: new Uint8Array(16),
+        weights: new Float32Array([1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0]),
+        vertexCount: 4,
+        indices: new Uint16Array([0, 1, 2, 0, 2, 3]),
+        indexCount: 6,
+        indexType: 'u16',
+      };
+      mr2d.upload(puppet2d);
+      r.setMeshProvider(mr2d);
+      r.setPuppetRenderer((l, mvp, o) => {
+        mr2d.draw(mvp, puppet2d, {
+          time: o.time,
+          keepZ: !!o.keepZ,
+          model: o.model || null,
+          shadow: o.shadow || null,
+          color: [l.color[0], l.color[1], l.color[2], l.alpha],
+        }, o.fallbackTex || tex);
+      });
+      const scene2dPuppet = {
+        general: { clearcolor: '0 0 0', orthogonalprojection: { width: 256, height: 256 } },
+        layers: [{
+          id: 301, name: 'puppet2d', visible: true,
+          origin: [128, 128, 0], size: [128, 128], scale: [1, 1, 1], angles: [0, 0, 0],
+          color: [0.2, 0.85, 0.4], alpha: 1, brightness: 1, alignment: 'center',
+          textureName: 'white', puppet: puppet2d, effects: [],
+        }],
+      };
+      await r.render(scene2dPuppet, textures, 256, 256, 0.1, 'contain');
+      const p2dPx = new Uint8Array(4);
+      r.gl.readPixels(128, 128, 1, 1, r.gl.RGBA, r.gl.UNSIGNED_BYTE, p2dPx);
+      const p2dErr = r.gl.getError();
+      const p2dShadowState = mr2d.shadowStats().state;
+      mr2d.dispose();
+
       mr.dispose();
       const beforeDispose = r.glStats();
       r.dispose();
       const afterDispose = r.glStats();
-      return JSON.stringify({ off, low, high, compPx: [...compPx], compErr, beforeDispose, afterDispose });
+      return JSON.stringify({
+        off, low, high,
+        compPx: [...compPx], compErr, compMdlShadowState,
+        mdlUmbra: mdlUmbraPx[0], mdlLit: mdlLitPx[0], mdlShadowErr, mdlShadowStateAfter,
+        p2dPx: [...p2dPx], p2dErr, p2dShadowState,
+        beforeDispose, afterDispose,
+      });
     })()`, { awaitPromise: true }));
 
     const uniqLevels = (arr, u, l) => new Set(arr.filter((v) => v > u + 8 && v < l - 8)).size;
@@ -540,6 +815,12 @@ async function runHeadless() {
       `glReg 闭环：dispose 前 ${directRes.beforeDispose.total} 个 GL 资源，dispose 后归 ${directRes.afterDispose.total}`);
     check(directRes.compErr === 0 && directRes.compPx[1] > 180 && directRes.compPx[0] < 50 && directRes.compPx[2] < 80,
       `3D 透视网格 _rt_imageLayerComposite_* 合成源采样（tiny scale=${directRes.compPx.join(",")} err=${directRes.compErr}）`);
+    check(directRes.compMdlShadowState === "uninit",
+      `无阴影投射的 3D MDL 网格保持惰性未编译阴影 shader（state=${directRes.compMdlShadowState}）`);
+    check(directRes.mdlShadowErr === 0 && directRes.mdlShadowStateAfter === "ready" && directRes.mdlLit > 200 && directRes.mdlUmbra < directRes.mdlLit * 0.55,
+      `3D MDL 网格真实阴影接收正常（state=${directRes.mdlShadowStateAfter}, umbra=${directRes.mdlUmbra}, lit=${directRes.mdlLit}, err=${directRes.mdlShadowErr}）`);
+    check(directRes.p2dErr === 0 && directRes.p2dShadowState === "uninit" && directRes.p2dPx[1] > 180 && directRes.p2dPx[0] < 80,
+      `无阴影需求的 2D 骨骼 puppet 不编译阴影 shader 且正常出像素（state=${directRes.p2dShadowState}, px=${directRes.p2dPx.join(",")}, err=${directRes.p2dErr}）`);
 
     const renderShot = async (id) => {
       const url = `${origin}/renderer/index.html?type=scene&src=${id}&mediaBase=${origin}/media/dev&form=loose&fit=contain&renderDpr=1&sceneFps=60&muted=true&loop=true&autoq=0&bake=0`;
@@ -573,6 +854,42 @@ async function runHeadless() {
     check(
       ptLit > 100 && ptShadow < ptLit * 0.55,
       `pointshadow 3×2 立方体阴影：受影区(520,180)=${ptShadow.toFixed(1)}, 对称亮区(120,180)=${ptLit.toFixed(1)}`,
+    );
+
+    // 5G. 公开 API QualityOptions.shadows 挂载即关闭 / 热更切换
+    await session.pageCdp.send("Page.navigate", { url: `${origin}/renderer/index.html?type=canvas` });
+    await session.waitFor("!!window.__wp", { timeoutMs: 25000 });
+    const apiShadowRes = JSON.parse(await session.evaluate(`(async () => {
+      const { mount, httpSource } = await import('/renderer/src/api/index.ts');
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;left:0;top:0;width:640px;height:360px;';
+      document.body.appendChild(box);
+      const inst = await mount(box, {
+        source: httpSource('${origin}/media/dev/shadow-dir-on'),
+        fit: 'contain',
+        renderDpr: 1,
+        quality: { shadows: 'off' },
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      const readCenter = () => {
+        const gl = inst.canvas.getContext('webgl2');
+        const px = new Uint8Array(4);
+        gl.readPixels(320, 180, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return (px[0] + px[1] + px[2]) / 3;
+      };
+      const offCenter = readCenter();
+      const qOff = inst.getQuality().shadows;
+      inst.setQuality({ shadows: 'high' });
+      await new Promise((r) => setTimeout(r, 250));
+      const highCenter = readCenter();
+      const qHigh = inst.getQuality().shadows;
+      await inst.destroy({ releasePkgCache: true });
+      box.remove();
+      return JSON.stringify({ qOff, offCenter, qHigh, highCenter });
+    })()`, { awaitPromise: true, timeoutMs: 25000 }));
+    check(
+      apiShadowRes.qOff === "off" && apiShadowRes.offCenter > 140 && apiShadowRes.qHigh === "high" && apiShadowRes.highCenter < 80,
+      `QualityOptions.shadows 挂载禁用与热更开启生效（off=${apiShadowRes.qOff}/${apiShadowRes.offCenter.toFixed(1)}, high=${apiShadowRes.qHigh}/${apiShadowRes.highCenter.toFixed(1)}）`,
     );
   } finally {
     for (const fn of cleanups.reverse()) {

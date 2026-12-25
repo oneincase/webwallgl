@@ -41,6 +41,7 @@ import type {
   AntiAliasingMode,
   ParticleQuality,
   PostQuality,
+  ShadowQuality,
   QualityOptions,
   ResolvedQuality,
 } from "./types";
@@ -70,6 +71,7 @@ export type {
   AntiAliasingMode,
   ParticleQuality,
   PostQuality,
+  ShadowQuality,
   QualityOptions,
   ResolvedQuality,
 };

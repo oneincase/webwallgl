@@ -318,6 +318,7 @@ export function createShadowSystem(gl, glReg, deps) {
   initDepthCompTex(gl, dummyTex, 1, gl.DEPTH_COMPONENT16)
 
   let shadowProg = null
+  let shadowProgFailed = false
   let shadowUni = null
   let shadowMaxBones = 0
   let idSkin = null
@@ -328,43 +329,53 @@ export function createShadowSystem(gl, glReg, deps) {
 
   function ensureShadowProg() {
     if (shadowProg) return shadowProg
-    const maxVecs = Number(gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS)) || 256
-    shadowMaxBones = Math.max(16, Math.min(64, Math.floor((maxVecs - 24) / 4)))
-    idSkin = new Float32Array(shadowMaxBones * 16)
-    for (let bi = 0; bi < shadowMaxBones; bi++) idSkin.set(mat4Identity(), bi * 16)
-    shadowProg = glReg.program(
-      linkProgram(gl, shadowVertSrc(shadowMaxBones), SHADOW_DEPTH_FRAG, {
-        attribs: [[0, 'a_pos'], [1, 'a_uv'], [2, 'a_bone'], [3, 'a_weight']],
-      }),
-    )
-    shadowUni = {
-      mvp: gl.getUniformLocation(shadowProg, 'u_MVP'),
-      keepZ: gl.getUniformLocation(shadowProg, 'u_KeepZ'),
-      boneCount: gl.getUniformLocation(shadowProg, 'u_BoneCount'),
-      skin: gl.getUniformLocation(shadowProg, 'u_Skin'),
-      tex: gl.getUniformLocation(shadowProg, 'u_Tex'),
-      alphaCutout: gl.getUniformLocation(shadowProg, 'u_AlphaCutout'),
+    if (shadowProgFailed) return null
+    try {
+      const maxVecs = Number(gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS)) || 256
+      shadowMaxBones = Math.max(16, Math.min(64, Math.floor((maxVecs - 24) / 4)))
+      idSkin = new Float32Array(shadowMaxBones * 16)
+      for (let bi = 0; bi < shadowMaxBones; bi++) idSkin.set(mat4Identity(), bi * 16)
+      shadowProg = glReg.program(
+        linkProgram(gl, shadowVertSrc(shadowMaxBones), SHADOW_DEPTH_FRAG, {
+          attribs: [[0, 'a_pos'], [1, 'a_uv'], [2, 'a_bone'], [3, 'a_weight']],
+        }),
+      )
+      shadowUni = {
+        mvp: gl.getUniformLocation(shadowProg, 'u_MVP'),
+        keepZ: gl.getUniformLocation(shadowProg, 'u_KeepZ'),
+        boneCount: gl.getUniformLocation(shadowProg, 'u_BoneCount'),
+        skin: gl.getUniformLocation(shadowProg, 'u_Skin'),
+        tex: gl.getUniformLocation(shadowProg, 'u_Tex'),
+        alphaCutout: gl.getUniformLocation(shadowProg, 'u_AlphaCutout'),
+      }
+      quadVao = glReg.vertexArray(gl.createVertexArray())
+      quadVbo = glReg.buffer(gl.createBuffer())
+      gl.bindVertexArray(quadVao)
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo)
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        -0.5, 0.5, 0, 0, 1,
+        -0.5, -0.5, 0, 0, 0,
+        0.5, 0.5, 0, 1, 1,
+        0.5, 0.5, 0, 1, 1,
+        -0.5, -0.5, 0, 0, 0,
+        0.5, -0.5, 0, 1, 0,
+      ]), gl.STATIC_DRAW)
+      gl.enableVertexAttribArray(0)
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0)
+      gl.enableVertexAttribArray(1)
+      gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12)
+      gl.disableVertexAttribArray(2)
+      gl.disableVertexAttribArray(3)
+      gl.bindVertexArray(null)
+      return shadowProg
+    } catch (e) {
+      shadowProgFailed = true
+      shadowProg = null
+      if (deps && typeof deps.diag === 'function') {
+        deps.diag('shadow depth shader 失败，已降级关闭阴影: ' + ((e && e.message) || e))
+      }
+      return null
     }
-    quadVao = glReg.vertexArray(gl.createVertexArray())
-    quadVbo = glReg.buffer(gl.createBuffer())
-    gl.bindVertexArray(quadVao)
-    gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo)
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-      -0.5, 0.5, 0, 0, 1,
-      -0.5, -0.5, 0, 0, 0,
-      0.5, 0.5, 0, 1, 1,
-      0.5, 0.5, 0, 1, 1,
-      -0.5, -0.5, 0, 0, 0,
-      0.5, -0.5, 0, 1, 0,
-    ]), gl.STATIC_DRAW)
-    gl.enableVertexAttribArray(0)
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0)
-    gl.enableVertexAttribArray(1)
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12)
-    gl.disableVertexAttribArray(2)
-    gl.disableVertexAttribArray(3)
-    gl.bindVertexArray(null)
-    return shadowProg
   }
 
   function ensureAtlasTarget(desiredSize) {
@@ -413,8 +424,15 @@ export function createShadowSystem(gl, glReg, deps) {
 
     const layers = (scene && scene.layers) || []
     const casters = layers.filter((l) => isShadowCasterLayer(l, cam))
+    if (!ensureShadowProg()) {
+      currentAlloc = { ...alloc, activeCount: 0, primarySlot: null, passes: [] }
+      lastStats = { quality, activeSlots: 0, atlasSize: 0, casters: 0 }
+      gl.activeTexture(gl.TEXTURE0 + SHADOW_TEX_UNIT)
+      gl.bindTexture(gl.TEXTURE_2D, dummyTex)
+      gl.activeTexture(gl.TEXTURE0)
+      return currentAlloc
+    }
     ensureAtlasTarget(alloc.atlasSize)
-    ensureShadowProg()
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, atlasFbo)
     gl.disable(gl.CULL_FACE)

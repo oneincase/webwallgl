@@ -50,17 +50,19 @@ const q = await loadQuality();
 
 // ---------- 1) 数值：映射表与规范化 ----------
 
-// 默认 = 现状（AA off / 粒子 high / 后处理 high），引入前后行为一致
+// 默认 = 现状（AA off / 粒子 high / 后处理 high / 阴影 high），引入前后行为一致
 {
   const d = q.normalizeQuality(undefined);
-  check(d.antiAliasing === "off" && d.particles === "high" && d.postProcessing === "high",
-    "normalizeQuality 缺省 = 全默认（off/high/high）");
+  check(d.antiAliasing === "off" && d.particles === "high" && d.postProcessing === "high" && d.shadows === "high",
+    "normalizeQuality 缺省 = 全默认（off/high/high/high）");
 }
 // 非法值逐键回退默认，合法键保留
 {
-  const d = q.normalizeQuality({ antiAliasing: "smaa", particles: "low", postProcessing: "potato" });
-  check(d.antiAliasing === "off" && d.particles === "low" && d.postProcessing === "high",
+  const d = q.normalizeQuality({ antiAliasing: "smaa", particles: "low", postProcessing: "potato", shadows: "ultra" });
+  check(d.antiAliasing === "off" && d.particles === "low" && d.postProcessing === "high" && d.shadows === "high",
     "非法档位回退默认、合法档位保留");
+  const d2 = q.normalizeQuality({ shadows: "off" });
+  check(d2.shadows === "off", "shadows=off 合法保留（允许关闭阴影贴图）");
 }
 // setQuality 的部分更新语义：patch 只覆盖传入键（所有入口共用的 merge 形态）
 {
@@ -85,11 +87,11 @@ const q = await loadQuality();
 }
 // query 解析：只认显式出现的键，非法值回退默认
 {
-  const d = q.qualityFromQuery((k) => ({ aa: "fxaa", pq: "low" })[k] ?? null);
-  check(d.antiAliasing === "fxaa" && d.particles === "low" && d.postProcessing === undefined,
-    "qualityFromQuery 只带显式出现的键");
-  const bad = q.qualityFromQuery((k) => (k === "aa" ? "msaa9" : null));
-  check(bad.antiAliasing === "off", "query 非法档位回退默认");
+  const d = q.qualityFromQuery((k) => ({ aa: "fxaa", pq: "low", sq: "off" })[k] ?? null);
+  check(d.antiAliasing === "fxaa" && d.particles === "low" && d.postProcessing === undefined && d.shadows === "off",
+    "qualityFromQuery 只带显式出现的键（含 sq/shadows）");
+  const bad = q.qualityFromQuery((k) => (k === "aa" ? "msaa9" : k === "shadows" ? "bad" : null));
+  check(bad.antiAliasing === "off" && bad.shadows === "high", "query 非法档位回退默认");
 }
 // 视频纹理上传倍率阶梯（帧率守门第二段）：只降不升、到底返回 null、非法按 1
 {
@@ -185,6 +187,7 @@ const indexSrc = fs.readFileSync(join(ROOT, "editor/index.html"), "utf8");
 {
   check(/renderer\.setAntiAliasing\?\.\(q\.antiAliasing\)/.test(mountSrc), "scene-mount 应用抗锯齿档");
   check(/renderer\.setEffectsEnabled\?\.\(q\.postProcessing !== "off"\)/.test(mountSrc), "scene-mount 应用后处理开关");
+  check(/renderer\.setShadowQuality\?\.\(q\.shadows \?\? "high"\)/.test(mountSrc), "scene-mount 应用阴影档");
   check(/setParticleQualityScale\?\.\(particleQualityScale\(q\.particles\)\)/.test(mountSrc), "scene-mount 应用粒子倍率");
   check(/setParticleDensityTier\?\.\(q\.particles === "off" \? "high" : q\.particles\)/.test(mountSrc), "scene-mount 应用粒子密度档（超大 count 倍率封顶）");
   check(/particles\.js/.test("particles.js") && /MAX_POOL_BY_QUALITY/.test(particlesSrc), "particles 有按质量档的池容量上限");

@@ -543,11 +543,15 @@ export function createScene(
     const targetGen = gen;
 
     const savedFit = rt.cfg.fit;
-    const savedQuality = currentOptions.quality
+    const baseQuality = currentOptions.quality
       ? { ...currentOptions.quality }
       : rt.cfg.quality
         ? { ...rt.cfg.quality }
         : undefined;
+    const disableShadowsOnRecover = rt.recoverDisableShadows === true;
+    const savedQuality = disableShadowsOnRecover
+      ? { ...(baseQuality ?? {}), shadows: "off" as const }
+      : baseQuality;
     const savedScale = normalizeVideoTexScale(currentOptions.videoTexScale ?? rt.cfg.videoTexScale);
     const savedProps = { ...(currentOptions.properties ?? {}), ...(rt.liveUserProps ?? {}) } as Record<string, PropertyValue>;
     const savedTime = Number.isFinite(rt.savedSceneTime)
@@ -575,7 +579,7 @@ export function createScene(
     reportDiag(
       rt,
       rt.cfg,
-      `WebGL context lost: starting controlled recovery (time=${savedTime.toFixed(2)}s, paused=${savedPaused})`,
+      `WebGL context lost: starting controlled recovery (time=${savedTime.toFixed(2)}s, paused=${savedPaused}${disableShadowsOnRecover ? ", shadows=off" : ""})`,
       "warn",
     );
 

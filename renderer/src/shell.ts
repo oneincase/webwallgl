@@ -125,7 +125,13 @@ export type Runtime = {
      * 主要给测试/宿主排查用，正常渲染路径不读它（避免每帧分配）。
      */
     glStats?: () => Record<string, number>;
+    /** 阴影贴图统计（activeSlots>0 表示本帧有阴影活跃） */
+    shadowStats?: () => { activeSlots?: number } | undefined;
   };
+  /**
+   * 阴影着色器/上下文故障标记：受控重挂恢复时关闭阴影再试，避免用同一失败着色器重复触发丢失。
+   */
+  recoverDisableShadows?: boolean;
   /**
    * [we-scene patch] 代际令牌：**每次 clear() 自增**（换壁纸 / 卸载 / 重挂都会走 clear）。
    *
@@ -559,6 +565,7 @@ export function clear(rt: Runtime) {
   rt.sceneCleanup = undefined;
   rt.sceneCtl = undefined;
   rt.qualityEffective = undefined;
+  rt.recoverDisableShadows = undefined;
   rt.pointerCtl = undefined;
   // 媒体控制面属于刚拆掉的那个场景：不清会让 instance.media 继续指向已销毁
   // 的沙箱闭包（调用它等于往废墟里派发事件）

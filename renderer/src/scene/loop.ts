@@ -88,11 +88,17 @@ export async function mountLoopStage(
     renderer.setAntiAliasing?.(q.antiAliasing);
     renderer.setEffectsEnabled?.(q.postProcessing !== "off");
     renderer.setFboCapFactor?.(postFboCapFactor(q.postProcessing));
+    renderer.setShadowQuality?.(q.shadows ?? "high");
     setParticleQualityOff(q.particles === "off");
     particles.setParticleQualityScale?.(particleQualityScale(q.particles));
     particles.setParticleDensityTier?.(q.particles === "off" ? "high" : q.particles);
     for (const ps of particleSystems) ps._applyOverride?.();
-    reportDiag(rt, cfg, `quality: aa=${q.antiAliasing} particles=${q.particles} post=${q.postProcessing}`, "info");
+    reportDiag(
+      rt,
+      cfg,
+      `quality: aa=${q.antiAliasing} particles=${q.particles} post=${q.postProcessing} shadows=${q.shadows ?? "high"}`,
+      "info",
+    );
   };
   bridge.setQualityImpl = applyQuality;
 
@@ -174,6 +180,11 @@ export async function mountLoopStage(
     reportDiag(rt, cfg, `上下文丢失：渲染已停止更新（引擎不重建 GL 资源）`, "error");
     bridge.markDisposed();
     getEditorExt()?.failWaiters?.(err);
+    try {
+      if ((rt.renderer?.shadowStats?.()?.activeSlots ?? 0) > 0) {
+        rt.recoverDisableShadows = true;
+      }
+    } catch {}
     const runCleanup = rt.sceneCleanup;
     rt.sceneCleanup = undefined;
     try {

@@ -187,73 +187,7 @@ uniform sampler2D u_maskTex;
 uniform float u_maskOn;
 uniform float u_maskWrite;
 uniform vec2 u_viewport;
-uniform highp sampler2DShadow u_shadowAtlas;
-uniform float u_shadowOn;
-uniform float u_shadowQuality;
-uniform float u_shadowType;
-uniform vec2 u_shadowTexel;
-uniform mat4 u_shadowVP;
-uniform vec4 u_shadowAtlasRect;
-uniform vec3 u_shadowLightPos;
-uniform vec4 u_shadowPointProj;
-uniform float u_shadowBias;
 out vec4 fragColor;
-float sampleMdlShadowPCF(vec2 uv, float refZ, vec4 bounds) {
-  vec2 cuv = clamp(uv, bounds.xy, bounds.zw);
-  if (u_shadowQuality <= 1.5) {
-    return texture(u_shadowAtlas, vec3(cuv, refZ));
-  }
-  vec2 off = u_shadowTexel * 1.02323;
-  vec2 rnd = u_shadowTexel * 0.81616;
-  float acc = 0.0;
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(-rnd.x, -rnd.y), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(0.0, -off.y), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(rnd.x, -rnd.y), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(-off.x, 0.0), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(cuv, refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(off.x, 0.0), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(-rnd.x, rnd.y), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(0.0, off.y), bounds.xy, bounds.zw), refZ));
-  acc += texture(u_shadowAtlas, vec3(clamp(cuv + vec2(rnd.x, rnd.y), bounds.xy, bounds.zw), refZ));
-  return acc / 9.0;
-}
-float sampleMdlShadow() {
-  if (u_shadowOn < 0.5 || u_shadowQuality < 0.5 || u_shadowType < 0.5) return 1.0;
-  if (u_shadowType < 1.5) {
-    vec4 proj = u_shadowVP * vec4(v_wpos, 1.0);
-    if (proj.w <= 0.0001) return 1.0;
-    vec3 ndc = proj.xyz / proj.w;
-    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < -1.0 || ndc.z > 1.0) return 1.0;
-    vec2 auv = u_shadowAtlasRect.xy + (ndc.xy * 0.5 + 0.5) * u_shadowAtlasRect.zw;
-    vec2 pad = u_shadowTexel * 1.5;
-    float refZ = clamp(ndc.z * 0.5 + 0.5 - u_shadowBias, 0.0, 1.0);
-    return sampleMdlShadowPCF(auv, refZ, vec4(u_shadowAtlasRect.xy + pad, u_shadowAtlasRect.xy + u_shadowAtlasRect.zw - pad));
-  }
-  vec3 d = v_wpos - u_shadowLightPos;
-  vec3 ad = abs(d);
-  float nearZ = u_shadowPointProj.x;
-  float farZ = u_shadowPointProj.y;
-  float major = 0.0;
-  vec2 ndc = vec2(0.0);
-  vec2 colRow = vec2(0.0);
-  if (ad.x >= ad.y && ad.x >= ad.z) {
-    if (d.x >= 0.0) { major = d.x; ndc = vec2(d.z, d.y) / major; colRow = vec2(0.0, 0.0); }
-    else { major = -d.x; ndc = vec2(-d.z, d.y) / major; colRow = vec2(1.0, 0.0); }
-  } else if (ad.y >= ad.x && ad.y >= ad.z) {
-    if (d.y >= 0.0) { major = d.y; ndc = vec2(d.x, d.z) / major; colRow = vec2(0.0, 1.0); }
-    else { major = -d.y; ndc = vec2(d.x, -d.z) / major; colRow = vec2(1.0, 1.0); }
-  } else {
-    if (d.z >= 0.0) { major = d.z; ndc = vec2(-d.x, d.y) / major; colRow = vec2(0.0, 2.0); }
-    else { major = -d.z; ndc = vec2(d.x, d.y) / major; colRow = vec2(1.0, 2.0); }
-  }
-  if (major <= nearZ || major >= farZ) return 1.0;
-  vec2 faceScale = u_shadowAtlasRect.zw * vec2(0.5, 1.0 / 3.0);
-  vec2 faceOrig = u_shadowAtlasRect.xy + colRow * faceScale;
-  vec2 auv = faceOrig + (ndc * 0.5 + 0.5) * faceScale;
-  vec2 pad = u_shadowTexel * 1.5;
-  float refZ = clamp((farZ * (major - nearZ)) / (major * (farZ - nearZ)) - u_shadowBias, 0.0, 1.0);
-  return sampleMdlShadowPCF(auv, refZ, vec4(faceOrig + pad, faceOrig + faceScale - pad));
-}
 vec4 applySceneFog(vec4 c) {
   float fd = 0.0;
   float fh = 0.0;
@@ -302,14 +236,10 @@ void main() {
   if (u_lightOn > 0.5) {
     vec3 n = normalize(v_wnormal);
     float ndl = max(dot(n, normalize(u_lightDir)), 0.0);
-    float sf = sampleMdlShadow();
     // 只钳下界，**不钳上界**：作者素材里受光面就是过 1 的（棋盘/草地实测 1.2×），
     // 钳到 1 会正好把它压成「不亮的白」。非 HDR 目标写帧缓冲时由 GL 自然截断，
     // 与钳上界等价；HDR 场景则进 RGBA16F 交给 bloom/tonemap，与 WE 同一条路。
-    mul = max(u_lightBase + u_lightAdd * ndl * sf, 0.0);
-  } else if (u_shadowOn > 0.5) {
-    float sf = sampleMdlShadow();
-    mul = vec3(mix(0.35, 1.0, sf));
+    mul = max(u_lightBase + u_lightAdd * ndl, 0.0);
   }
   fragColor = t * u_color * vec4(mul, v_alpha);
   // 被裁剪件：按**屏幕坐标**采样掩码缓冲（写入趟与本次绘制同 viewport、同 MVP，
@@ -333,13 +263,167 @@ void main() {
 // 绘制）、:1329-1347（hasAlphaCurves → WE_CB_SKINNING_ALPHA）、PuppetRig.cpp:11-30 /
 // :298-305（alpha 乘算），官方 assets/shaders/genericimage4.vert:92/170-173。
 
-export function createMDLRenderer(gl) {
+// 阴影接收片元变体（3.5.0 阴影链路按需惰性编译）：
+// 1. 无阴影投射的 2D puppet / 关闭阴影档位仅编译上面的 MDL_FRAG（与 3.4.0 逐字一致）；
+// 2. precision highp float 对齐 COPY_LIT_FRAG，避免世界空间投影/farZ 精度丢失；
+// 3. 单点调用 sampleMdlShadow / sampleMdlShadowPCF + 3x3 循环，且 discard 放在采样之后、
+//    无前置 return，避免 ANGLE D3D11 (FXC) 内联展开与梯度控制流崩溃；失败时回退 MDL_FRAG。
+const MDL_SHADOW_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec3 v_wnormal;
+in float v_alpha;
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+uniform vec3 u_lightDir;
+uniform vec3 u_lightBase;
+uniform vec3 u_lightAdd;
+uniform float u_lightOn;
+in highp vec3 v_wpos;
+uniform float u_fogOn;
+uniform float u_fogAdditive;
+uniform highp vec3 u_eye;
+uniform highp vec4 u_fogDist;
+uniform vec3 u_fogDistColor;
+uniform highp vec4 u_fogHeight;
+uniform vec3 u_fogHeightColor;
+uniform sampler2D u_maskTex;
+uniform float u_maskOn;
+uniform float u_maskWrite;
+uniform vec2 u_viewport;
+uniform highp sampler2DShadow u_shadowAtlas;
+uniform float u_shadowOn;
+uniform float u_shadowQuality;
+uniform float u_shadowType;
+uniform vec2 u_shadowTexel;
+uniform mat4 u_shadowVP;
+uniform vec4 u_shadowAtlasRect;
+uniform vec3 u_shadowLightPos;
+uniform vec4 u_shadowPointProj;
+uniform float u_shadowBias;
+out vec4 fragColor;
+float sampleMdlShadowPCF(vec2 uv, float refZ, vec4 bounds) {
+  vec2 cuv = clamp(uv, bounds.xy, bounds.zw);
+  if (u_shadowQuality <= 1.5) {
+    return texture(u_shadowAtlas, vec3(cuv, refZ));
+  }
+  vec2 off = u_shadowTexel * 1.02323;
+  vec2 rnd = u_shadowTexel * 0.81616;
+  float acc = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec2 d = vec2(
+        dx == 0 ? 0.0 : (dy == 0 ? float(dx) * off.x : float(dx) * rnd.x),
+        dy == 0 ? 0.0 : (dx == 0 ? float(dy) * off.y : float(dy) * rnd.y)
+      );
+      acc += texture(u_shadowAtlas, vec3(clamp(cuv + d, bounds.xy, bounds.zw), refZ));
+    }
+  }
+  return acc / 9.0;
+}
+float sampleMdlShadow() {
+  if (u_shadowOn < 0.5 || u_shadowQuality < 0.5 || u_shadowType < 0.5) return 1.0;
+  bool valid = false;
+  vec2 auv = vec2(0.0);
+  float refZ = 1.0;
+  vec4 bounds = vec4(0.0);
+  if (u_shadowType < 1.5) {
+    vec4 proj = u_shadowVP * vec4(v_wpos, 1.0);
+    if (proj.w > 0.0001) {
+      vec3 ndc = proj.xyz / proj.w;
+      if (abs(ndc.x) <= 1.0 && abs(ndc.y) <= 1.0 && ndc.z >= -1.0 && ndc.z <= 1.0) {
+        auv = u_shadowAtlasRect.xy + (ndc.xy * 0.5 + 0.5) * u_shadowAtlasRect.zw;
+        vec2 pad = u_shadowTexel * 1.5;
+        refZ = clamp(ndc.z * 0.5 + 0.5 - u_shadowBias, 0.0, 1.0);
+        bounds = vec4(u_shadowAtlasRect.xy + pad, u_shadowAtlasRect.xy + u_shadowAtlasRect.zw - pad);
+        valid = true;
+      }
+    }
+  } else {
+    vec3 d = v_wpos - u_shadowLightPos;
+    vec3 ad = abs(d);
+    float nearZ = u_shadowPointProj.x;
+    float farZ = u_shadowPointProj.y;
+    float major = 0.0;
+    vec2 ndc = vec2(0.0);
+    vec2 colRow = vec2(0.0);
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+      if (d.x >= 0.0) { major = d.x; ndc = vec2(d.z, d.y) / major; colRow = vec2(0.0, 0.0); }
+      else { major = -d.x; ndc = vec2(-d.z, d.y) / major; colRow = vec2(1.0, 0.0); }
+    } else if (ad.y >= ad.x && ad.y >= ad.z) {
+      if (d.y >= 0.0) { major = d.y; ndc = vec2(d.x, d.z) / major; colRow = vec2(0.0, 1.0); }
+      else { major = -d.y; ndc = vec2(d.x, -d.z) / major; colRow = vec2(1.0, 1.0); }
+    } else {
+      if (d.z >= 0.0) { major = d.z; ndc = vec2(-d.x, d.y) / major; colRow = vec2(0.0, 2.0); }
+      else { major = -d.z; ndc = vec2(d.x, d.y) / major; colRow = vec2(1.0, 2.0); }
+    }
+    if (major > nearZ && major < farZ) {
+      vec2 faceScale = u_shadowAtlasRect.zw * vec2(0.5, 1.0 / 3.0);
+      vec2 faceOrig = u_shadowAtlasRect.xy + colRow * faceScale;
+      auv = faceOrig + (ndc * 0.5 + 0.5) * faceScale;
+      vec2 pad = u_shadowTexel * 1.5;
+      refZ = clamp((farZ * (major - nearZ)) / (major * (farZ - nearZ)) - u_shadowBias, 0.0, 1.0);
+      bounds = vec4(faceOrig + pad, faceOrig + faceScale - pad);
+      valid = true;
+    }
+  }
+  return valid ? sampleMdlShadowPCF(auv, refZ, bounds) : 1.0;
+}
+vec4 applySceneFog(vec4 c) {
+  float fd = 0.0;
+  float fh = 0.0;
+  if (u_fogHeight.y != 0.0) {
+    float t = clamp((v_wpos.y - u_fogHeight.x) / u_fogHeight.y, 0.0, 1.0);
+    fh = u_fogHeight.z + u_fogHeight.w * t * t;
+    c.rgb = mix(c.rgb, u_fogHeightColor, fh);
+  }
+  if (u_fogDist.y != 0.0) {
+    float t = clamp((length(u_eye - v_wpos) - u_fogDist.x) / u_fogDist.y, 0.0, 1.0);
+    fd = u_fogDist.z + u_fogDist.w * t * t;
+    c.rgb = mix(c.rgb, u_fogDistColor, fd);
+  }
+  if (u_fogAdditive > 0.5) {
+    float f = clamp(max(fd, fh), 0.0, 1.0);
+    c.a *= 1.0 - f * f;
+  }
+  return c;
+}
+void main() {
+  vec4 t = texture(u_tex, v_uv);
+  float baseAlpha = t.a * u_color.a * v_alpha;
+  vec4 outCol;
+  if (u_maskWrite > 0.5) {
+    float mtex = texture(u_maskTex, v_uv).r;
+    float am = mix(baseAlpha * baseAlpha * baseAlpha * baseAlpha, baseAlpha, mtex);
+    outCol = vec4(am, 0.0, 0.0, am);
+  } else {
+    vec3 mul = vec3(1.0);
+    if (u_lightOn > 0.5 || u_shadowOn > 0.5) {
+      float sf = sampleMdlShadow();
+      if (u_lightOn > 0.5) {
+        vec3 n = normalize(v_wnormal);
+        float ndl = max(dot(n, normalize(u_lightDir)), 0.0);
+        mul = max(u_lightBase + u_lightAdd * ndl * sf, 0.0);
+      } else {
+        mul = vec3(mix(0.35, 1.0, sf));
+      }
+    }
+    outCol = t * u_color * vec4(mul, v_alpha);
+    if (u_maskOn > 0.5) outCol.a *= texture(u_maskTex, gl_FragCoord.xy / u_viewport).r;
+    if (u_fogOn > 0.5) outCol = applySceneFog(outCol);
+  }
+  if (baseAlpha < 0.004) discard;
+  fragColor = outCol;
+}`
+
+export function createMDLRenderer(gl, rendererOpts = {}) {
   // 按 GPU 上报的 uniform 预算编译；链接失败（驱动实际容量更小）时逐级减半重试。
   // 链接本身走 gl-util 的共享实现（B3 收敛）：原来这里有一份本地 compile + 内联链接，
   // 失败路径还会漏 shader（编译出的两个 shader 没有任何引用可删）。
-  // 重试语义**必须原样保留** —— 它是骨预算的判据（verify-mdl-uniforms 覆盖）。
+  // 重试语义**必须原样保留** —— 它是骨预算的判据（verify-mdl-uniforms / verify-link 覆盖）。
   let maxBones = boneBudget(gl)
   let prog = null
+  let lastErr = null
   const ATTRIBS = [
     [0, 'a_pos'],
     [1, 'a_uv'],
@@ -347,61 +431,114 @@ export function createMDLRenderer(gl) {
     [3, 'a_weight'],
     [4, 'a_normal'],
   ]
+  const detailOf = (e) => (e && e.message ? ' — ' + e.message : '')
+  const warnMdl = (msg) => {
+    if (typeof console !== 'undefined' && console.warn) console.warn('[we-scene] ' + msg)
+    return msg
+  }
   for (;;) {
     let p = null
     try {
       p = linkProgram(gl, mdlVertSrc(maxBones), MDL_FRAG, { attribs: ATTRIBS })
     } catch (e) {
+      lastErr = e
       p = null
     }
     if (p) {
       prog = p
       break
     }
+    const isLost = !!(lastErr && lastErr.contextLost) || (typeof gl.isContextLost === 'function' && gl.isContextLost())
+    const isFragFail = !!(lastErr && lastErr.shaderStage === 'fragment')
+    if (isLost || isFragFail) {
+      const prefix = isFragFail
+        ? 'MDL 片元着色器编译失败（骨数 '
+        : 'MDL 着色器链接失败（WebGL 上下文已丢失，骨数 '
+      throw new Error(warnMdl(prefix + maxBones + '）' + detailOf(lastErr)))
+    }
     if (maxBones <= MAX_BONES_FLOOR) {
-      throw new Error('MDL 着色器链接失败（骨数已降到 ' + MAX_BONES_FLOOR + '）')
+      throw new Error('MDL 着色器链接失败（骨数已降到 ' + MAX_BONES_FLOOR + '）' + detailOf(lastErr))
     }
     maxBones = Math.max(MAX_BONES_FLOOR, maxBones >> 1)
   }
   const MAX_BONES = maxBones
 
-  const uni = {
-    mvp: gl.getUniformLocation(prog, 'u_mvp'),
-    tex: gl.getUniformLocation(prog, 'u_tex'),
-    skin: gl.getUniformLocation(prog, 'u_skin'),
-    boneCount: gl.getUniformLocation(prog, 'u_boneCount'),
-    color: gl.getUniformLocation(prog, 'u_color'),
-    keepZ: gl.getUniformLocation(prog, 'u_keepZ'),
-    boneAlpha: gl.getUniformLocation(prog, 'u_boneAlpha'),
-    alphaOn: gl.getUniformLocation(prog, 'u_alphaOn'),
-    normalMat: gl.getUniformLocation(prog, 'u_normalMat'),
-    lightDir: gl.getUniformLocation(prog, 'u_lightDir'),
-    lightBase: gl.getUniformLocation(prog, 'u_lightBase'),
-    lightAdd: gl.getUniformLocation(prog, 'u_lightAdd'),
-    lightOn: gl.getUniformLocation(prog, 'u_lightOn'),
-    model: gl.getUniformLocation(prog, 'u_model'),
-    fogOn: gl.getUniformLocation(prog, 'u_fogOn'),
-    fogAdditive: gl.getUniformLocation(prog, 'u_fogAdditive'),
-    eye: gl.getUniformLocation(prog, 'u_eye'),
-    fogDist: gl.getUniformLocation(prog, 'u_fogDist'),
-    fogDistColor: gl.getUniformLocation(prog, 'u_fogDistColor'),
-    fogHeight: gl.getUniformLocation(prog, 'u_fogHeight'),
-    fogHeightColor: gl.getUniformLocation(prog, 'u_fogHeightColor'),
-    // [we-scene patch 2026-10-12] 掩码通道（见 MDL_FRAG 头注与 draw 里的逐零件分支）
-    maskTex: gl.getUniformLocation(prog, 'u_maskTex'),
-    maskOn: gl.getUniformLocation(prog, 'u_maskOn'),
-    maskWrite: gl.getUniformLocation(prog, 'u_maskWrite'),
-    viewport: gl.getUniformLocation(prog, 'u_viewport'),
-    shadowAtlas: gl.getUniformLocation(prog, 'u_shadowAtlas'),
-    shadowOn: gl.getUniformLocation(prog, 'u_shadowOn'),
-    shadowQuality: gl.getUniformLocation(prog, 'u_shadowQuality'),
-    shadowType: gl.getUniformLocation(prog, 'u_shadowType'),
-    shadowTexel: gl.getUniformLocation(prog, 'u_shadowTexel'),
-    shadowVP: gl.getUniformLocation(prog, 'u_shadowVP'),
-    shadowAtlasRect: gl.getUniformLocation(prog, 'u_shadowAtlasRect'),
-    shadowLightPos: gl.getUniformLocation(prog, 'u_shadowLightPos'),
-    shadowPointProj: gl.getUniformLocation(prog, 'u_shadowPointProj'),
-    shadowBias: gl.getUniformLocation(prog, 'u_shadowBias'),
+  function collectUniforms(prog, withShadow) {
+    const out = {
+      mvp: gl.getUniformLocation(prog, 'u_mvp'),
+      tex: gl.getUniformLocation(prog, 'u_tex'),
+      skin: gl.getUniformLocation(prog, 'u_skin'),
+      boneCount: gl.getUniformLocation(prog, 'u_boneCount'),
+      color: gl.getUniformLocation(prog, 'u_color'),
+      keepZ: gl.getUniformLocation(prog, 'u_keepZ'),
+      boneAlpha: gl.getUniformLocation(prog, 'u_boneAlpha'),
+      alphaOn: gl.getUniformLocation(prog, 'u_alphaOn'),
+      normalMat: gl.getUniformLocation(prog, 'u_normalMat'),
+      lightDir: gl.getUniformLocation(prog, 'u_lightDir'),
+      lightBase: gl.getUniformLocation(prog, 'u_lightBase'),
+      lightAdd: gl.getUniformLocation(prog, 'u_lightAdd'),
+      lightOn: gl.getUniformLocation(prog, 'u_lightOn'),
+      model: gl.getUniformLocation(prog, 'u_model'),
+      fogOn: gl.getUniformLocation(prog, 'u_fogOn'),
+      fogAdditive: gl.getUniformLocation(prog, 'u_fogAdditive'),
+      eye: gl.getUniformLocation(prog, 'u_eye'),
+      fogDist: gl.getUniformLocation(prog, 'u_fogDist'),
+      fogDistColor: gl.getUniformLocation(prog, 'u_fogDistColor'),
+      fogHeight: gl.getUniformLocation(prog, 'u_fogHeight'),
+      fogHeightColor: gl.getUniformLocation(prog, 'u_fogHeightColor'),
+      // [we-scene patch 2026-10-12] 掩码通道（见 MDL_FRAG 头注与 draw 里的逐零件分支）
+      maskTex: gl.getUniformLocation(prog, 'u_maskTex'),
+      maskOn: gl.getUniformLocation(prog, 'u_maskOn'),
+      maskWrite: gl.getUniformLocation(prog, 'u_maskWrite'),
+      viewport: gl.getUniformLocation(prog, 'u_viewport'),
+    }
+    if (withShadow) {
+      out.shadowAtlas = gl.getUniformLocation(prog, 'u_shadowAtlas')
+      out.shadowOn = gl.getUniformLocation(prog, 'u_shadowOn')
+      out.shadowQuality = gl.getUniformLocation(prog, 'u_shadowQuality')
+      out.shadowType = gl.getUniformLocation(prog, 'u_shadowType')
+      out.shadowTexel = gl.getUniformLocation(prog, 'u_shadowTexel')
+      out.shadowVP = gl.getUniformLocation(prog, 'u_shadowVP')
+      out.shadowAtlasRect = gl.getUniformLocation(prog, 'u_shadowAtlasRect')
+      out.shadowLightPos = gl.getUniformLocation(prog, 'u_shadowLightPos')
+      out.shadowPointProj = gl.getUniformLocation(prog, 'u_shadowPointProj')
+      out.shadowBias = gl.getUniformLocation(prog, 'u_shadowBias')
+    }
+    return out
+  }
+
+  const baseUni = collectUniforms(prog, false)
+  let shadowProg = null
+  let shadowUni = null
+  let shadowState = rendererOpts && rendererOpts.shadow === false ? 'disabled' : 'uninit'
+  let shadowError = null
+  function ensureShadowProg() {
+    if (shadowState === 'ready') return true
+    if (shadowState === 'failed' || shadowState === 'disabled') return false
+    if (typeof gl.createShader !== 'function') {
+      shadowState = 'failed'
+      return false
+    }
+    try {
+      const sp = linkProgram(gl, mdlVertSrc(MAX_BONES), MDL_SHADOW_FRAG, { attribs: ATTRIBS })
+      shadowProg = sp
+      shadowUni = collectUniforms(sp, true)
+      shadowState = 'ready'
+      return true
+    } catch (e) {
+      shadowState = 'failed'
+      shadowError = e
+      const msg = (e && e.message) || String(e)
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[we-scene] MDL 阴影着色器不可用，自动回退无阴影渲染:', msg)
+      }
+      if (rendererOpts && typeof rendererOpts.onShadowFallback === 'function') {
+        try {
+          rendererOpts.onShadowFallback(e)
+        } catch {}
+      }
+      return false
+    }
   }
   const IDENTITY3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1])
   const ZERO3 = new Float32Array(3)
@@ -419,24 +556,6 @@ export function createMDLRenderer(gl) {
   // `draw()`（`scripts/verify-mdl-depth.mjs:41 makeMockGL` 没有 createTexture），
   // 构造期碰 GL 对象会把那条源码级 verifier 打红。mock 下返回 null ⇒ 掩码通道停用。
   let whiteTex = null
-  let dummyShadowTex = null
-  function ensureDummyShadowTex() {
-    if (dummyShadowTex) return dummyShadowTex
-    if (typeof gl.createTexture !== 'function') return null
-    withTextureUnit(7, () => {
-      const t = gl.createTexture()
-      gl.bindTexture(gl.TEXTURE_2D, t)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT16, 1, 1, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_SHORT, new Uint16Array([0xffff]))
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE)
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL)
-      dummyShadowTex = t
-    })
-    return dummyShadowTex
-  }
   // ★**在 draw() 里新建纹理必须把「当前活动纹理单元」的绑定还回去**：`gl.bindTexture`
   // 绑的是**活动单元**，而这里创建资源时活动单元是 TEXTURE0（draw() 的默认态把它设回
   // 0）。若把新纹理留在 TEXTURE0，它就会被程序当作 `u_tex` 采样 —— 掩码缓冲那张纹理
@@ -720,11 +839,31 @@ export function createMDLRenderer(gl) {
         }
         prog = null
       }
-      if (dummyShadowTex) {
+      if (shadowProg) {
         try {
-          gl.deleteTexture(dummyShadowTex)
+          gl.deleteProgram(shadowProg)
         } catch (e) {}
-        dummyShadowTex = null
+        shadowProg = null
+        shadowUni = null
+      }
+      if (whiteTex) {
+        try {
+          gl.deleteTexture(whiteTex)
+        } catch (e) {}
+        whiteTex = null
+      }
+      if (maskTarget) {
+        try {
+          gl.deleteFramebuffer(maskTarget.fbo)
+          gl.deleteTexture(maskTarget.tex)
+        } catch (e) {}
+        maskTarget = null
+      }
+    },
+    shadowStats() {
+      return {
+        state: shadowState,
+        error: shadowError ? (shadowError.message || String(shadowError)) : null,
       }
     },
     upload(mdl) {
@@ -742,7 +881,10 @@ export function createMDLRenderer(gl) {
     // meshTextures：**逐子网格贴图**（宿主按每个子网格的材质 json 解析，见
     // scene-mount 的 model 分支）。缺省/缺项回落到 texture —— 单网格模型行为不变。
     draw(mvp, mdl, opts, texture) {
-      gl.useProgram(prog)
+      const SHD = opts.shadow && opts.shadow.active && opts.shadow.atlasTex ? opts.shadow : null
+      const useShadow = !!(SHD && ensureShadowProg() && shadowProg && shadowUni)
+      const uni = useShadow ? shadowUni : baseUni
+      gl.useProgram(useShadow ? shadowProg : prog)
       gl.uniformMatrix4fv(uni.mvp, false, mvp)
       gl.uniform1f(uni.keepZ, opts.keepZ ? 1 : 0)
       const col = opts.color || [1, 1, 1, 1]
@@ -822,8 +964,7 @@ export function createMDLRenderer(gl) {
       // [we-scene patch 2026-10-05] 场景雾：宿主给 { eye, dist:[4], distColor:[3], height:[4], heightColor:[3] }，
       // 只对真 3D（keepZ）且带模型矩阵时生效；某一项未开时其 Params.y 为 0，片元里跳过该项。
       const FOG = opts.keepZ && opts.fog && opts.model && opts.model.length === 16 ? opts.fog : null
-      const SHD = opts.shadow && opts.shadow.active ? opts.shadow : null
-      const needWorldModel = (FOG || SHD) && opts.model && opts.model.length === 16
+      const needWorldModel = (FOG || useShadow) && opts.model && opts.model.length === 16
       gl.uniformMatrix4fv(uni.model, false, needWorldModel ? opts.model : IDENTITY)
       gl.uniform1f(uni.fogOn, FOG ? 1 : 0)
       if (FOG) {
@@ -833,7 +974,7 @@ export function createMDLRenderer(gl) {
         gl.uniform4fv(uni.fogHeight, FOG.height || ZERO4)
         gl.uniform3fv(uni.fogHeightColor, FOG.heightColor || ZERO3)
       }
-      if (SHD && SHD.atlasTex) {
+      if (useShadow) {
         gl.activeTexture(gl.TEXTURE0 + 7)
         gl.bindTexture(gl.TEXTURE_2D, SHD.atlasTex)
         gl.uniform1i(uni.shadowAtlas, 7)
@@ -847,15 +988,6 @@ export function createMDLRenderer(gl) {
         gl.uniform4fv(uni.shadowPointProj, SHD.pointProj || ZERO4)
         gl.uniform1f(uni.shadowBias, SHD.bias || 0.0025)
         gl.activeTexture(gl.TEXTURE0)
-      } else {
-        const dt = ensureDummyShadowTex()
-        if (dt) {
-          gl.activeTexture(gl.TEXTURE0 + 7)
-          gl.bindTexture(gl.TEXTURE_2D, dt)
-          gl.activeTexture(gl.TEXTURE0)
-        }
-        gl.uniform1i(uni.shadowAtlas, 7)
-        gl.uniform1f(uni.shadowOn, 0)
       }
       const identity = opts.overrideTex || (texture && texture.glTex ? texture.glTex : texture) || null
       // 多子网格：mdl.meshes 是 parseMeshes 的产物（1 个网格时与上面这份伪网格等价）。

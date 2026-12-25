@@ -71,12 +71,17 @@ check(RECOVER_MAX === 3 && RECOVER_WINDOW_MS === 60_000, "默认限频常数：6
     /autoRecover\?: boolean/.test(fs.readFileSync(path.join(ROOT, "renderer/src/api/types.ts"), "utf8")) &&
       /recoverFromContextLoss/.test(mountSrc) &&
       /allowRecover\(recoverStamps/.test(mountSrc) &&
+      /disableShadowsOnRecover/.test(mountSrc) &&
       /if \(recoveringSeq !== null\) \{[\s\S]{0,240}?cancelRecoveryWait\?\.\(\);\s*\}/.test(mountSrc) &&
       /savedQuality/.test(mountSrc) &&
       /savedProps/.test(mountSrc) &&
       /savedPaused/.test(mountSrc) &&
       /savedVolume/.test(mountSrc),
-    "api/mount 实现带限频、重入互斥锁、非上下文失败解锁及状态快照还原的 recoverFromContextLoss",
+    "api/mount 实现带限频、重入互斥锁、阴影降级开关、非上下文失败解锁及状态快照还原的 recoverFromContextLoss",
+  );
+  check(
+    /recoverDisableShadows/.test(smSrc) && /shadowStats\?\.\(\)\?\.activeSlots/.test(smSrc),
+    "scene 渲染链路在阴影活跃或 MDL 阴影回退后发生上下文丢失时标记 recoverDisableShadows",
   );
   check(/autoRecover:\s*false/.test(edMainSrc), "编辑器宿主显式关闭库自愈 autoRecover:false（沿用文档级恢复）");
 }
@@ -355,6 +360,67 @@ if (process.argv.includes("--headless")) {
       ),
     );
     check(resD.activeGl > 0 && resD.gotErr && resD.errName === "ContextLostError" && resD.glAfterLoss === 0 && resD.canvasesLeft === 0, `media 图片路径 autoRecover:false 抛出 ContextLostError 且 glResources=0（${JSON.stringify(resD)}）`);
+
+    // Case E: 含阴影投射的场景发生上下文丢失时，受控恢复自动将 shadows 降为 "off" 不再用同套失败阴影着色器重放
+    const resE = JSON.parse(
+      await session.evaluate(
+        `(async () => {
+          const { mount } = await import('/renderer/src/api/index.ts');
+          const stageE = document.createElement("div");
+          stageE.style.cssText = "position:fixed;left:0;top:0;width:400px;height:300px;";
+          document.body.appendChild(stageE);
+          const csKey = "cast" + "shadow";
+          const sceneWithShadow = {
+            general: {
+              orthogonalprojection: { width: 400, height: 300 },
+              clearcolor: "0 0 0",
+              lightconfig: { directionalshadow: 1, pointshadow: 1, spotcookie: 0 },
+            },
+            objects: [
+              { id: 1, name: "card", image: "models/card.json", origin: "200 150 0", size: "400 300", scale: "1 1 1", angles: "0 0 0" },
+              { id: 2, name: "blk", origin: "100 150 100", size: "60 60", solid: true, [csKey]: true, color: "0.2 0.2 0.2" },
+              { id: 3, name: "sun", light: "ldirectional", origin: "200 150 500", angles: "0 -0.5 0", [csKey]: true, radius: 2000 },
+            ],
+          };
+          const files = {
+            "project.json": new TextEncoder().encode(JSON.stringify({ title: "m3-shadow", type: "scene", file: "scene.json" })),
+            "scene.json": new TextEncoder().encode(JSON.stringify(sceneWithShadow)),
+            "models/card.json": new TextEncoder().encode(JSON.stringify({ material: "materials/card.json", width: 400, height: 300 })),
+            "materials/card.json": new TextEncoder().encode(JSON.stringify({ passes: [{ shader: "genericimage4", combos: { LIGHTING: 1 }, textures: ["card"], blending: "translucent" }] })),
+            "materials/card.png": window.__m3Bin,
+          };
+          const srcE = {
+            key: "m3-e-shadow",
+            async project() { return JSON.parse(new TextDecoder().decode(files["project.json"])); },
+            async scenePkg() { return new Uint8Array(0); },
+            async sceneDir() { return { entry: "scene.json", async read(rel) { const v = files[rel.replace(/^\\//, "")]; return v ? v.slice() : null; } }; },
+          };
+          const errE = [];
+          const diagE = [];
+          const instE = await mount(stageE, {
+            source: srcE,
+            fit: "contain",
+            quality: { shadows: "high" },
+            onDiagnostic: (m) => diagE.push(m),
+            onError: (e) => errE.push(e?.name),
+          });
+          await new Promise((r) => setTimeout(r, 150));
+          const initialShadows = instE.getQuality().shadows;
+          const prevCanvas = instE.canvas;
+          window.__m3LoseGl(prevCanvas);
+          const recovered = await window.__m3WaitUntil(() => instE.canvas !== prevCanvas && instE.stats.running === true, 6000);
+          await new Promise((r) => setTimeout(r, 150));
+          const recoveredShadows = instE.getQuality().shadows;
+          const hasShadowOffDiag = diagE.some((m) => /shadows=off/.test(m));
+          await instE.destroy({ releasePkgCache: true });
+          stageE.remove();
+          return JSON.stringify({ initialShadows, recovered, recoveredShadows, hasShadowOffDiag, errCount: errE.length });
+        })()`,
+        { awaitPromise: true, timeoutMs: 25000 },
+      ),
+    );
+    check(resE.initialShadows === "high" && resE.recovered && resE.recoveredShadows === "off" && resE.hasShadowOffDiag && resE.errCount === 0,
+      `阴影活跃场景丢失上下文后自动关闭阴影恢复（${JSON.stringify(resE)}）`);
   } finally {
     await session.close();
     await vite.close();

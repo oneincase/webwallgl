@@ -307,22 +307,28 @@ export type ParticleQuality = "off" | "low" | "medium" | "high";
  *  low/medium/high=效果链开启，仅效果链 FBO 分辨率预算不同。 */
 export type PostQuality = "off" | "low" | "medium" | "high";
 
+/** 阴影质量档。off=关闭阴影贴图（不编译阴影着色器）；low=单次采样硬阴影；
+ *  high=9-tap PCF 软阴影（默认）。 */
+export type ShadowQuality = "off" | "low" | "high";
+
 type UpscalingMode = "off" | "fsr31-quality" | "fsr31-balanced" | "fsr31-performance";
 
-/** 质量设置（默认：抗锯齿关、粒子高、后处理高、超分关） */
+/** 质量设置（默认：抗锯齿关、粒子高、后处理高、阴影高、超分关） */
 export type QualityOptions = {
   antiAliasing?: AntiAliasingMode;
   particles?: ParticleQuality;
   postProcessing?: PostQuality;
+  shadows?: ShadowQuality;
   /** 场景壁纸的 FSR 3.1 超分档位（Beta，默认 off；目前收益有限，生产环境不建议开启）。 */
   upscaling?: UpscalingMode;
 };
 
-/** 规范化的质量设置。兼容旧结果中省略超分档位的形态。 */
+/** 规范化的质量设置。兼容旧结果中省略阴影/超分档位的形态。 */
 export type ResolvedQuality = {
   antiAliasing: AntiAliasingMode;
   particles: ParticleQuality;
   postProcessing: PostQuality;
+  shadows?: ShadowQuality;
   upscaling?: UpscalingMode;
 };
 

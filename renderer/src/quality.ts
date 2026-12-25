@@ -4,18 +4,23 @@ import type {
   AntiAliasingMode,
   ParticleQuality,
   PostQuality,
+  ShadowQuality,
   QualityOptions,
   ResolvedQuality,
 } from "./api/types";
 
-export type { AntiAliasingMode, ParticleQuality, PostQuality, QualityOptions, ResolvedQuality };
+export type { AntiAliasingMode, ParticleQuality, PostQuality, ShadowQuality, QualityOptions, ResolvedQuality };
 
-type NormalizedQuality = ResolvedQuality & { upscaling: NonNullable<QualityOptions["upscaling"]> };
+type NormalizedQuality = ResolvedQuality & {
+  shadows: ShadowQuality;
+  upscaling: NonNullable<QualityOptions["upscaling"]>;
+};
 
 export const DEFAULT_QUALITY: NormalizedQuality = {
   antiAliasing: "off",
   particles: "high",
   postProcessing: "high",
+  shadows: "high",
   upscaling: "off",
 };
 
@@ -35,6 +40,7 @@ export const POST_FBO_CAP: Record<Exclude<PostQuality, "off">, number> = {
 const AA_MODES: readonly string[] = ["off", "fxaa", "msaa2", "msaa4"];
 const PARTICLE_QUALITIES: readonly string[] = ["off", "low", "medium", "high"];
 const POST_QUALITIES: readonly string[] = ["off", "low", "medium", "high"];
+const SHADOW_QUALITIES: readonly string[] = ["off", "low", "high"];
 const UPSCALING_MODES: readonly NormalizedQuality["upscaling"][] = ["off", "fsr31-quality", "fsr31-balanced", "fsr31-performance"];
 
 function pick<T extends string>(v: unknown, allowed: readonly string[], dflt: T): T {
@@ -47,11 +53,12 @@ export function normalizeQuality(q?: QualityOptions | null): NormalizedQuality {
     antiAliasing: pick(src.antiAliasing, AA_MODES, DEFAULT_QUALITY.antiAliasing),
     particles: pick(src.particles, PARTICLE_QUALITIES, DEFAULT_QUALITY.particles),
     postProcessing: pick(src.postProcessing, POST_QUALITIES, DEFAULT_QUALITY.postProcessing),
+    shadows: pick(src.shadows, SHADOW_QUALITIES, DEFAULT_QUALITY.shadows),
     upscaling: pick(src.upscaling, UPSCALING_MODES, DEFAULT_QUALITY.upscaling),
   };
 }
 
-/** query：aa / pq / pp / fsr；只认显式键 */
+/** query：aa / pq / pp / sq(shadows) / fsr；只认显式键 */
 export function qualityFromQuery(get: (key: string) => string | null): QualityOptions {
   const out: QualityOptions = {};
   const aa = get("aa");
@@ -60,6 +67,8 @@ export function qualityFromQuery(get: (key: string) => string | null): QualityOp
   if (pq !== null) out.particles = normalizeQuality({ particles: pq as ParticleQuality }).particles;
   const pp = get("pp");
   if (pp !== null) out.postProcessing = normalizeQuality({ postProcessing: pp as PostQuality }).postProcessing;
+  const sq = get("sq") ?? get("shadows");
+  if (sq !== null) out.shadows = normalizeQuality({ shadows: sq as ShadowQuality }).shadows;
   const fsr = get("fsr");
   if (fsr !== null) out.upscaling = pick(fsr === "off" ? fsr : `fsr31-${fsr}`, UPSCALING_MODES, DEFAULT_QUALITY.upscaling);
   return out;

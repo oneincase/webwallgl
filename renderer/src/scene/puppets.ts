@@ -1,6 +1,7 @@
 // Stage 5: Puppet skeletal meshes, static 3D MDL meshes, attachment bind origins,
 // scene light, scene fog, camera entities & camera paths, and dynamic/static text widgets.
 import { fetchLocalAssetFile } from "../local-assets";
+import { createContextLostError } from "../recover";
 import { normalizeFit, readText, reportDiag } from "../shell";
 import { SKIP_3D_MODELS, SKIP_TEXT, SYSTEM_FONT_FAMILIES, TEXT_EM_SCALE } from "../types";
 import { camPath as camPathLib, eff, mdl, rnd, scn, wtext } from "../vendor";
@@ -579,7 +580,13 @@ export async function mountPuppetsAndTextStage(
   let mdlRenderer: any = null;
   if (mdlItems.length > 0) {
     try {
-      mdlRenderer = mdl.createMDLRenderer(renderer.gl);
+      mdlRenderer = mdl.createMDLRenderer(renderer.gl, {
+        onShadowFallback: (err: unknown) => {
+          rt.recoverDisableShadows = true;
+          const reason = (err as Error)?.message || String(err);
+          reportDiag(rt, cfg, `MDL 阴影着色器不可用，已自动回退无阴影路径: ${reason}`, "warn");
+        },
+      });
       const thisMdl = mdlRenderer;
       cleanup.push(() => {
         try {
@@ -649,8 +656,14 @@ export async function mountPuppetsAndTextStage(
         );
       });
     } catch (e) {
-      console.warn(`puppet 渲染器初始化失败: ${(e as Error).message}`);
-      reportDiag(rt, cfg, `puppet renderer 失败: ${(e as Error).message}`, "warn");
+      const msg = (e as Error)?.message || String(e);
+      if (renderer.contextLost?.() || renderer.gl?.isContextLost?.()) {
+        rt.recoverDisableShadows = true;
+        reportDiag(rt, cfg, `puppet renderer 失败（WebGL 上下文已丢失）: ${msg}`, "error");
+        throw createContextLostError(msg);
+      }
+      console.warn(`puppet 渲染器初始化失败: ${msg}`);
+      reportDiag(rt, cfg, `puppet renderer 失败: ${msg}`, "warn");
       mdlRenderer = null;
       for (const item of mdlItems) item.layer.puppet = null;
     }
