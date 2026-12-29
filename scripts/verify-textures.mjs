@@ -2572,7 +2572,7 @@ async function nonSpriteSpuriousTexsMutations() {
  *   · 可模拟 1444077782 等「TEXI.width/height 是单帧宽高、mip0 是完整图集画布」的精灵表，
  *     也可用于验证非序列帧消费时仍按 TEXI 声明尺寸裁剪 POT 填充。
  */
-function buildSyntheticDxt5SpriteTex({ cw = 256, ch = 128, pw = 1024, ph = 512 } = {}) {
+function buildSyntheticDxt5SpriteTex({ cw = 256, ch = 128, pw = 1024, ph = 512, mips = null } = {}) {
   const u32b = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0); return b; };
   const i32b = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v | 0); return b; };
   const f32b = (v) => { const b = Buffer.alloc(4); b.writeFloatLE(v); return b; };
@@ -2588,9 +2588,8 @@ function buildSyntheticDxt5SpriteTex({ cw = 256, ch = 128, pw = 1024, ph = 512 }
   head.writeUInt32LE(cw, 34); // width (single-frame or content width)
   head.writeUInt32LE(ch, 38); // height
 
-  const m0 = dxt5Bytes(pw, ph);
-  const m1w = Math.max(1, pw >> 1), m1h = Math.max(1, ph >> 1);
-  const m1 = dxt5Bytes(m1w, m1h);
+  const chain = mips || [[pw, ph], [Math.max(1, pw >> 1), Math.max(1, ph >> 1)]];
+  const mipBufs = chain.map(([mw, mh]) => ({ mw, mh, buf: dxt5Bytes(mw, mh) }));
 
   const texsFrames = [];
   for (let i = 0; i < 2; i++) {
@@ -2604,9 +2603,8 @@ function buildSyntheticDxt5SpriteTex({ cw = 256, ch = 128, pw = 1024, ph = 512 }
     Buffer.from("TEXB0003\0", "latin1"),
     u32b(1), // imageCount
     i32b(-1), // freeImageFormat
-    u32b(2), // mipCount
-    u32b(pw), u32b(ph), u32b(0), i32b(m0.length), i32b(m0.length), m0,
-    u32b(m1w), u32b(m1h), u32b(0), i32b(m1.length), i32b(m1.length), m1,
+    u32b(mipBufs.length), // mipCount
+    ...mipBufs.flatMap(({ mw, mh, buf }) => [u32b(mw), u32b(mh), u32b(0), i32b(buf.length), i32b(buf.length), buf]),
     Buffer.from("TEXS0002\0", "latin1"),
     u32b(2),
     ...texsFrames,
@@ -2728,6 +2726,59 @@ async function compressedSpriteSheetChecks(mod, opts = {}) {
     );
   }
 
+  // Case 4: mip0 画布宽非 4 倍数（1022×512）→ compressedTexImage2D 必拒 ⇒ 整体放弃压缩
+  // 直传，落回 CPU 解码；帧表与画布尺寸不受影响，且绝不向驱动喂坏尺寸。
+  {
+    const texBytes = buildSyntheticDxt5SpriteTex({ cw: 256, ch: 128, pw: 1022, ph: 512 });
+    const spy = makeSpyGl();
+    const layers = [{ id: 13, name: "unaligned", visible: true, image: "models/unaligned.json", size: [256, 128], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      glOverrides: spy.glOverrides,
+      files: {
+        "models/unaligned.json": { material: "materials/unaligned.json" },
+        "materials/unaligned.json": { passes: [{ shader: "genericimage2", combos: { SPRITESHEET: 1 }, textures: ["unaligned"] }] },
+        "materials/unaligned.tex": texBytes,
+      },
+    });
+    const te = stage.textures.get("unaligned");
+    chk(
+      !!te && !te.compressed && spy.compressedCalls.length === 0 && te.width === 1022 && te.height === 512 && Array.isArray(te.frames) && te.frames.length === 2,
+      `mip0 宽非 4 倍数（1022×512）必须放弃压缩直传走 CPU 解码且保持帧表（实得 ${te ? `${te.width}×${te.height} compressed=${te.compressed} compCalls=${spy.compressedCalls.length}` : "null"}）`,
+    );
+  }
+
+  // Case 5: 完整 mip 链尾部（4×2、2×1）非块对齐 → 链必须截断到最后一个对齐级（8×4），
+  // 绝不上传非对齐级别（此前会把坏级别静默喂给驱动产生 GL 错误）。
+  {
+    const chain = [];
+    for (let w = 1024, h = 512; ; w >>= 1, h >>= 1) {
+      chain.push([Math.max(1, w), Math.max(1, h)]);
+      if (w <= 1 && h <= 1) break;
+    }
+    const texBytes = buildSyntheticDxt5SpriteTex({ cw: 256, ch: 128, pw: 1024, ph: 512, mips: chain });
+    const spy = makeSpyGl();
+    const layers = [{ id: 14, name: "trunc", visible: true, image: "models/trunc.json", size: [256, 128], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      glOverrides: spy.glOverrides,
+      files: {
+        "models/trunc.json": { material: "materials/trunc.json" },
+        "materials/trunc.json": { passes: [{ shader: "genericimage2", combos: { SPRITESHEET: 1 }, textures: ["trunc"] }] },
+        "materials/trunc.tex": texBytes,
+      },
+    });
+    const te = stage.textures.get("trunc");
+    const calls = spy.compressedCalls;
+    const last = calls[calls.length - 1];
+    chk(
+      !!te && te.compressed === true && te.width === 1024 && te.height === 512 &&
+        calls.length === 8 && last?.width === 8 && last?.height === 4 &&
+        !calls.some((c) => c.width % 4 !== 0 || c.height % 4 !== 0),
+      `完整 mip 链尾部非对齐必须截断到最后对齐级 8×4（共 8 级，实得 ${calls.length} 级，末级 ${last ? `${last.width}×${last.height}` : "null"}）`,
+    );
+  }
+
   if (quiet) failed += local;
   return local;
 }
@@ -2750,6 +2801,10 @@ async function compressedSpriteSheetMutations() {
     [
       "M2 序列帧压缩直传误按 parsedTex.width 裁剪（单帧头把整张图集裁坏）",
       [["const srcW = hasFrames ? cMips[0].width : Number(parsedTex?.width || cMips[0].width);", "const srcW = Number(parsedTex?.width || cMips[0].width);"]],
+    ],
+    [
+      "M3 块对齐守卫被移除（非对齐 mip 级重新喂给驱动）",
+      [["if (bw % 4 !== 0 || bh % 4 !== 0) {", "if (false) {"]],
     ],
   ];
   for (const [name, muts] of cases) {

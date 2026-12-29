@@ -893,6 +893,18 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
             const bw = Math.max(1, Math.floor(cW0 / 2 ** i));
             const bh = Math.max(1, Math.floor(cH0 / 2 ** i));
             if (bw > cm.width || bh > cm.height) break;
+            // 块对齐兜底：S3TC/BPTC 的 compressedTexImage2D 要求每级宽高为 4 的倍数
+            // （EXT_texture_compression_bptc 明文约束；ceil 到 4 倍数只在源尺寸本身对齐
+            // 时才真正对齐，mip 链尾部的 2×1 等级别天然不满足）。宽度非 4 倍数时
+            // cropBlocks 的字节长度校验依然能通过（按 ceil 计块数），但真机 GL 会报
+            // INVALID_OPERATION 且 gl-util 无守卫照传 —— 此前是带着 GL 错误继续跑。
+            // 这里截断：链上从第一个非对齐级起全部丢弃（makeCompressedTextureMip 会按
+            // 实际级数设 TEXTURE_MAX_LEVEL，截断后采样合法）；若 level0 本身就不对齐
+            // 则整体放弃，落回 CPU 解码。
+            if (bw % 4 !== 0 || bh % 4 !== 0) {
+              if (cLevels.length === 0) cOk = false;
+              break;
+            }
             const data =
               bw === cm.width && bh === cm.height
                 ? cm.data
