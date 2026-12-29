@@ -2327,18 +2327,21 @@ async function loadTexturesStageModule(mutations = []) {
   }
 }
 
-async function runSyntheticMountTexCase(mountTexturesStage, { layers, files }) {
+async function runSyntheticMountTexCase(mountTexturesStage, { layers, files, glOverrides = null }) {
   const enc = new TextEncoder();
   const mockGl = {
     TEXTURE_2D: 0x0de1, RGBA: 0x1908, UNSIGNED_BYTE: 0x1401,
-    LINEAR: 0x2601, LINEAR_MIPMAP_LINEAR: 0x2703, CLAMP_TO_EDGE: 0x812f, REPEAT: 0x2901, UNPACK_ALIGNMENT: 0x0cf5,
+    LINEAR: 0x2601, LINEAR_MIPMAP_LINEAR: 0x2703, CLAMP_TO_EDGE: 0x812f, REPEAT: 0x2901,
+    UNPACK_ALIGNMENT: 0x0cf5, TEXTURE_MAX_LEVEL: 0x813d,
     createTexture: () => ({}),
     bindTexture() {},
     texParameteri() {},
     texImage2D() {},
+    compressedTexImage2D() {},
     generateMipmap() {},
     pixelStorei() {},
     getExtension: () => null,
+    ...(glOverrides || {}),
   };
   const canvas = { clientWidth: 1280, clientHeight: 720, width: 1280, height: 720, style: {} };
   const readAsset = async (p) => {
@@ -2564,12 +2567,217 @@ async function nonSpriteSpuriousTexsMutations() {
   check(after === before, `变异只发生在内存里：真实文件 sha256 前后一致（${before.slice(0, 12)}…）`);
 }
 
+/**
+ * 构造带 TEXS0002 帧表的 DXT5（format=4）合成 .tex（含 mip0 + mip1）：
+ *   · 可模拟 1444077782 等「TEXI.width/height 是单帧宽高、mip0 是完整图集画布」的精灵表，
+ *     也可用于验证非序列帧消费时仍按 TEXI 声明尺寸裁剪 POT 填充。
+ */
+function buildSyntheticDxt5SpriteTex({ cw = 256, ch = 128, pw = 1024, ph = 512 } = {}) {
+  const u32b = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0); return b; };
+  const i32b = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v | 0); return b; };
+  const f32b = (v) => { const b = Buffer.alloc(4); b.writeFloatLE(v); return b; };
+  const dxt5Bytes = (w, h) => Buffer.alloc(Math.ceil(w / 4) * Math.ceil(h / 4) * 16, 0x55);
+
+  const head = Buffer.alloc(46);
+  head.write("TEXV0005\0", 0, "latin1");
+  head.write("TEXI0001\0", 9, "latin1");
+  head.writeUInt32LE(4, 18); // DXT5
+  head.writeUInt32LE(6, 22); // clampUvs | isGif
+  head.writeUInt32LE(pw, 26); // textureWidth
+  head.writeUInt32LE(ph, 30); // textureHeight
+  head.writeUInt32LE(cw, 34); // width (single-frame or content width)
+  head.writeUInt32LE(ch, 38); // height
+
+  const m0 = dxt5Bytes(pw, ph);
+  const m1w = Math.max(1, pw >> 1), m1h = Math.max(1, ph >> 1);
+  const m1 = dxt5Bytes(m1w, m1h);
+
+  const texsFrames = [];
+  for (let i = 0; i < 2; i++) {
+    texsFrames.push(
+      f32b(0), f32b(0.1), f32b(i * cw), f32b(0),
+      f32b(cw), f32b(0), f32b(0), f32b(ch),
+    );
+  }
+  return new Uint8Array(Buffer.concat([
+    head,
+    Buffer.from("TEXB0003\0", "latin1"),
+    u32b(1), // imageCount
+    i32b(-1), // freeImageFormat
+    u32b(2), // mipCount
+    u32b(pw), u32b(ph), u32b(0), i32b(m0.length), i32b(m0.length), m0,
+    u32b(m1w), u32b(m1h), u32b(0), i32b(m1.length), i32b(m1.length), m1,
+    Buffer.from("TEXS0002\0", "latin1"),
+    u32b(2),
+    ...texsFrames,
+  ]));
+}
+
+async function compressedSpriteSheetChecks(mod, opts = {}) {
+  const quiet = opts.quiet === true;
+  let local = 0;
+  const chk = (ok, msg) => {
+    if (quiet) {
+      if (!ok) local++;
+    } else {
+      check(ok, msg);
+    }
+  };
+  const makeSpyGl = () => {
+    const compressedCalls = [];
+    const rgbaCalls = [];
+    const glOverrides = {
+      getExtension: (ext) => (ext === "WEBGL_compressed_texture_s3tc" ? { COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83f3 } : null),
+      compressedTexImage2D(_target, level, internalFormat, width, height, _border, data) {
+        compressedCalls.push({ level, internalFormat, width, height, bytes: data?.byteLength ?? 0 });
+      },
+      texImage2D(_target, level, _internalFormat, width, height) {
+        rgbaCalls.push({ level, width, height });
+      },
+    };
+    return { compressedCalls, rgbaCalls, glOverrides };
+  };
+
+  // Case 1: 大尺寸 DXT5 序列帧图集（1024×512 画布，TEXI 声明单帧 256×128）
+  // 必须走 compressedTexImage2D 直传完整 1024×512（不降级 CPU 解码，也不按单帧头裁成 256×128）
+  {
+    const texBytes = buildSyntheticDxt5SpriteTex({ cw: 256, ch: 128, pw: 1024, ph: 512 });
+    const spy = makeSpyGl();
+    const layers = [{ id: 10, name: "anim", visible: true, image: "models/anim.json", size: [256, 128], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      glOverrides: spy.glOverrides,
+      files: {
+        "models/anim.json": { material: "materials/anim.json" },
+        "materials/anim.json": { passes: [{ shader: "genericimage2", combos: { SPRITESHEET: 1 }, textures: ["animsheet"] }] },
+        "materials/animsheet.tex": texBytes,
+      },
+    });
+    const te = stage.textures.get("animsheet");
+    chk(
+      !!te &&
+        te.compressed === true &&
+        te.width === 1024 &&
+        te.height === 512 &&
+        te.mipLevel === 0 &&
+        Array.isArray(te.frames) &&
+        te.frames.length === 2 &&
+        te.frames.atlasWidth === 1024 &&
+        te.frames.atlasHeight === 512,
+      `大尺寸 DXT5 序列帧必须走压缩直传且保持完整 1024×512 画布（实得 ${te ? `${te.width}×${te.height} compressed=${te.compressed} frames=${te.frames?.length} atlas=${te.frames?.atlasWidth}×${te.frames?.atlasHeight}` : "null"}）`,
+    );
+    const sheetRgbaUploads = spy.rgbaCalls.filter(
+      (c) => (c.width === 1024 && c.height === 512) || (c.width === 256 && c.height === 128),
+    );
+    chk(
+      spy.compressedCalls.length === 2 &&
+        spy.compressedCalls[0].width === 1024 &&
+        spy.compressedCalls[0].height === 512 &&
+        spy.compressedCalls[1].width === 512 &&
+        spy.compressedCalls[1].height === 256 &&
+        sheetRgbaUploads.length === 0,
+      `压缩直传须上传 1024×512 + 512×256 两级且零 RGBA 回退（实得 comp=${JSON.stringify(spy.compressedCalls)} sheetRgba=${sheetRgbaUploads.length}）`,
+    );
+  }
+
+  // Case 2: 同一张 DXT5 贴图被普通非序列帧图层消费（伪 TEXS）→ 仍须按内容尺寸 256×128 裁剪且不挂 frames
+  {
+    const texBytes = buildSyntheticDxt5SpriteTex({ cw: 256, ch: 128, pw: 1024, ph: 512 });
+    const spy = makeSpyGl();
+    const layers = [{ id: 11, name: "plain", visible: true, image: "models/plain.json", size: [256, 128], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      glOverrides: spy.glOverrides,
+      files: {
+        "models/plain.json": { material: "materials/plain.json" },
+        "materials/plain.json": { passes: [{ shader: "genericimage2", textures: ["plaindxt"] }] },
+        "materials/plaindxt.tex": texBytes,
+      },
+    });
+    const te = stage.textures.get("plaindxt");
+    chk(
+      !!te &&
+        te.compressed === true &&
+        te.width === 256 &&
+        te.height === 128 &&
+        !te.frames &&
+        spy.compressedCalls[0]?.width === 256 &&
+        spy.compressedCalls[0]?.height === 128,
+      `非序列帧 DXT5 消费伪 TEXS 仍须按声明尺寸裁到 256×128 且不挂 frames（实得 ${te ? `${te.width}×${te.height} compressed=${te.compressed} frames=${te.frames?.length}` : "null"}）`,
+    );
+  }
+
+  // Case 3: 小尺寸 DXT5 序列帧（512×256，命中 isSmallTexture）→ 仍保持非压缩路径，避免小图走压缩分支
+  {
+    const texBytes = buildSyntheticDxt5SpriteTex({ cw: 128, ch: 128, pw: 512, ph: 256 });
+    const spy = makeSpyGl();
+    const layers = [{ id: 12, name: "small", visible: true, image: "models/small.json", size: [128, 128], scale: [1, 1, 1] }];
+    const stage = await runSyntheticMountTexCase(mod.mountTexturesStage, {
+      layers,
+      glOverrides: spy.glOverrides,
+      files: {
+        "models/small.json": { material: "materials/small.json" },
+        "materials/small.json": { passes: [{ shader: "genericimage2", combos: { SPRITESHEET: 1 }, textures: ["smallsheet"] }] },
+        "materials/smallsheet.tex": texBytes,
+      },
+    });
+    const te = stage.textures.get("smallsheet");
+    chk(
+      !!te && !te.compressed && te.width === 512 && te.height === 256 && spy.compressedCalls.length === 0 && Array.isArray(te.frames) && te.frames.length === 2,
+      `小尺寸序列帧（512×256）应继续跳过压缩直传并保持 512×256 与 2 帧表（实得 ${te ? `${te.width}×${te.height} compressed=${te.compressed} compCalls=${spy.compressedCalls.length}` : "null"}）`,
+    );
+  }
+
+  if (quiet) failed += local;
+  return local;
+}
+
+async function compressedSpriteSheetUploads() {
+  console.log("\n[10] 大尺寸压缩序列帧图集走 compressedTexImage2D 直传并保持 mip0 画布");
+  const mod = await loadTexturesStageModule();
+  await compressedSpriteSheetChecks(mod);
+}
+
+async function compressedSpriteSheetMutations() {
+  console.log("\n[10b] 变异红测：压缩序列帧直传改坏 ⇒ 判据必须变红");
+  const srcPath = join(ROOT, "renderer/src/scene/textures.ts");
+  const before = createHash("sha256").update(fs.readFileSync(srcPath)).digest("hex");
+  const cases = [
+    [
+      "M1 压缩直传重新被 !rawSkip 拦截（序列帧退回 CPU 解码）",
+      [["if (cInfo && cMips && cMips.length && !(Number(parsedTex?.flags) & 0x40) && !smallTex)", "if (cInfo && cMips && cMips.length && !(Number(parsedTex?.flags) & 0x40) && !rawSkip)"]],
+    ],
+    [
+      "M2 序列帧压缩直传误按 parsedTex.width 裁剪（单帧头把整张图集裁坏）",
+      [["const srcW = hasFrames ? cMips[0].width : Number(parsedTex?.width || cMips[0].width);", "const srcW = Number(parsedTex?.width || cMips[0].width);"]],
+    ],
+  ];
+  for (const [name, muts] of cases) {
+    let added = 0;
+    let err = "";
+    try {
+      const mod = await loadTexturesStageModule(muts);
+      const snapshot = failed;
+      await compressedSpriteSheetChecks(mod, { quiet: true });
+      added = failed - snapshot;
+      failed = snapshot;
+    } catch (e) {
+      err = String((e && e.message) || e);
+    }
+    check(added > 0 && err === "", `${name} ⇒ 至少 1 条判据变红（实得 ${added} 条${err ? "；执行异常：" + err : ""}）`);
+  }
+  const after = createHash("sha256").update(fs.readFileSync(srcPath)).digest("hex");
+  check(after === before, `变异只发生在内存里：真实文件 sha256 前后一致（${before.slice(0, 12)}…）`);
+}
+
 console.log("\n[6c] 单张贴图失败隔离：loadTex 必须把 reject 折成 null（一张坏图不得整墙黑屏）");
 await texFailureIsolation();
 await texPreview();
 await texPreviewMutations();
 await nonSpriteSpuriousTexs();
 await nonSpriteSpuriousTexsMutations();
+await compressedSpriteSheetUploads();
+await compressedSpriteSheetMutations();
 
 console.log(failed === 0 ? "\nverify-textures: 全部通过 ✓" : `\nverify-textures: ${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);
