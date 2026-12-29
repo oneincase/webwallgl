@@ -485,6 +485,14 @@ check(
     /^[ \t]*syncCanvasSize\s*\(\s*rt\s*,\s*c\s*,\s*rt\.cfg\s*\)/m.test(media),
     "media.ts 渲染循环必须每帧 syncCanvasSize（媒体壁纸与场景同一条 cover 路径）",
   );
+  // 2026-12 issue #42：固定渲染档（renderSize）必须仍在**每帧**的 syncCanvasSize
+  // 内收敛。挪出循环或只在挂载时设一次，窗口/容器改比例后宿主又没有 CSS cover
+  // 兜底，就会退回「CSS 拉伸旧 framebuffer」的老病；运行时切档也依赖每帧读取。
+  check(
+    /export function normalizeRenderSize/.test(shell) &&
+      /^[ \t]*const fixed = normalizeRenderSize\(cfg\?\.renderSize \?\? rt\.cfg\?\.renderSize\);/m.test(shell),
+    "shell.ts syncCanvasSize 必须每帧处理固定 renderSize（嵌入宿主固定档与切档都在循环内收敛，issue #42）",
+  );
 }
 
 // 库形态重挂（setRenderDpr / restore）不得复用已 loseContext 的画布。

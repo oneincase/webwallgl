@@ -399,6 +399,19 @@ export type MountOptions = {
    */
   renderDpr?: number;
   /**
+   * 固定渲染 backing store（物理像素，issue #42）。`null`/缺省 = 现状（每帧按
+   * CSS 尺寸 × `renderDpr` 对齐）。指定后每帧改为对齐该尺寸、不再量 CSS 尺寸
+   * 也不乘 DPR —— 适合嵌入可拖拽缩放卡片 + CSS `object-fit: cover` 裁切的宿主：
+   * 拖拽期间 backing store 恒定，不再每帧重分配 WebGL/FBO（闪烁/卡顿根因）。
+   *
+   * - 长边超 4096 等比回收（按 renderSize 自身长边，与窗口尺寸无关）；
+   * - 本尺寸宽高比与元素 CSS 宽高比不一致时画面会被 CSS 拉伸变形，宿主必须
+   *   自行用 cover/contain 裁切；
+   * - 运行时切清晰度档走 `SceneInstance.setRenderSize`（就地生效，**不重挂载**，
+   *   与 `setRenderDpr` 的重挂语义不同）；`null` 回到自动跟随档。
+   */
+  renderSize?: { width: number; height: number } | null;
+  /**
    * 视频纹理上传倍率：0/缺省 = 自动（帧率守门按实测帧率压，见 quality.ts），
    * 正数 = 固定（1 = 不压最清晰、0.5 = 半幅最省）。显式值优先于自动下坡。
    *
@@ -659,6 +672,14 @@ export type SceneInstance = {
   setVolume(volume: number): void;
   /** 改 DPR 需重建画布尺寸，内部自动重挂当前场景 */
   setRenderDpr(dpr: number): void;
+  /**
+   * 固定渲染 backing store（issue #42）：传 `{width,height}` 物理像素锁定渲染
+   * 分辨率（宿主用 CSS object-fit 自行裁切），传 `null` 回到自动跟随档。
+   * **就地生效，不重挂载**（与 setRenderDpr 不同）：渲染循环下一帧
+   * syncCanvasSize 收敛，画布不丢 context。换场景/load() 之后保持
+   * （与 setQuality 同纪律，合并进挂载选项）。
+   */
+  setRenderSize(size: { width: number; height: number } | null): void;
 
   /**
    * 渲染质量设置热更（抗锯齿、粒子、后处理与超分档位）。

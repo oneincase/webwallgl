@@ -19,6 +19,7 @@
     "wwl": "node tools/wwl/cli.mjs",
     "check:corpus": "node scripts/check-corpus.mjs",
     "check:wallpaper": "node scripts/check-wallpaper.mjs",
+    "verify:render-size": "node scripts/verify-render-size.mjs",
     "check:wallpaper:render": "node scripts/check-wallpaper.mjs --render",
     "wwl:mcp": "node tools/wwl/mcp.mjs",
     "verify:agent:finale": "node scripts/verify-agent-finale.mjs",

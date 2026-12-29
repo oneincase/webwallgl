@@ -72,6 +72,15 @@ export type WallpaperConfig = {
   /** 渲染分辨率 DPR：0（默认）=自动跟随设备 DPR（Retina 原生清晰）；正数=目标
    *  DPR，可高于设备上报值（宿主 WKWebView 误报 1 时仍能超采样）；调低省显存。 */
   renderDpr?: number;
+  /**
+   * 固定渲染 backing store（物理像素，issue #42）。`null`/缺省 = 现状（每帧按
+   * CSS 尺寸 × DPR 对齐）。指定后 `syncCanvasSize` 改为对齐该尺寸、不再量 CSS
+   * 尺寸也不乘 DPR —— 嵌入宿主（可拖拽缩放的卡片 + CSS `object-fit: cover`）
+   * 据此锁死 backing store，拖拽期间不再每帧重分配 WebGL/FBO。
+   * 长边超 4096 等比回收（按 renderSize 自身长边，与窗口尺寸无关）。
+   * 运行时热更走 `SceneInstance.setRenderSize`（就地生效，不重挂载）。
+   */
+  renderSize?: { width: number; height: number } | null;
   /** 场景壁纸帧率上限（30/60/120），越低 GPU 占用越低；默认 60 */
   sceneFps?: number;
   /**

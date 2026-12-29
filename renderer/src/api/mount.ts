@@ -7,6 +7,7 @@ import {
   fitObjectFit,
   frameStats,
   normalizeFit,
+  normalizeRenderSize,
   occlusionCfgOf,
   pushOcclusion,
   reportDiag,
@@ -98,6 +99,11 @@ async function resolveMountConfig(
 
     // 0 = 自动跟随设备 DPR（Retina 原生清晰，默认）；显式正数 = 目标 DPR
     renderDpr: o.renderDpr ?? 0,
+    // [issue #42] 固定渲染 backing store（物理像素）。null/缺省 = 每帧按 CSS 尺寸
+    // × DPR 对齐（现状）；指定后 syncCanvasSize 每帧对齐该尺寸。规范化在消费方
+    // （shell.normalizeRenderSize / syncCanvasSize）—— 本函数会被 verify-media
+    // 抽出来脱离 import 单独执行，这里不引依赖，非法值由消费方安全回落自动档。
+    renderSize: o.renderSize ?? null,
     // 视频纹理上传倍率：0 = 自动（帧率守门按实测压）；正数 = 固定（1 = 不压）。
     // 原样透传，规范化在消费方（scene-mount 走 normalizeVideoTexScale）。
     videoTexScale: o.videoTexScale ?? 0,
@@ -735,6 +741,16 @@ export function createScene(
     setRenderDpr(dpr: number) {
       rt.cfg.renderDpr = dpr;
       remountCurrent();
+    },
+
+    // [issue #42] 固定渲染档热更：**就地生效，不重挂载**（与 setRenderDpr 不同）——
+    // 改 canvas.width/height 只清 drawing buffer 不丢 context，渲染循环下一帧
+    // syncCanvasSize 就地收敛。传 null 回到自动跟随档。与 setQuality 同纪律
+    // 合并进 currentOptions —— load() 换场景、restore() 重挂之后仍保持。
+    setRenderSize(size) {
+      const n = normalizeRenderSize(size);
+      currentOptions = { ...currentOptions, renderSize: n };
+      rt.cfg.renderSize = n;
     },
 
     // 质量设置热更：就地生效不重挂载（与 setRenderDpr 不同）。与 setAudio 同纪律

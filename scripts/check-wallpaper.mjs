@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const jobs = ["wwl", "wwl-mcp", "wwl-assets"];
+// [issue #42] renderSize 固定渲染档单测（纯 Node，无需浏览器）
+jobs.push("render-size");
 if (process.argv.includes("--render"))
   jobs.push(
     "wwl-preview",

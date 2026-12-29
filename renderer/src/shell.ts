@@ -49,6 +49,21 @@ export function effectiveDpr(rt: Runtime, cfg?: WallpaperConfig): number {
   return Math.max(0.25, Math.min(target, byCap));
 }
 
+/**
+ * 规范化固定渲染档（issue #42）。null/缺省/非法（非有限、<1）返回 null（回自动
+ * 跟随档）；长边超 MAX_BACKING_EDGE 等比收 —— 按 renderSize 自身长边算，不按
+ * window 长边（嵌入卡片可能远小于窗口，effectiveDpr 的窗口基准不适用）。
+ * 返回整数像素，直接就是最终 backing store 尺寸（不乘 DPR）。
+ */
+export function normalizeRenderSize(size?: { width?: number; height?: number } | null): { width: number; height: number } | null {
+  if (!size) return null;
+  const w = Math.round(Number(size.width));
+  const h = Math.round(Number(size.height));
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 1 || h < 1) return null;
+  const scale = Math.min(1, MAX_BACKING_EDGE / Math.max(w, h));
+  return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
+}
+
 // [we-scene patch 2026-09-20] 资源分辨率倍率（清晰度 → 贴图尺寸）实现见 resource-scale.ts
 // 规范化显示模式：兼容旧会话里的 fill（=拉伸）与 fit（=适应）。
 // 旧 fill 是"忽略宽高比铺满"（会被拉伸变形），默认迁移到 cover 修复，不再默认拉伸。
@@ -1153,6 +1168,17 @@ function clearSceneDebugGlobals(rt: Runtime) {
  * 容器改尺寸，若不改这里，相机仍按旧宽高比裁切，再被 CSS 拉伸 —— 画面变形。
  */
 export function syncCanvasSize(rt: Runtime, canvas: HTMLCanvasElement, cfg?: WallpaperConfig): boolean {
+  // [issue #42] 固定渲染档：renderSize 即最终物理像素，不量 CSS 尺寸、不乘 DPR。
+  // 判断仍在**每帧**的本函数内（verify-arch 守卫要求调用点每帧执行）：运行时
+  // setRenderSize / updateOptions 切档在下一帧就地收敛 —— 改 canvas.width/height
+  // 只清 drawing buffer 不丢 context，无需 setRenderDpr 那套换 canvas 的重挂。
+  const fixed = normalizeRenderSize(cfg?.renderSize ?? rt.cfg?.renderSize);
+  if (fixed) {
+    if (canvas.width === fixed.width && canvas.height === fixed.height) return false;
+    canvas.width = fixed.width;
+    canvas.height = fixed.height;
+    return true;
+  }
   const dpr = effectiveDpr(rt, cfg);
   const w = Math.max(1, Math.round((canvas.clientWidth || window.innerWidth || 1) * dpr));
   const h = Math.max(1, Math.round((canvas.clientHeight || window.innerHeight || 1) * dpr));
