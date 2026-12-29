@@ -430,6 +430,38 @@ function env(dpr, w, h) {
       /COMPRESSED_RGBA_S3TC_DXT1_EXT/.test(glUtilSrc) && !/COMPRESSED_RGB_S3TC_DXT1_EXT/.test(glUtilSrc),
       "DXT1 必须映射 RGBA_S3TC_DXT1 变体（RGB 变体丢 1-bit alpha → 透明区不透明黑块）",
     );
+    const { compressedFormatFor } = await import(
+      pathToFileURL(join(ROOT, "renderer/vendor/we-scene/render/gl-util.js")).href
+    );
+    const requested = [];
+    const bptcOk = compressedFormatFor(
+      {
+        getExtension(name) {
+          requested.push(name);
+          return name === "EXT_texture_compression_bptc"
+            ? { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8e8c }
+            : null;
+        },
+      },
+      12,
+    );
+    const bptcWrong = compressedFormatFor(
+      {
+        getExtension(name) {
+          return name === "WEBGL_compressed_texture_bptc"
+            ? { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8e8c }
+            : null;
+        },
+      },
+      12,
+    );
+    check(
+      requested.includes("EXT_texture_compression_bptc") &&
+        bptcOk?.internalFormat === 0x8e8c &&
+        bptcOk?.blockBytes === 16 &&
+        bptcWrong === null,
+      "BC7 (format=12) 必须查询标准 WebGL 扩展 EXT_texture_compression_bptc（而非不存在的 WEBGL_compressed_texture_bptc）",
+    );
   }
   const pshSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/particle-shaders.js"), "utf8");
   check(/u_albedoR8 == 1 \? t\.r : t\.a/.test(pshSrc), "粒子 shader 必须为 R8 直传补 WE 语义映射（rgb 白、形状取 .r）");
