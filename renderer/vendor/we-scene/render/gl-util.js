@@ -342,7 +342,7 @@ export function compressedFormatFor(gl, format) {
     return e ? { internalFormat: e.COMPRESSED_RGBA_S3TC_DXT5_EXT, blockBytes: 16 } : null
   }
   if (f === 12) {
-    const e = gl.getExtension('WEBGL_compressed_texture_bptc')
+    const e = gl.getExtension('EXT_texture_compression_bptc')
     return e ? { internalFormat: e.COMPRESSED_RGBA_BPTC_UNORM_EXT, blockBytes: 16 } : null
   }
   // ETC1/ETC2 在 WebGL2 里是核心格式（无需扩展）
