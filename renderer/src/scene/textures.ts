@@ -867,9 +867,9 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     } else {
       const rawPix = parsedTex?.images?.[0]?.[0];
       const keepFrames = hasSpriteTexFrames(parsedTex, name);
-      const rawSkip =
-        (!!parsedTex?.frames?.list?.length && keepFrames) ||
-        isSmallTexture(Number(rawPix?.width || 0), Number(rawPix?.height || 0));
+      const hasFrames = !!parsedTex?.frames?.list?.length && keepFrames;
+      const smallTex = isSmallTexture(Number(rawPix?.width || 0), Number(rawPix?.height || 0));
+      const rawSkip = hasFrames || smallTex;
       noScale = rawSkip;
       const R = rawSkip ? 1 : normalizedResScale(name);
       const target = texTargetLong(R, parsedTex, name, noScale);
@@ -877,11 +877,15 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       {
         const cInfo = texCompressOn ? rnd.compressedFormatFor(renderer.gl, parsedTex?.format) : null;
         const cMips = parsedTex?.images?.[0];
-        if (cInfo && cMips && cMips.length && !(Number(parsedTex?.flags) & 0x40) && !rawSkip) {
+        if (cInfo && cMips && cMips.length && !(Number(parsedTex?.flags) & 0x40) && !smallTex) {
           const cLevels: Array<{ width: number; height: number; data: Uint8Array }> = [];
           let cOk = true;
-          const cW0raw = Math.max(1, Math.floor(Number(parsedTex?.width || cMips[0].width) / 2 ** baseLevel));
-          const cH0raw = Math.max(1, Math.floor(Number(parsedTex?.height || cMips[0].height) / 2 ** baseLevel));
+          // 序列帧图集（hasFrames）按 mip0 完整画布上传，不按 parsedTex.width/height 裁剪：
+          // 部分 .tex 的头部声明尺寸是单帧宽高而非整张图集宽高（如 1444077782）。
+          const srcW = hasFrames ? cMips[0].width : Number(parsedTex?.width || cMips[0].width);
+          const srcH = hasFrames ? cMips[0].height : Number(parsedTex?.height || cMips[0].height);
+          const cW0raw = Math.max(1, Math.floor(srcW / 2 ** baseLevel));
+          const cH0raw = Math.max(1, Math.floor(srcH / 2 ** baseLevel));
           const cW0 = Math.min(cMips[baseLevel].width, Math.ceil(cW0raw / 4) * 4);
           const cH0 = Math.min(cMips[baseLevel].height, Math.ceil(cH0raw / 4) * 4);
           for (let i = 0; i < cMips.length - baseLevel; i++) {
