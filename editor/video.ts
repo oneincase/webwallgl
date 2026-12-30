@@ -152,6 +152,7 @@ export function videoLayerFiles(slug: string, v: Pick<VideoInput, "width" | "hei
             passes: [
               {
                 blending: "translucent",
+                combos: { VERSION: 2 },
                 cullmode: "nocull",
                 depthtest: "disabled",
                 depthwrite: "disabled",

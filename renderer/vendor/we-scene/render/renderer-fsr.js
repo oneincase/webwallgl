@@ -252,11 +252,12 @@ export function createFsrController(gl, glReg, deps) {
       if (deps.isLayerOffscreen(layer, cam)) continue
       const prevMvp = reset ? mvp : previous.layers[index].mvp
       if (stationary && prevMvp !== mvp && mvp.some((value, i) => value !== prevMvp[i])) stationary = false
+      const baseCol = layer.ignoreLayerColor ? [1, 1, 1] : layer.color
       draws.push({
         texture,
         mvp,
         prevMvp,
-        color: [layer.color[0] * layer.brightness, layer.color[1] * layer.brightness, layer.color[2] * layer.brightness, layer.alpha],
+        color: [baseCol[0] * layer.brightness, baseCol[1] * layer.brightness, baseCol[2] * layer.brightness, layer.alpha],
         depth: fsrModsCache.fsr31LayerDepth(index, layers.length),
       })
     }

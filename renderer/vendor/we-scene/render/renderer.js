@@ -2395,10 +2395,11 @@ export function createRenderer(canvas, opts = {}) {
     // 0.3 灰被 color4 与 shader 各乘一次（0.94²≈0.88 偏暗）；非 LIGHTING 层
     // shader 不读该 uniform（#if LIGHTING=0），ambient 仍在 color4 侧应用。
     const amb = layer.lightingEnabled ? [1, 1, 1] : layerColorAmbient(layer.lightingEnabled, sceneAmbient)
+    const baseCol = layer.ignoreLayerColor ? [1, 1, 1] : layer.color
     const color4 = [
-      layer.color[0] * layer.brightness * amb[0],
-      layer.color[1] * layer.brightness * amb[1],
-      layer.color[2] * layer.brightness * amb[2],
+      baseCol[0] * layer.brightness * amb[0],
+      baseCol[1] * layer.brightness * amb[1],
+      baseCol[2] * layer.brightness * amb[2],
       layer.alpha,
     ]
     // [we-scene patch] 后处理关档：效果列表置空，落入下方既有的「无效果直接

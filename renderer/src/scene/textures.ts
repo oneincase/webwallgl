@@ -56,6 +56,29 @@ export function applyBuiltinMatTint(layer: RuntimeLayer): void {
   layer.alpha = base.alpha * tAlpha;
 }
 
+/**
+ * 官方 `genericimage.frag` 永不读取 `g_Color4`；`genericimage2.frag` 仅在定义 `VERSION`
+ * combo（`>= 2`）时才乘 `g_Color4`，缺省走 `#ifndef VERSION` 分支（只乘 `g_Brightness`
+ * 与 `g_UserAlpha`）。旧版场景若 `scene.json` 残留 `color: "0 0 0"`，官方 WE 不会变黑。
+ */
+export function materialIgnoresLayerColor(material: RuntimeMaterialDoc | null): boolean {
+  const pass0 = material?.passes?.[0];
+  if (!pass0) return false;
+  const sh = typeof pass0.shader === "string" ? pass0.shader.toLowerCase() : "";
+  if (sh === "genericimage") return true;
+  if (sh !== "genericimage2") return false;
+  const combos = pass0.combos;
+  if (combos && typeof combos === "object") {
+    for (const k of Object.keys(combos)) {
+      if (k.toLowerCase() === "version") {
+        const ver = Number(combos[k]);
+        return !Number.isFinite(ver) || ver < 2;
+      }
+    }
+  }
+  return true;
+}
+
 /** 把 `generic4` / v1 `genericimage*` 材质常量折入图层自身字段（保留 `tintBase` 供热更重折） */
 export function attachBuiltinMatTint(layer: RuntimeLayer, material: RuntimeMaterialDoc | null, allowTint = true): void {
   if (!allowTint) return;
@@ -1335,6 +1358,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       }
       const texName = texSlots[0];
       layer.materialBlending = typeof pass?.blending === "string" ? pass.blending : null;
+      layer.ignoreLayerColor = materialIgnoresLayerColor(material);
       if (pass?.combos) {
         for (const k of Object.keys(pass.combos)) {
           const kl = k.toLowerCase();

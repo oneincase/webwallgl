@@ -391,6 +391,7 @@ export type RuntimeLayer = {
   textureName?: string | null;
   solid?: boolean;
   materialBlending?: string | null;
+  ignoreLayerColor?: boolean;
   spriteSheet?: boolean;
   lightingEnabled?: boolean;
   lightShader?: string;
