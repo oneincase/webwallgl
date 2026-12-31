@@ -83,7 +83,9 @@ export function createArt(input, out, removeBorder) {
       layer &&
         typeof layer.file === "string" &&
         /^[^/\\\0]+\.png$/i.test(layer.file) &&
-        Object.keys(layer).every((k) => ["name", "file", "crop", "rect", "depth", "removeBorder"].includes(k)),
+        Object.keys(layer).every((k) =>
+          ["name", "file", "crop", "rect", "depth", "removeBorder", "lockTransforms"].includes(k),
+        ),
       "INVALID_ART",
       "只接受清单同目录的 PNG 与已知图层字段",
     );
@@ -166,6 +168,7 @@ export function createArt(input, out, removeBorder) {
       passes: [
         {
           shader: "genericimage2",
+          combos: { VERSION: 2 },
           blending: "translucent",
           cullmode: "nocull",
           depthtest: "disabled",
@@ -179,6 +182,7 @@ export function createArt(input, out, removeBorder) {
       id,
       name,
       image,
+      ...(layer.lockTransforms === true ? { locktransforms: true } : {}),
       origin: [x + W / 2, height - y - H / 2, 0].join(" "),
       scale: "1 1 1",
       angles: "0 0 0",

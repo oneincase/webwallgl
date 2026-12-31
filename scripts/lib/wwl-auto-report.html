@@ -1,0 +1,57 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>单图人物分层 · 对照实验</title>
+<style>
+*{box-sizing:border-box}body{margin:4vw auto;max-width:1320px;padding:0 3vw;background:#11161c;color:#eff2ed;font:15px/1.6 system-ui;font-variant-numeric:tabular-nums}
+h1{font-size:clamp(26px,4vw,52px);line-height:1.15;margin:16px 0}h2{font-size:22px;margin:32px 0 12px}p,small{color:#aeb8bc}header,a,strong{color:#82debf}button{cursor:pointer;background:#202934;border:1px solid #415063;border-radius:7px;padding:9px 18px;margin:3px;color:inherit;font:inherit}
+button.active,tr.active{background:#91e0c0;color:#102128}nav{margin:22px 0}.metrics,.grid,.detail{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr))}.metrics{grid-template-columns:repeat(6,minmax(0,1fr))}
+article,figure{margin:0;padding:13px;background:#1c252e;border-radius:10px}b{font-size:24px;display:block}figure img{width:100%;height:clamp(160px,22vw,325px);object-fit:contain;display:block;margin:0 0 8px}figcaption{text-align:center}.detail{grid-template-columns:1fr 1fr 1fr}canvas{display:block;background:repeating-conic-gradient(#2c3542 0 25%,#222935 0 50%) 0/18px 18px;width:100%;height:280px;object-fit:contain}
+table{width:100%;border-collapse:collapse;text-align:right}td,th{border-bottom:1px solid #324251;padding:8px}th{background:#26313b;position:sticky;top:0}td:first-child,th:first-child{text-align:left}tbody tr{cursor:pointer}tbody tr:hover{box-shadow:inset 0 0 0 2px #91e0c0}.scroll{overflow:auto;max-height:330px;margin-top:16px}footer{padding:14px 0;color:#adb8bc}
+@media(max-width:850px){.metrics{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr 1fr}.detail{grid-template-columns:1fr}td,th{white-space:nowrap}}
+</style>
+<header>WEBWALLGL　/　LOCAL BENCHMARK</header><h1>单张人物原画，能拆回多少层？</h1>
+<p>从原工程取人物贴图合成灰底原画，另用原工程背景贴图复测。模型仅接收 RGB，输出透明部件和补绘。评分程序再读取原分层，独立配对。</p>
+<nav id="tabs"></nav><div id="stats" class="metrics"></div>
+<p id="note"></p><div class="grid" id="grid"></div>
+<p>原分层与预测图中同色表示匹配。灰色为未匹配的预测层。补绘图中绿色表示命中，橙色表示多补。多层重叠时以数值为准。</p>
+<h2 id="caption"></h2><div class="detail"><figure><canvas></canvas><figcaption>原工程完整部件</figcaption></figure><figure><canvas></canvas><figcaption>自动拆分与补绘</figcaption></figure><figure><canvas></canvas><figcaption>算法推测的遮挡区</figcaption></figure></div>
+<p>点击表格换部件，三幅图共用同一裁切范围。未匹配的部件保留空白。</p>
+<div class="scroll"><table><thead><tr><th>原部件</th><th>预测层 ID</th><th>可见 IoU</th><th>完整 IoU</th><th>遮挡像素</th><th>恢复像素</th><th>补绘 MAE</th></tr></thead><tbody></tbody></table></div>
+<footer id="links"></footer>
+<h2>如何读这些数字</h2>
+<p>按透明度 ≥ 128 取前景，最前层拥有可见像素。用匈牙利算法最大化可见区域 IoU 总和，低于 0.10 的配对舍弃。未匹配可见层记 0。按各层可见面积加权，另列每层等权的均值。完全被挡住的层不参与可见均值，但计入遮挡分母。</p>
+<p>遮挡召回率 = 正确恢复的层像素数 ÷ 原被遮挡层像素数。补绘精确率 = 正确恢复的层像素数 ÷ 所有补绘层像素数。色差只比较同一部件同时判为遮挡的交集，计算 RGB 通道绝对误差均值（0–255），并与直接复制合成图同一位置对照。静帧复合误差不衡量拆分准确性。</p>
+<p>静态贴图按局部坐标取整、最长边约 1400 像素。未执行原脚本、木偶姿态、特效或镜头。这些是本机工程对照，不能当作通用模型精度。</p>
+<script>
+const cases=__CASES__;
+const $=s=>document.querySelector(s), pct=v=>(100*v).toFixed(1)+'%', num=v=>v==null?'—':v.toFixed(1);
+let generation=0;
+function show(i){
+ const {id,title,s,gt,parts}=cases[i];
+ document.querySelectorAll('button').forEach((el,k)=>el.classList.toggle('active',k===i));
+ $('#stats').innerHTML=[['原层 / 预测',s.reference+' / '+s.predicted],['可见加权 IoU',pct(s.weightedIoU)],['可见等权 IoU',pct(s.macroIoU)],['IoU ≥ 0.5',s.above50+' / '+s.visibleLayers],['遮挡召回率',pct(s.recall)],['补绘精确率',pct(s.precision)]].map(([t,v])=>'<article><small>'+t+'</small><b>'+v+'</b></article>').join('');
+ $('#note').textContent='轮廓 IoU '+pct(s.fgIoU)+'　·　命中区补绘 MAE '+num(s.mae)+'，直接复制 '+num(s.copyMAE)+'　·　原位复合最大误差 '+s.maxError+(id==='3655429099'?'　·　压力样本，静态叠图的手与衣袖已有错位。':id.endsWith('painted')?'　·　背景使用原工程背景贴图，缩放至测试画布。':'');
+ $('#grid').innerHTML=['input','truth','auto','fill'].map((n,k)=>'<figure><a href="'+id+'/'+n+'.png"><img src="'+id+'/'+n+'.png"></a><figcaption>'+['单张输入','原工程可见层','预测可见层','补绘位置'][k]+'</figcaption></figure>').join('');
+ $('#links').innerHTML='<a href="'+id+'/prediction/art/layers.psd">分层 PSD</a>　<a href="'+id+'/prediction/analysis.json">拆分分析</a>　<a href="'+id+'/score.json">评分 JSON</a>　<a href="'+id+'/prediction/original/scene.pkg">Scene 包</a>';
+ $('tbody').replaceChildren();
+ s.rows.forEach((r,j)=>{
+  const tr=$('tbody').insertRow();
+  [r.name,r.pred??'—',r.visible?pct(r.iou):'全遮挡',pct(r.fullIoU),r.hidden,r.hit,num(r.mae)].forEach(t=>tr.insertCell().textContent=t);
+  tr.tabIndex=0;tr.onkeydown=e=>{if(e.key==='Enter')tr.click()};
+  tr.onclick=()=>{
+   const g=++generation;document.querySelectorAll('tbody tr').forEach(el=>el.classList.toggle('active',el===tr));
+   $('#caption').textContent=r.name+'　/　'+(r.pred?'预测层 '+r.pred:'未匹配');
+   const ref=gt[j].rect,p=r.pred?parts[r.pred-2]:null, q=p?p.rect:ref;
+   const x=Math.min(q[0],ref[0]),y=Math.min(q[1],ref[1]);
+   const w=Math.max(q[0]+q[2],ref[0]+ref[2])-x,h=Math.max(q[1]+q[3],ref[1]+ref[3])-y;
+   document.querySelectorAll('canvas').forEach((c,k)=>{
+    c.width=w;c.height=h;if(k&&!p)return;
+    const img=new Image(),pos=k?q:ref;
+    img.onload=()=>{if(g===generation)c.getContext('2d').drawImage(img,pos[0]-x,pos[1]-y)};
+    img.src=id+'/'+(k?'prediction/art/'+(k===1?'subject-'+(r.pred-1)+'.png':p.gap):'reference/part-'+j+'.png');
+   });
+  };
+ });
+ $('tbody').rows[s.rows.findIndex(r=>r.hit===Math.max(...s.rows.map(v=>v.hit)))].click();
+}
+cases.forEach(({title},i)=>{const b=document.createElement('button');b.textContent=title;b.onclick=()=>show(i);$('#tabs').append(b)});show(0);
+</script></html>

@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>人物精拆 · 两轮对比</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 4vw auto;
+      max-width: 1320px;
+      padding: 0 3vw;
+      background: #11161c;
+      color: #eff2ed;
+      font: 15px/1.6 system-ui;
+      font-variant-numeric: tabular-nums;
+    }
+    h1 {
+      font-size: clamp(26px, 4vw, 52px);
+      line-height: 1.15;
+      margin: 16px 0;
+    }
+    h2 {
+      font-size: 22px;
+      margin: 32px 0 12px;
+    }
+    p,
+    small {
+      color: #aeb8bc;
+    }
+    header,
+    a,
+    strong {
+      color: #82debf;
+    }
+    button {
+      cursor: pointer;
+      background: #202934;
+      border: 1px solid #415063;
+      border-radius: 7px;
+      padding: 9px 18px;
+      margin: 3px;
+      color: inherit;
+      font: inherit;
+    }
+    button.active,
+    tr.active {
+      background: #91e0c0;
+      color: #102128;
+    }
+    nav {
+      margin: 22px 0;
+    }
+    .metrics,
+    .grid,
+    .detail {
+      display: grid;
+      gap: 12px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .metrics {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    article,
+    figure {
+      margin: 0;
+      padding: 13px;
+      background: #1c252e;
+      border-radius: 10px;
+    }
+    b {
+      font-size: 24px;
+      display: block;
+    }
+    figure img {
+      width: 100%;
+      height: clamp(160px, 22vw, 325px);
+      object-fit: contain;
+      display: block;
+      margin: 0 0 8px;
+    }
+    figcaption {
+      text-align: center;
+    }
+    .detail {
+      grid-template-columns: 1fr 1fr 1fr;
+    }
+    canvas {
+      display: block;
+      background: repeating-conic-gradient(#2c3542 0 25%, #222935 0 50%) 0/18px 18px;
+      width: 100%;
+      height: 280px;
+      object-fit: contain;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: right;
+    }
+    td,
+    th {
+      border-bottom: 1px solid #324251;
+      padding: 8px;
+    }
+    th {
+      background: #26313b;
+      position: sticky;
+      top: 0;
+    }
+    td:first-child,
+    th:first-child {
+      text-align: left;
+    }
+    tbody tr {
+      cursor: pointer;
+    }
+    tbody tr:hover {
+      box-shadow: inset 0 0 0 2px #91e0c0;
+    }
+    .scroll {
+      overflow: auto;
+      max-height: 330px;
+      margin-top: 16px;
+    }
+    footer {
+      padding: 14px 0;
+      color: #adb8bc;
+    }
+    @media (max-width: 850px) {
+      .metrics {
+        grid-template-columns: repeat(3, 1fr);
+      }
+      .grid {
+        grid-template-columns: 1fr 1fr;
+      }
+      .detail {
+        grid-template-columns: 1fr;
+      }
+      td,
+      th {
+        white-space: nowrap;
+      }
+    }
+  </style>
+  <header>WEBWALLGL　/　人物精拆　·　优化前 → 优化后</header>
+  <h1>同一张原画，两次拆分</h1>
+  <p id="scope"></p>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>原工程类别</th>
+          <th>可见层</th>
+          <th>加权 IoU</th>
+          <th>等权 IoU</th>
+          <th>IoU ≥ 0.5</th>
+          <th>遮挡召回</th>
+          <th>命中区 MAE ↓</th>
+        </tr>
+      </thead>
+      <tbody id="all"></tbody>
+    </table>
+  </div>
+  <p>
+    按原层名称分组，手与手臂含整袖，不含独立装饰。IoU 衡量一对一配对的轮廓，未匹配记零。MAE
+    只计算各轮正确命中的遮挡区，两轮命中范围会变。
+  </p>
+  <p id="overall"></p>
+  <nav id="tabs"></nav>
+  <p id="note"></p>
+  <p id="control"></p>
+  <div class="grid" id="grid"></div>
+  <p>同色为配对，灰色为未匹配。点击图层行检查同一位置的透明素材。空白表示未配对。</p>
+  <section id="digits"></section>
+  <h2 id="caption"></h2>
+  <div class="detail">
+    <figure>
+      <canvas></canvas>
+      <figcaption>原工程</figcaption>
+    </figure>
+    <figure>
+      <canvas></canvas>
+      <figcaption>优化前</figcaption>
+    </figure>
+    <figure>
+      <canvas></canvas>
+      <figcaption>优化后</figcaption>
+    </figure>
+  </div>
+  <p id="info"></p>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>原始部件</th>
+          <th>可见 IoU</th>
+          <th>完整 IoU</th>
+          <th>正确补绘像素</th>
+          <th>补绘 MAE ↓</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <footer><a href="index.html">新版逐层补绘图与 PSD</a>　<a href="comparison.json">对比数据</a></footer>
+  <script>
+    const { cases, summary, common, ablation, details } = __DATA__;
+    const $ = (s) => document.querySelector(s),
+      pct = (n) => (n == null ? "—" : (100 * n).toFixed(1) + "%"),
+      num = (n) => (n == null ? "—" : n.toFixed(1));
+    function row(id, cells) {
+      const tr = $(id).insertRow();
+      for (const cell of cells) tr.insertCell().textContent = cell;
+      return tr;
+    }
+    function compare(a, b) {
+      return (key, fmt = pct) => fmt(a[key]) + " → " + fmt(b[key]);
+    }
+    for (const [title, [a, b]] of Object.entries(summary)) {
+      const f = compare(a, b);
+      row("#all", [
+        title,
+        a.visibleLayers,
+        f("weighted"),
+        f("macro"),
+        f("above50", String),
+        f("recall"),
+        f("mae", num),
+      ]);
+    }
+    const primary = cases.filter((c) => !c.id.endsWith("painted")).map((c) => c.id);
+    $("#scope").textContent =
+      (cases.every((c)=>c.fusion) ? "原精拆 → 混合精拆 · 仅隐藏区域可混入生成色，独立手指仍按局部轮廓与关节划分。" : cases.every((c) => c.model === "see-through-v3")
+        ? "自动精拆 → See-through · 可见像素对齐后评测，语义大层与原工程粒度可能不同。"
+        : primary.includes("3396722575")
+          ? cases.some((c) => c.hands.some((h) => h.digitMethod === "palette"))
+            ? "手套专项复测 · 亚丝娜参与了本轮调优。"
+            : "留出验证 · 两个新增工程未参与本轮调优。"
+          : primary.includes("2816220722") || primary.includes("1522352870")
+            ? "上一轮留出工程 · 本轮复测。"
+            : "调优样本 · 灰底工程按可见像素汇总，原背景版单列。") + "两轮输入与原始贴图已逐张核对 SHA-256。";
+    function narrow(ids) {
+      const rows=ids.map(id=>details[id].thin);
+      const n=rows.reduce((s,row)=>s+row.total,0);
+      if (!n) return "";
+      return "细发区域归属命中 " + [0,1].map(i=>pct(rows.reduce((s,row)=>s+row.correct[i],0)/n)).join(" → ") +
+        "。取原发层可见区经短边 0.8% 半径开运算移除的部分，包含发尖和轮廓碎片。";
+    }
+    function depth(ids) {
+      const sum = (f) => ids.reduce((s, id) => s + f(details[id]), 0),
+        n = sum((r) => r.common),
+        total = sum((r) => r.total);
+      if (!total) return "";
+      const pair = (f) => [0, 1].map(f).join(" → ");
+      return (
+        "深层发束召回 " +
+        pair((i) => pct(sum((r) => r.deep[i]) / total)) +
+        (n ? "，共同命中色差 " + pair((i) => num(sum((r) => r.errors[i]) / (3 * n))) : "") +
+        "。按预测发束统计，深层误补 " +
+        pair((i) => sum((r) => r.depthEstimates[i].extra).toLocaleString()) +
+        " 像素。未匹配层按误补计。召回按原层、误补按预测层计算" +
+        "。深层指距同层可见区至少画布短边 1.5% 的被遮挡像素。"
+      );
+    }
+    function contact(ids) {
+      return ["cross", "grip"]
+        .map((key) => {
+          const rows = ids.map((id) => details[id][key]).filter(Boolean);
+          if (!rows.length) return "";
+          const sum = (f) => rows.reduce((n, r) => n + f(r), 0);
+          const total = sum((r) => r.total);
+          const beforeAfter = (f) => [0, 1].map(f).join(" → ");
+          const hits = (i) => sum((r) => r.hits[i]);
+          return (
+            (key === "cross" ? "发束相互遮挡" : "手臂遮挡剑身") +
+            "共 " +
+            total.toLocaleString() +
+            " 像素，正确补绘 " +
+            beforeAfter((i) => hits(i).toLocaleString()) +
+            "，命中区 MAE " +
+            beforeAfter((i) => (hits(i) ? num(sum((r) => r.errors[i]) / hits(i) / 3) : "—")) +
+            "。"
+          );
+        })
+        .join("");
+    }
+    function fixed(ids) {
+      const sum = (f) => ids.reduce((s, id) => s + f(common[id]), 0),
+        n = sum((r) => r.pixels),
+        pairs = sum((r) => r.pairs);
+      const pair = (f) => [0, 1].map(f).join(" → ");
+      const depth = pairs ? pair((i) => sum((r) => r.ordered[i]) + "/" + pairs) : "无可比层对";
+      const text =
+        "共同命中 " +
+        n.toLocaleString() +
+        " 像素，MAE " +
+        (n ? pair((i) => num(sum((r) => r.mae[i] * r.pixels) / n)) : "—") +
+        "。共同匹配且遮挡至少 32 像素的层对中，前后顺序正确 " +
+        depth +
+        "。";
+      if (!ids.every((id) => ablation[id])) return text;
+      const total = (key) =>
+        ids.reduce((s, id) => s + ablation[id][key] * ablation[id].pixels, 0) /
+        ids.reduce((s, id) => s + ablation[id].pixels, 0);
+      return (
+        text +
+        " 固定新版生成区，颜色延拓与 LaMa 的命中区 MAE 分别为 " +
+        num(total("extend")) +
+        " 和 " +
+        num(total("lama")) +
+        "。"
+      );
+    }
+    $("#overall").textContent = fixed(primary) + narrow(primary) + depth(primary) + contact(primary);
+    let generation = 0;
+    function show(i) {
+      const { a, b, id, base, parts, old, gt } = cases[i],
+        f = compare(a, b);
+      document.querySelectorAll("button").forEach((button, k) => button.classList.toggle("active", k === i));
+      $("#note").textContent =
+        "可见加权 IoU " +
+        f("weightedIoU") +
+        "　·　遮挡召回 " +
+        f("recall") +
+        "　·　补绘精确率 " +
+        f("precision") +
+        "　·　命中区 MAE " +
+        f("mae", num) +
+        (id === "3655429099" ? "　·　静态合成的手与袖口有错位。" : "");
+      $("#control").textContent = fixed([id]) + narrow([id]) + depth([id]) + contact([id]);
+      if (cases[i].fusion) {
+        const {hairPixels,digitPixels,rejected,extended,generated}=cases[i].fusion;
+        $("#control").textContent += ` 混合模式新增独立发束 ${cases[i].fusion.splitLocks ?? 0} 层，调整发束边界 ${hairPixels} 像素、指段 ${digitPixels} 像素，拒绝深层候选 ${rejected} 像素，延伸后发 ${extended} 像素，混入生成色 ${generated} 像素。复合最大误差 ${b.maxError}。`;
+      }
+      if(cases[i].previousFusion && cases[i].fusion) {
+        const traced=parts.reduce((sum,p)=>sum+(p.fillConfidence?.traced??0),0);
+        const fallback=parts.reduce((sum,p)=>sum+(p.fusion?.fallback??0),0);
+        $("#control").textContent += ` 本轮追踪交叉发束 ${traced} 像素，其中新增连接 ${cases[i].fusion.bridged??0} 像素。颜色延拓回退 ${fallback} 像素。`;
+        for(const hand of cases[i].hands) if(hand.cropScale) {
+          $("#control").textContent += ` 握持局部放大 ${hand.cropScale} 倍，指尖找回 ${hand.tipPixels} 像素。`;
+          if(hand.contactLayerId) $("#control").textContent += ` 横跨握持物的候选指段为图层 ${hand.contactLayerId}，指名待核对。`;
+        }
+      }
+      const panel = $("#digits"),
+        digits = details[id].digits;
+      panel.replaceChildren();
+      const flow=cases[i].fusion?.hairFlow;
+      if(flow){
+        const section=document.createElement("details");
+        const title=document.createElement("summary");
+        title.textContent=`发束骨架图 · 新增 ${flow.splits} 层 · 连接 ${flow.curves} 条曲线 · 新增补绘 ${flow.extended} 像素`;
+        const image=document.createElement("img");
+        image.src=id+"/prediction/art/see-through/flow.png";
+        image.alt="黄色为骨架，蓝色为新增分层轮廓，红色为遮挡连接";
+        image.style.maxWidth="100%";
+        const direction=document.createElement("img");
+        direction.src=id+"/prediction/art/see-through/orientation.png";
+        direction.alt="发丝方向场，色相为切线方向，亮度为局部方向一致性。";
+        direction.style.maxWidth="100%";
+        section.append(title,image.alt,image,direction.alt,direction);
+        panel.append(section);
+        for(const [key,label] of [["different","同色异束正确分开"],["same","同色同束保持连续"]]){
+          const pair=details[id].affinity?.[key];
+          if(pair?.total) $("#control").textContent+=` ${label} ${pair.correct.map(n=>pct(n/pair.total)).join(" → ")}（${pair.total} 对）。`;
+        }
+      }
+      if(flow?.net){
+        const section=document.createElement("details"), title=document.createElement("summary");
+        title.textContent=`网络预测 · 新增 ${flow.net.splits} 层 · 遮挡延伸 ${flow.net.extended} 像素 · 拒绝 ${flow.net.rejected} 像素`;
+        section.append(title);
+        const grid=document.createElement("div");
+        grid.className="grid";
+        for(const [file,name] of Object.entries({mask:"可见发区",orientation:"预测方向",endpoints:"根梢弱标注预测 · 绿根紫梢",edges:"实例接触边界",affinity:"垂直和水平跨束概率",occlusion:"存在被遮挡发层的概率"})){
+          const fig=document.createElement("figure"),img=document.createElement("img"),cap=document.createElement("figcaption");
+          img.src=id+"/prediction/art/see-through/strand_"+file+".png";
+          img.alt=name;
+          cap.textContent=name;
+          fig.append(img,cap);
+          grid.append(fig);
+        }
+        section.append(grid);
+        panel.append(section);
+      }
+      if (cases[i].model === "see-through-v3") {
+        const section = document.createElement("details"),
+          summary = document.createElement("summary");
+        const dir = id + "/prediction/art/see-through/";
+        summary.textContent =
+          "查看 See-through 原始图层和深度图 · 对齐前前景 MAE " +
+          num(cases[i].rawForegroundMAE) +
+          " · 低覆盖像素 " +
+          cases[i].uncovered.toLocaleString() +
+          " · 对齐后复合最大误差 " +
+          b.maxError;
+        section.append(summary);
+        const grid = document.createElement("div");
+        grid.className = "grid";
+        for (const [title, file] of [
+          ["对齐前合成", "prealignment"],
+          ["前发", "front hair"],
+          ["后发", "back hair"],
+          ["后发深度", "back hair_depth"],
+          ["面部", "face"],
+          ["上衣", "topwear"],
+          ["手部与手套", "handwear"],
+          ["独立物品", "objects"],
+        ]) {
+          const figure = document.createElement("figure"),
+            link = document.createElement("a"),
+            im = new Image(),
+            caption = document.createElement("figcaption");
+          link.href = im.src = dir + encodeURIComponent(file) + ".png";
+          link.append(im);
+          caption.textContent = title;
+          figure.append(link, caption);
+          grid.append(figure);
+        }
+        section.append(grid);
+        panel.append(section);
+      }
+      for (const probe of [
+        ...(details[id].probes ?? []),
+        ...(digits ? [{ name: "digits", title: "独立手指", values: digits }] : []),
+      ]) {
+        const digits = probe.values;
+        const h = document.createElement("h2"),
+          text = document.createElement("p"),
+          preview = new Image();
+        h.textContent =
+          probe.title + " · IoU ≥ 0.5 的数量 " + digits.map((d) => d.above50 + "/" + d.iou.length).join(" → ");
+        text.textContent =
+          "从左到右为人工粗标、优化前、优化后。只核对这只手可见的指段。原工程没有独立指层，指根和遮挡部分存在不确定性。";
+        preview.src = id + "/" + probe.name + ".png";
+        preview.style.width = "100%";
+        preview.style.maxWidth = "990px";
+        panel.append(h, text, preview);
+      }
+      if (b.fgIoU <= 0.9 || b.above50 < 1 || b.hits < 1) $("#note").textContent += "　·　未达到分层或遮挡验收阈值";
+      if (details[id].depthEstimates.some((r) => r.correct + r.extra)) {
+        const section = document.createElement("details"),
+          title = document.createElement("summary"),
+          map = new Image();
+        title.textContent = "展开深层发束补绘对照 · 左为优化前，右为优化后。绿色为命中，红色为误补，重叠处显示最上层";
+        map.src = id + "/deep-audit.png";
+        map.style.width = "100%";
+        section.append(title, map);
+        panel.append(section);
+      }
+      const granularity = cases[i].granularity;
+      const rejected = parts.reduce((n, p) => n + (p.fillConfidence?.rejected || 0), 0);
+      if (rejected) $("#note").textContent += "　·　发束低置信度过滤 " + rejected.toLocaleString() + " 像素";
+      if (granularity?.mode === "grouped") {
+        const link = document.createElement("a");
+        link.href = id + "/prediction/art/fine.png";
+        link.textContent = "候选 " + granularity.before + " 层合为 " + parts.length + " 层 · 查看合并前灰度 ID 图";
+        panel.append(link);
+      }
+      for (const hand of cases[i].hands) {
+        const message = document.createElement("p");
+        message.textContent =
+          "21 点手部候选 · 置信度 " +
+          pct(hand.score) +
+          " · " +
+          { joints: "关节引导", contour: "保留轮廓分指", review: "需人工复核" }[hand.mode] +
+          (hand.objectLayerId ? " · 握持物 ID " + hand.objectLayerId : "") +
+          (hand.backToFront
+            ? " · 由后到前 " + hand.backToFront.map((d) => ["拇指", "食指", "中指", "无名指", "小指"][d]).join("、")
+            : "");
+        panel.append(message);
+      }
+      const list = document.createElement("div");
+      list.style.cssText = "display:flex;flex-wrap:wrap;gap:10px";
+      for (const p of parts.filter((p) => p.parentLayerId || ["lock", "held"].includes(p.semantic))) {
+        const a = document.createElement("a"),
+          im = new Image();
+        a.href = im.src = id + "/prediction/art/subject-" + (p.layerId - 1) + ".png";
+        im.style.cssText = "width:100px;height:100px;object-fit:contain;display:block;background:#364354";
+        a.append(im, document.createTextNode(p.layerId + " · " + p.semantic));
+        list.append(a);
+      }
+      panel.append(list);
+      $("#grid").replaceChildren();
+      [id + "/input", id + "/truth", base + "/auto", id + "/auto"].forEach((path, k) => {
+        const figure = document.createElement("figure"),
+          image = new Image(),
+          cap = document.createElement("figcaption");
+        image.src = path + ".png";
+        cap.textContent = ["单张输入", "原工程可见层", "优化前", "优化后"][k];
+        figure.append(image, cap);
+        $("#grid").append(figure);
+      });
+      $("#rows").replaceChildren();
+      b.rows.forEach((r, j) => {
+        const prior = a.rows[j],
+          pair = compare(prior, r);
+        const tr = row("#rows", [
+          r.name,
+          r.visible ? pair("iou") : "全遮挡",
+          pair("fullIoU"),
+          pair("hit", String),
+          pair("mae", num),
+        ]);
+        tr.tabIndex = 0;
+        tr.onkeydown = (e) => {
+          if (e.key === "Enter") tr.click();
+        };
+        tr.onclick = () => {
+          const g = ++generation;
+          document.querySelectorAll("#rows tr").forEach((t) => t.classList.toggle("active", t === tr));
+          const p = parts[r.pred - 2],
+            q = old[prior.pred - 2];
+          $("#caption").textContent = r.name + "　·　" + pair("iou");
+          $("#info").textContent = p
+            ? p.name +
+              "　·　补绘 " +
+              p.fillMethod +
+              "　·　覆盖它的图层 ID " +
+              (p.coveredBy.map((v) => v.layerId).join("、") || "无")
+            : "新版未配对";
+          const layers = [gt[j], q, p],
+            rects = layers.filter(Boolean).map((v) => v.rect);
+          const x = Math.min(...rects.map((v) => v[0])),
+            y = Math.min(...rects.map((v) => v[1]));
+          document.querySelectorAll("canvas").forEach((canvas, k) => {
+            canvas.width = Math.max(...rects.map((v) => v[0] + v[2])) - x;
+            canvas.height = Math.max(...rects.map((v) => v[1] + v[3])) - y;
+            if (!layers[k]) return;
+            const img = new Image(),
+              v = layers[k].rect;
+            img.onload = () => {
+              if (g === generation) canvas.getContext("2d").drawImage(img, v[0] - x, v[1] - y);
+            };
+            img.src = k
+              ? (k === 1 ? base : id) + "/prediction/art/subject-" + (layers[k].layerId - 1) + ".png"
+              : id + "/reference/part-" + j + ".png";
+          });
+        };
+      });
+      const gain = b.rows.map((r, j) => r.visible * (r.iou - a.rows[j].iou));
+      $("#rows").rows[gain.indexOf(Math.max(...gain))].click();
+    }
+    cases.forEach(({ id }, i) => {
+      const b = document.createElement("button");
+      b.textContent =
+        {
+          3396722575: "黄泉",
+          3463520581: "亚丝娜",
+          1522352870: "NARUTO",
+          1637712891: "Project Fiora",
+          2816220722: "明日香",
+          3233141951: "红鸾樱落",
+          2704773569:"CITRUS",
+          3163060610:"星野",3219908811:"初音未来 · 胧月",
+          2828926240:"初音未来",
+          3195212886: "芙莉莲",
+          3655429099: "洛天依",
+          3243449890: "流萤",
+          2583870234: "雷电将军",
+          "2583870234-painted": "雷电将军 · 原背景",
+        }[id] || id;
+      b.onclick = () => show(i);
+      $("#tabs").append(b);
+    });
+    show(0);
+  </script>
+</html>

@@ -54,3 +54,61 @@ export function layeredPsd(layout, width, height, source, plate, parts) {
   );
   return bytes;
 }
+
+// Import a flat stack only. Reject unsupported compositing instead of silently
+// flattening groups, adjustment layers or masks and changing the artwork.
+export function readPartsPsd(bytes) {
+  check(
+    bytes.length >= 26 &&
+      bytes.length <= 128 * 1024 * 1024 &&
+      bytes.toString("ascii", 0, 4) === "8BPS" &&
+      bytes.readUInt16BE(4) === 1 &&
+      bytes.readUInt16BE(22) === 8 &&
+      bytes.readUInt16BE(24) === 3,
+    "INVALID_PSD",
+    "需要 128 MiB 以内的 RGB 8 位 PSD",
+  );
+  const width = bytes.readUInt32BE(18),
+    height = bytes.readUInt32BE(14);
+  check(
+    width > 0 && height > 0 && width <= 8192 && height <= 8192 && width * height <= 16777216,
+    "INVALID_PSD",
+    "PSD 画布超出限制",
+  );
+  const opts = { useImageData: true, skipCompositeImageData: true, skipThumbnail: true };
+  const meta = readPsd(bytes, { ...opts, skipLayerImageData: true });
+  const layers = meta.children;
+  check(layers?.length >= 2 && layers.length <= 64, "INVALID_PSD", "需要背景和独立的栅格部件");
+  let total = 0;
+  for (const [i, l] of layers.entries()) {
+    const w = l.right - l.left,
+      h = l.bottom - l.top;
+    total += w * h;
+    check(
+      !l.children &&
+        !l.hidden &&
+        !l.clipping &&
+        !l.mask &&
+        !l.vectorMask &&
+        !l.adjustment &&
+        !l.effects &&
+        !l.text &&
+        !l.placedLayer &&
+        l.blendMode === "normal" &&
+        l.opacity === 1 &&
+        (l.fillOpacity ?? 1) === 1 &&
+        l.left >= 0 &&
+        l.top >= 0 &&
+        l.right <= width &&
+        l.bottom <= height &&
+        w > 0 &&
+        h > 0 &&
+        total <= 33554432 &&
+        (i > 0 || (w === width && h === height)),
+      "UNSUPPORTED_PSD",
+      "需要画布内、可见、正常混合的栅格图层，首层铺满画布",
+      { index: i },
+    );
+  }
+  return readPsd(bytes, opts).children;
+}

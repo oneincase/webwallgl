@@ -4,6 +4,10 @@
 .LSOverride
 ._*
 
+# Python
+__pycache__/
+*.pyc
+
 # Node / 前端
 node_modules/
 dist/

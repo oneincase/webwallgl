@@ -13,6 +13,15 @@ description: 在 WebWallGL 仓库制作、修改、诊断和交付 Wallpaper Eng
 - 已有 Scene 用 `node tools/wwl/mcp.mjs --project "/绝对路径/源工程" --drafts "/绝对路径/独立草稿"`。保留源目录与摘要。先调 `wwl_inspect` 查看 summary、bindings、rigs，定位图层 ID、变换和属性占用。
 - 新原画用 `--assets "/绝对路径/素材"` 代替或补充 `--project`。从 `wwl_assets` 选择文件名。分层 JSON 或单张底图用 `wwl_init`，拆主体用 `wwl_decompose`，按需传 mask、plate、separate、psd。后续每次调用带上返回的 projectId。验证半透明边缘、补洞和 PSD 回读，完整切换姿态时必须有干净底图。
 
+## 人物精拆与绑定
+
+- 已有角色先用 `wwl_inspect({"scope":"parts"})` 按 ID 核对父链、共享模型、挂点和遮罩。通过 wwl_render 的 partView 对照 solo、chain、omit、masks，保护驱动层和替换姿态。
+- 只有单张人物 PNG 时，用 wwl_decompose 的 autoParts=true 和 psd=true 生成候选。依赖用 pnpm setup:wwl:auto 安装。先看 overview 的图层 ID 与 analysis.json 的 semantic 候选，按 coveredBy 确认前后关系，再按 fillMethod 和 gap 白色区域复核自动补绘，单独报告未确认的遮挡。原位复合通过不能证明分层正确。对 joint、held 先检查 automatic.hands 的关键点和握持物 ID，按 jointChain 确认手指与腕点归属。对 finger 和 wisp 结合 parentLayerId 检查指根、发根与主体的接缝，独立指段另行验收，不能以手臂匹配替代。用 backToFront 复核交叠顺序。对 grouped 模式保留 art/fine.png 的候选 ID 图，按 fillConfidence.rejected 检查低置信度过滤造成的缺口。
+- 需要融合语义生成和指段精拆时，安装两套模型后单独用 hybrid=true。按 automatic.fusion 和 parts[].fusion 核对新增发束、过滤和延伸像素。原位复合即使通过，仍要检查交叉发束与握持位置。核对 contactLayerId 位于握持物前方且在掌层后方，未确认指名前保留为候选。区分 fillConfidence.traced 的追踪区域和 bridged 的新增连接。
+- 同色发束实验可在 hybrid=true 时另加 hairInstances=true。检查 art/see-through/orientation.png、flow.png 和 automatic.fusion.hairFlow。逐项对比同色异束分开率、同束连续率和深层误补，保留不带此参数的基线。
+- 需要实验性语义大层和深度时可独立用 wwl_decompose 的 seeThrough=true。需本地安装 pnpm setup:wwl:see-through。检查 art/see-through 下的原始 RGBA、深度、prealignment.png 及 automatic.rawForegroundMAE，再核对对齐后的 PSD 和 gap。与 autoParts 互斥。
+- 可见平铺栅格 PSD 用 wwl_init。单图的相接部件用 wwl_decompose.parts，从后到前提供 mask 与逐层 under，检查 gap 和 exposure。缺补绘时先保留锁定。根据 analysis 的 layerId 与 anchorUV 建立 rigCharacter.follow，刚性部件按父级优先排列，柔性发束用 pin 和 swing。参数限制见 tools/wwl/README.md 的人物精拆章节。
+
 ## 设计与制作
 
 1. 先调 `wwl_pipeline({"mode":"analyze"})`。多张全画布底图时指定 layerId。检查被跳过的图层，对人脸、文字和桌面图标留出保护区。avoid 使用画布左上原点像素矩形 [x,y,w,h]。没有合适背景时通过 inspect 从具体图层入手。
@@ -26,3 +35,5 @@ description: 在 WebWallGL 仓库制作、修改、诊断和交付 Wallpaper Eng
 - `wwl_verify({draftId})` 验结构。用 `wwl_render` 传 draftId 和 qa 阶段的 preview，检查 16∶9、16∶10 和超宽屏。相同画幅重复传入并配对 times，核对不同时间点与关闭效果的画面。检查头脸、时钟安全区、粒子上浮及背景发光。未经渲染时保留 visual 未验证状态。
 - 通用预览禁用脚本。可信工程另测真实播放、点击与换姿、属性关开、静音和低高频。检查开关恢复后粒子仍有亮边和位移。深海工程运行 `pnpm verify:agent:finale`。本地样例齐全时运行 `pnpm check:wallpaper:render`。引擎改动另跑 `pnpm check`，历史库不足用 `pnpm check:corpus` 列出缺口。
 - 调用 `wwl_export({draftId})`，核对导出目录 project.json 和 scene.pkg 与已验草稿摘要一致，复查源摘要。提供成品路径、可调项、实测范围和未验证项。单独保留提案与报告。未做官方 WE 真机测试时明确说明。
+
+实验性二次元发束实例拆分可用 `wwl decompose portrait.png --hybrid --hair-net --psd --out portrait-net` 或 MCP `wwl_decompose` 的 hybrid=true、hairNet=true。需要本地训练权重，与 hairInstances 互斥。保留方向场版本作对照，查看 art/see-through/strand_*.png，人工复核根梢和遮挡归属。训练与盲测见 tools/wwl/README.md。

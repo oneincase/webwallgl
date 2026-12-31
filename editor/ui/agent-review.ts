@@ -162,8 +162,10 @@ export function agentReview(panel: HTMLElement, host: Host) {
             !["attachMaskedEffect", "addAtmosphere", "animateRegions", "rigImageLayer", "rigCharacter", "refineAlpha"].includes(op?.op)
           )
             continue;
-          const ids = op.op === "rigCharacter" ? Object.values(op.parts ?? {}) : [op.layerId];
-          if (ids.length > 6) throw Error(et("agent.invalid"));
+          const ids = op.op === "rigCharacter"
+            ? [...Object.values(op.parts ?? {}), ...(op.follow ?? []).map((p: { layerId: number }) => p.layerId)]
+            : [op.layerId];
+          if (ids.length > 16) throw Error(et("agent.invalid"));
           for (const id of ids) {
             const image = layers.find((l) => l.id === id)?.image;
             if (!image) continue;

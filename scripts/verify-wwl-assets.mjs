@@ -54,6 +54,24 @@ try {
   await call("wwl_decompose", { input: "art.png", psd: 1 }, "INVALID_ARGS");
   await call("wwl_decompose", { input: "art.png", out: "elsewhere" }, "INVALID_ARGS");
   assert.deepEqual(fs.readdirSync(drafts), []);
+  for (const bad of [
+    { hairNet: true },
+    { hairNet: true, hybrid: true, hairInstances: true },
+    { hairNet: {}, hybrid: true },
+  ])
+    await call("wwl_decompose", { input: "art.png", ...bad }, "INVALID_PARTS");
+  await call("wwl_decompose", { input: "art.png", hairInstances: true }, "INVALID_PARTS");
+  for (const conflict of [
+    { autoParts: true },
+    { seeThrough: true },
+    { parallax: true },
+    { mask: "mask.png" },
+    { hybrid: { checkpoint: "." } },
+  ])
+    await call("wwl_decompose", { input: "art.png", hybrid: true, ...conflict }, "INVALID_PARTS");
+  await call("wwl_decompose", { input: "art.png", seeThrough: true, autoParts: true }, "INVALID_PARTS");
+  await call("wwl_decompose", { input: "art.png", seeThrough: true, parallax: true }, "INVALID_PARTS");
+  await call("wwl_decompose", { input: "art.png", seeThrough: true, mask: "mask.png" }, "INVALID_PARTS");
   const split = await call("wwl_decompose", {
     input: "art.png",
     title: "海风打了个盹",
@@ -105,6 +123,58 @@ try {
         fs.writeFileSync(path.join(dest, "preview-" + (i ? 800 : 720) + ".png"), data);
     }
   } else {
+    const { width, height } = coastPixels();
+    const parts = ["body", "head", "left", "right"].map((name, i) => {
+      const data = new Uint8Array(width * height);
+      for (let y = 12 + i * 3; y < 32 + i * 3; y++)
+        for (let x = 15 + i * 5; x < 40 + i * 5; x++) data[y * width + x] = x === 15 + i * 5 ? 96 : 255;
+      const mask = name + ".png";
+      fs.writeFileSync(path.join(assets, mask), encode({ width, height, channels: 1, depth: 8, data }));
+      return { name, mask, under: "art.png", travel: 3 };
+    });
+    const splitParts = await call("wwl_decompose", { input: "art.png", parts });
+    fs.copyFileSync(splitParts.artifacts.psd, path.join(assets, "parts.psd"));
+    const imported = await call("wwl_init", { input: "parts.psd" });
+    assert.deepEqual(
+      imported.analysis.layers.map((l) => l.name),
+      ["背景", "body", "head", "left", "right"],
+    );
+    const partJob = { projectId: splitParts.projectId };
+    assert.equal(splitParts.analysis.maxError, 0);
+    assert.equal(splitParts.analysis.parts.length, 4);
+    assert(splitParts.analysis.parts.every((p) => p.exposedPixels > 0 && p.exposedPixels < 500));
+    const partOp = {
+      op: "rigCharacter",
+      parts: { body: 2, head: 3 },
+      follow: [
+        { layerId: 4, parentId: 3, anchor: [0.3, 0.2], swing: 5 },
+        { layerId: 5, parentId: 4, anchor: [0.7, 0.2], lag: 0.1, swing: -2 },
+      ],
+    };
+    const proposal = { schema: "wwl.proposal/0.1", base: splitParts.base, operations: [partOp] };
+    const bound = await call("wwl_propose", { ...partJob, proposal });
+    const boundJob = { ...partJob, draftId: bound.draftId };
+    const structure = await call("wwl_inspect", { ...boundJob, scope: "parts" });
+    assert.equal(structure.parts.models.length, 4);
+    for (const m of structure.parts.models) assert.equal(m.bones[4].parent, 3);
+    assert.equal((await call("wwl_verify", boundJob)).structure, "pass");
+    await call(
+      "wwl_propose",
+      { ...partJob, proposal: { ...proposal, operations: [{ ...partOp, follow: partOp.follow.toReversed() }] } },
+      "INVALID_CHARACTER",
+    );
+    await call(
+      "wwl_decompose",
+      { input: "art.png", parts: [{ name: "x", mask: "mask.png", under: "../art.png" }] },
+      "INVALID_ASSET",
+    );
+    const locked = await call("wwl_decompose", { input: "art.png", parts: parts.map(({ under, ...p }) => p) });
+    assert(locked.analysis.parts.every((p) => p.motion === "blocked"));
+    await call(
+      "wwl_propose",
+      { projectId: locked.projectId, proposal: { ...proposal, base: locked.base } },
+      "PROTECTED_TARGET",
+    );
     const manual = await call("wwl_decompose", { input: "art.png", mask: "mask.png", psd: false, parallax: true });
     assert.equal(manual.artifacts.psd, undefined);
     assert.equal(manual.analysis.depth.method, "background-travel");

@@ -179,7 +179,8 @@ export function reviewProposal(source, proposal) {
   const rigIds = new Set(proposal.operations.filter((o) => o?.op === "rigImageLayer").map((o) => o.layerId));
   for (const op of proposal.operations)
     if (op?.op === "rigCharacter" && op.parts) {
-      for (const id of new Set(Object.values(op.parts))) {
+      const extra = Array.isArray(op.follow) ? op.follow.map((p) => p?.layerId) : [];
+      for (const id of new Set([...Object.values(op.parts), ...extra])) {
         check(!rigIds.has(id), "DUPLICATE_TARGET", "多个动作占用同一图层", { id });
         rigIds.add(id);
       }

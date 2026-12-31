@@ -27,6 +27,7 @@ const scene = {
     { id: 3, name: "Body", image: "models/strip.json", origin: "320 140 0" },
     { id: 4, name: "Head", image: "models/strip.json", origin: "318 175 0" },
     { id: 9, name: "Coast", image: "models/coast.json", origin: "320 180 0" },
+    { id: 6, name: "Hair", image: "models/strip.json", origin: "330 180 0" },
     { id: 5, name: "Brush", image: "models/strip.json", origin: "480 140 0" },
   ],
 };
@@ -77,7 +78,7 @@ const proposal = {
         },
       },
     },
-    { op: "rigCharacter", parts: { body: 3, head: 4 } },
+    { op: "rigCharacter", parts: { body: 3, head: 4 }, follow: [{ layerId: 6, parentId: 4, anchor: [0.5, 0.1], swing: 2, pin: "top" }] },
     { op: "refineAlpha", layerId: 5, strokes: [{ mode: "erase", center: [0.48, 0.48], radius: 0.07 }] },
     {
       op: "rigImageLayer",
@@ -148,8 +149,9 @@ try {
     await wait("#ed-agent canvas[data-motion=curve]");
     await wait("#ed-agent canvas");
   };
-  await wait("#ed-agent [data-action=open]");
+  await wait('#ed-right [data-tab=agent][role=tab]');
   await click("#ed-right [data-tab=agent]");
+  await wait("#ed-agent [data-action=open]");
   await send(data);
   await wait("#ed-agent [data-action=import]");
   const chain = {

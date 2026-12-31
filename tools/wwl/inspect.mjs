@@ -1,3 +1,4 @@
+import { inspectParts } from "./parts.mjs";
 import { suggestCharacter } from "../../shared/agent-character.mjs";
 import { inspectRegions } from "../../shared/agent-regions.mjs";
 import { inspectRig } from "../../shared/agent-rig.mjs";
@@ -24,7 +25,7 @@ function variants(objects, props) {
     const chain = [],
       seen = new Set();
     let active = true;
-    for (let o = object; o;) {
+    for (let o = object; o; ) {
       if (seen.has(o.id)) {
         active = null;
         break;
@@ -68,7 +69,7 @@ function masks(objects) {
 
 export function inspect(source, scope = "summary") {
   requireThat(
-    ["summary", "bindings", "variants", "masks", "rigs", "regions", "all"].includes(scope),
+    ["summary", "bindings", "variants", "masks", "rigs", "parts", "regions", "all"].includes(scope),
     "INVALID_SCOPE",
     "查询范围无效",
   );
@@ -106,6 +107,12 @@ export function inspect(source, scope = "summary") {
     result.unresolved = unresolved;
   }
   if (detail("variants")) result.variants = variants(scene.objects, project.general?.properties ?? {});
+  if (detail("parts"))
+    result.parts = inspectParts(
+      source,
+      result.variants ?? variants(scene.objects, project.general?.properties ?? {}),
+      masks(scene.objects),
+    );
   if (detail("rigs")) result.character = suggestCharacter(scene.objects);
   if (detail("rigs"))
     result.rigs = scene.objects

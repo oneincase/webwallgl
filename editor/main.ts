@@ -2172,6 +2172,9 @@ function syncPanelTools(panel: HTMLElement, id: string) {
   for (const el of panel.querySelectorAll<HTMLElement>(":scope > .wb-panel-head > [data-tools]")) el.hidden = el.dataset.tools !== id;
 }
 
+type AgentReviewHandle = ReturnType<typeof import("./ui/agent-review").agentReview>;
+let reviewPanel: AgentReviewHandle | null = null;
+let reviewLoading = false;
 const panelTabs = {
   left: initTabs($("#ed-layers"), { storageKey: "we-editor-tab-left", onChange: (id) => syncPanelTools($("#ed-layers"), id) }),
   center: initTabs($("#ed-center"), {
@@ -2185,14 +2188,15 @@ const panelTabs = {
     onChange: (id) => {
       syncPanelTools($("#ed-console"), id);
       if (id === "perf") requestAnimationFrame(() => perfPanel.render());
+    },
+  }),
+  right: initTabs($("#ed-right"), {
+    storageKey: "we-editor-tab-right",
+    onChange: (id) => {
       if (id === "agent") ensureReviewPanel();
     },
   }),
-  right: initTabs($("#ed-right"), { storageKey: "we-editor-tab-right" }),
 };
-type AgentReviewHandle = ReturnType<typeof import("./ui/agent-review").agentReview>;
-let reviewPanel: AgentReviewHandle | null = null;
-let reviewLoading = false;
 function ensureReviewPanel() {
   if (reviewPanel || reviewLoading) return;
   reviewLoading = true;

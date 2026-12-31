@@ -1,3 +1,5 @@
+import { autoParts } from "./auto-parts.mjs";
+import { splitParts } from "./part-split.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -24,7 +26,11 @@ function rgb(img) {
 function automaticMask(input, size) {
   check(process.platform === "darwin", "MASK_REQUIRED", "自动分割需要 macOS 14 及 Swift，其他环境请提供 --mask");
   const file = fileURLToPath(new URL("./foreground.swift", import.meta.url));
-  const result = spawnSync("/usr/bin/swift", [file], { input, timeout: 90000, maxBuffer: size + 1048576 });
+  const result = spawnSync("/usr/bin/swift", [file], {
+    input,
+    timeout: 90000,
+    maxBuffer: size + 1048576,
+  });
   check(result.status === 0 && result.stdout?.length === size, "MASK_REQUIRED", "Vision 分割失败，请提供 --mask", {
     reason: result.error?.message ?? result.stderr?.toString().slice(0, 500),
   });
@@ -97,15 +103,15 @@ function extendColors(src, mask, w, h) {
   return out;
 }
 
-function split(src, mask, width, height, clean) {
+function split(src, mask, width, height, clean, detail = false) {
   let l = width,
     t = height,
     r = 0,
     b = 0,
     count = 0;
   for (let i = 0; i < mask.length; i++) {
-    if (mask[i] >= 128) count++;
-    if (mask[i] < 8) continue;
+    if (mask[i] >= (detail ? 1 : 128)) count++;
+    if (mask[i] < (detail ? 1 : 8)) continue;
     const x = i % width,
       y = Math.floor(i / width);
     l = Math.min(l, x);
@@ -113,7 +119,11 @@ function split(src, mask, width, height, clean) {
     t = Math.min(t, y);
     b = Math.max(b, y + 1);
   }
-  check(count >= 32 && count < mask.length * 0.96, "INVALID_MASK", "遮罩需同时保留主体与背景");
+  check(
+    count >= (detail ? 1 : 32) && count < mask.length * (detail ? 1 : 0.96),
+    "INVALID_MASK",
+    "遮罩需同时保留主体与背景",
+  );
   const touches = l === 0 || t === 0 || r === width || b === height;
   l = Math.max(0, l - 2);
   t = Math.max(0, t - 2);
@@ -131,12 +141,12 @@ function split(src, mask, width, height, clean) {
       const i = y * width + x,
         p = 3 * i,
         j = 4 * ((y - t) * w + x - l);
-      if (mask[i] < 8) continue;
+      if (mask[i] < (detail ? 1 : 8)) continue;
       // Find the smallest opacity that permits an in-gamut foreground.
       let a = mask[i] / 255;
       for (let c = 0; c < 3; c++) {
         const col = src[p + c],
-          bg = Math.round(col + (filled[p + c] - col) * Math.min(1, mask[i] / 96));
+          bg = Math.round(col + (filled[p + c] - col) * (detail && clean ? 1 : Math.min(1, mask[i] / 96)));
         plate[p + c] = bg;
         if (col > bg) a = Math.max(a, (col - bg) / (255 - bg));
         if (col < bg) a = Math.max(a, (bg - col) / bg);
@@ -152,13 +162,40 @@ function split(src, mask, width, height, clean) {
         maxError = Math.max(maxError, Math.abs(reconstructed - col));
       }
     }
-  return { subject, plate, rect: [l, t, w, h], coverage: count / mask.length, touches, corrected, maxError };
+  return {
+    subject,
+    plate,
+    rect: [l, t, w, h],
+    coverage: count / mask.length,
+    touches,
+    corrected,
+    maxError,
+  };
 }
 
 export async function decompose(
   input,
-  { out, mask, plate, psd, separate, title = path.parse(input).name, still = [], enableParallax = true },
+  {
+    out,
+    mask,
+    plate,
+    psd,
+    separate,
+    title = path.parse(input).name,
+    still = [],
+    enableParallax = true,
+    parts: spec,
+    autoParts: useAuto = false,
+    seeThrough = false,
+    hybrid = false,
+    hairInstances = false,
+    hairNet = false,
+  },
 ) {
+  check([useAuto, seeThrough, hybrid].filter(Boolean).length <= 1, "INVALID_PARTS", "请只选择一种自动拆分模型");
+  check(!hairNet || (hybrid && !hairInstances), "INVALID_PARTS", "--hair-net 需要 --hybrid 且与 --hair-instances 互斥");
+  check(!hairInstances || hybrid, "INVALID_PARTS", "--hair-instances 需要 --hybrid");
+  const automatic = useAuto || seeThrough || hybrid;
   const anchors = still.map((s) => s.split(",").map((v) => (v.trim() ? Number(v) : NaN)));
   check(
     anchors.length <= 32 &&
@@ -189,22 +226,60 @@ export async function decompose(
     check(other.width === width && other.height === height, "SIZE_MISMATCH", "遮罩和底图必须与原画同尺寸");
     return other;
   }
-  let matte;
-  if (mask) {
-    const m = aligned(mask, true);
-    matte = m.channels === 1 ? m.data : Uint8Array.from({ length: size }, (_, i) => m.data[i * m.channels]);
-  } else matte = automaticMask(image(src), size);
-  const {
-    subject,
-    plate: background,
-    rect,
-    ...metrics
-  } = split(src, matte, width, height, plate ? rgb(aligned(plate)) : null);
-  const parts = separate ? separateSubjects(subject, rect, size) : [{ subject, rect }];
+  function load(file, gray) {
+    if (!gray) return rgb(aligned(file));
+    const m = aligned(file, true);
+    return m.channels === 1 ? m.data : Uint8Array.from({ length: size }, (_, i) => m.data[i * m.channels]);
+  }
+  let matte, background, rect, metrics, parts, overview, fine, generated;
+  if (automatic) {
+    check(
+      spec === undefined && !mask && !plate && !separate && !anchors.length,
+      "INVALID_PARTS",
+      "自动拆图只接受单张原画",
+    );
+    ({
+      matte,
+      plate: background,
+      parts,
+      metrics,
+      overview,
+      fine,
+      generated,
+    } = autoParts(
+      image(src),
+      src,
+      width,
+      height,
+      load,
+      split,
+      seeThrough,
+      hybrid && { checkpoint: hybrid.checkpoint, legacy: hybrid.legacy ?? !(hairInstances || hairNet), hairNet },
+    ));
+    enableParallax = false;
+  } else if (spec !== undefined) {
+    check(
+      !mask && !plate && !separate && !anchors.length,
+      "INVALID_PARTS",
+      "parts 与 mask、plate、separate、still 互斥",
+    );
+    ({ matte, plate: background, parts, metrics } = splitParts(spec, src, width, height, load, split));
+    enableParallax = false;
+  } else {
+    matte = mask ? load(mask, true) : automaticMask(image(src), size);
+    let subject;
+    ({
+      subject,
+      plate: background,
+      rect,
+      ...metrics
+    } = split(src, matte, width, height, plate ? load(plate, false) : null));
+    parts = separate ? separateSubjects(subject, rect, size) : [{ subject, rect }];
+  }
   const exclude = parts.map(({ rect: [x, y, w, h] }) => [x / width, y / height, w / width, h / height]);
   const bg = { data: background, width, height, channels: 3 };
   const regions = analyzeRegions(bg, exclude);
-  const hasRegions = Object.keys(regions.strengths).length > 0;
+  const hasRegions = !automatic && !spec && Object.keys(regions.strengths).length > 0;
   const travel = enableParallax && backgroundTravel(bg, regions.width, regions.height, [...exclude, ...anchors]);
   const parallax = enableParallax && hasRegions && travel.some((n) => n > 0);
   const layout = {
@@ -213,9 +288,10 @@ export async function decompose(
     backgroundParallax: parallax,
     layers: [
       { file: "plate.png", name: "背景" },
-      ...parts.map(({ rect }, i) => ({
+      ...parts.map(({ rect, name }, i) => ({
         file: parts.length === 1 ? "subject.png" : `subject-${i + 1}.png`,
-        name: parts.length === 1 ? "主体" : `主体 ${i + 1}`,
+        ...(parts[i].review?.motion === "blocked" ? { lockTransforms: true } : {}),
+        name: name ?? (parts.length === 1 ? "主体" : `主体 ${i + 1}`),
         rect,
         depth: 0,
       })),
@@ -225,10 +301,19 @@ export async function decompose(
   fs.mkdirSync(root);
   try {
     fs.mkdirSync(art);
+    if (generated) {
+      const raw = path.join(art, "see-through");
+      fs.mkdirSync(raw);
+      for (const [name, bytes] of generated) writeNew(raw, name, bytes);
+    }
+    if (fine) writeNew(art, "fine.png", fine);
+    if (overview) writeNew(art, "overview.png", overview);
     writeNew(art, "input.png", bytes);
     writeNew(art, "mask.png", image(matte, 1));
     writeNew(art, "plate.png", image(background));
     for (const [index, part] of parts.entries()) {
+      if (part.band) writeNew(art, part.review.exposure, image(part.band, 1, part.rect[2], part.rect[3]));
+      if (part.gap) writeNew(art, part.review.gap, image(part.gap, 1, part.rect[2], part.rect[3]));
       writeNew(art, layout.layers[index + 1].file, image(part.subject, 4, part.rect[2], part.rect[3]));
     }
     writeNew(art, "layout.json", encode(layout));
@@ -241,7 +326,13 @@ export async function decompose(
     writeNew(
       art,
       "regions.png",
-      png({ width: regions.width, height: regions.height, channels: 4, data: regions.rgba, depth: 8 }),
+      png({
+        width: regions.width,
+        height: regions.height,
+        channels: 4,
+        data: regions.rgba,
+        depth: 8,
+      }),
     );
     const analysis = {
       schema: "wwl.decompose/1",
@@ -252,8 +343,8 @@ export async function decompose(
       rect,
       ...(separate ? { subjects: layout.layers.slice(1) } : {}),
       ...metrics,
-      mask: mask ? "supplied" : "vision-all-instances",
-      plate: plate ? "supplied-inside-mask" : "edge-extension",
+      mask: automatic ? "auto-parts" : spec ? "parts" : mask ? "supplied" : "vision-all-instances",
+      plate: automatic ? "estimated" : spec ? "per-part" : plate ? "supplied-inside-mask" : "edge-extension",
       depth: {
         method: parallax ? "background-travel" : "static",
         subject: 0,
@@ -261,16 +352,22 @@ export async function decompose(
         ...(parallax ? { map: "art/depth.png" } : {}),
       },
       regions: regions.coverage,
-      review: [
-        separate ? `按连通区域拆出 ${parts.length} 个前景层，检查细碎区域归属` : "核对细小轮廓与遮挡处，主体合并为一层",
-        plate ? "仅在遮罩内使用底图" : "补绘只适合小幅视差，遮挡内部没有真实纹理",
-        parallax
-          ? "前景固定，灰度图越亮，背景随指针移动越多"
-          : enableParallax
-            ? "没有合适的背景区域，视差关闭"
-            : "固定镜头，视差关闭",
-        "区域由颜色和位置估算，请核对误选",
-      ],
+      review: automatic
+        ? ["自动区域及遮挡顺序需要复核。gap 白色区域为推测补绘，不能视为真实纹理。"]
+        : spec
+          ? ["先核对各层补绘与遮挡，缺口标记为 blocked 的部件请勿移动"]
+          : [
+              separate
+                ? `按连通区域拆出 ${parts.length} 个前景层，检查细碎区域归属`
+                : "核对细小轮廓与遮挡处，主体合并为一层",
+              plate ? "仅在遮罩内使用底图" : "补绘只适合小幅视差，遮挡内部没有真实纹理",
+              parallax
+                ? "前景固定，灰度图越亮，背景随指针移动越多"
+                : enableParallax
+                  ? "没有合适的背景区域，视差关闭"
+                  : "固定镜头，视差关闭",
+              "区域由颜色和位置估算，请核对误选",
+            ],
     };
     writeNew(root, "analysis.json", encode(analysis));
     if (hasRegions) {
@@ -292,7 +389,11 @@ export async function decompose(
       };
       propose(snapshot(original.root), proposal, path.join(root, "draft"));
     }
-    return { root, project: hasRegions ? "draft/project" : "original", ...analysis };
+    return {
+      root,
+      project: hasRegions ? "draft/project" : "original",
+      ...analysis,
+    };
   } catch (e) {
     fs.rmSync(root, { recursive: true, force: true });
     throw e;

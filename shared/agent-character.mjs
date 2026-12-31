@@ -51,7 +51,7 @@ export function suggestCharacter(objects) {
 
 function collect(source, scene, parts, protectedPaths, check) {
   const out = {};
-  for (const role of roles) {
+  for (const role of [...roles, ...Object.keys(parts).filter((k) => !roles.includes(k))]) {
     if (!Object.hasOwn(parts, role)) continue;
     const id = parts[role],
       matches = scene.objects.filter((o) => String(o.id) === String(id)),
@@ -96,7 +96,7 @@ function collect(source, scene, parts, protectedPaths, check) {
       "部件完全透明",
       { id },
     );
-    if (!role.endsWith("Eyes")) silhouette(img, check);
+    if (roles.includes(role) && !role.endsWith("Eyes")) silhouette(img, check);
     const [x, y, z] = origin;
     out[role] = { role, id, layer, model, material, x, y, z, w: model.width, h: model.height };
   }
@@ -113,7 +113,7 @@ function collect(source, scene, parts, protectedPaths, check) {
   return out;
 }
 
-function skeleton(parts) {
+function skeleton(parts, follow) {
   const { body: b, head: h } = parts;
   const joints = [
     { name: "root", parent: -1, at: [b.x, b.y - b.h * 0.48] },
@@ -123,6 +123,33 @@ function skeleton(parts) {
   for (const role of ["farEar", "nearEar"]) {
     const p = parts[role];
     if (p) joints.push({ name: role, parent: 2, at: [p.x, p.y - p.h * 0.32] });
+  }
+  // Every mesh uses the same scene-space hierarchy. Convert each pivot to
+  // local coordinates only when encoding that mesh. No second scene parent.
+  const nodes = new Map([
+    [b.id, 1],
+    [h.id, 2],
+  ]);
+  for (const {
+    layerId,
+    parentId,
+    anchor: [u, v],
+    swing = 0,
+    lag = 0,
+    pin,
+  } of follow) {
+    const part = parts["part" + layerId];
+    const parent = nodes.get(parentId);
+    part.joint = joints.length;
+    part.pin = pin;
+    nodes.set(layerId, part.joint);
+    joints.push({
+      name: part.role,
+      parent,
+      at: [part.x + (u - 0.5) * part.w, part.y + (0.5 - v) * part.h],
+      swing,
+      lag,
+    });
   }
   return joints;
 }
@@ -136,22 +163,27 @@ function buildModel(part, parts, joints, mat, op) {
   const mesh = { material: mat, positions: [], uvs: [], weights: [], boneIdx: [], indices: [] };
   const body = role === "body",
     ear = role.endsWith("Ear");
-  const cols = body ? 22 : ear ? 6 : 1,
-    rows = body ? 14 : ear ? 8 : 1;
+  const cols = body ? 22 : part.pin ? 12 : ear ? 6 : 1,
+    rows = body ? 14 : part.pin ? 12 : ear ? 8 : 1;
   for (let row = 0; row <= rows; row++)
     for (let col = 0; col <= cols; col++) {
       const u = col / cols,
         v = row / rows;
       mesh.positions.push((u - 0.5) * w, (v - 0.5) * h, 0);
       mesh.uvs.push(u, 1 - v);
-      let a = 2,
-        b = 2,
+      let a = part.joint ?? 2,
+        b = a,
         f = 0;
       if (body) {
         a = 0;
         b = 1;
         const towardHead = parts.head.x < parts.body.x ? 1 - u : u;
         f = smooth((v - 0.14) / 0.62) * (0.38 + 0.62 * smooth(towardHead * 1.65));
+      } else if (part.pin) {
+        // Root edge follows only the parent. Blend to the part's joint at the tip.
+        a = joints[part.joint].parent;
+        const distance = { top: 1 - v, bottom: v, left: u, right: 1 - u }[part.pin];
+        f = smooth((distance - 0.1) / 0.8);
       } else if (ear) {
         b = joints.findIndex((j) => j.name === role);
         f = smooth((v - 0.12) / 0.42);
@@ -178,7 +210,7 @@ function buildModel(part, parts, joints, mat, op) {
     mode: k === 2 ? "single" : "loop",
     fps,
     frameCount: frames,
-    tracks: bones.map(({ name: bone, matrix: m }) => {
+    tracks: bones.map(({ name: bone, matrix: m }, index) => {
       const values = [];
       for (let i = 0; i <= frames; i++) {
         const t = i / frames,
@@ -195,6 +227,12 @@ function buildModel(part, parts, joints, mat, op) {
           if (bone === "head") z = sign * 0.46 * radians * Math.sin(phase);
         } else if (k === 1) {
           if (bone === "head") z = sign * radians * (1.95 * Math.sin(phase) + 0.38 * Math.sin(phase * 2));
+          const joint = joints[index];
+          if (joint.swing) {
+            // Phase-shifted periodic rotation about the user-selected pin.
+            const lag = joint.lag * 2 * Math.PI;
+            z = (joint.swing * radians * (Math.sin(phase - lag) + Math.sin(lag))) / (1 + Math.abs(Math.sin(lag)));
+          }
           const offset = bone === "farEar" ? 0.67 : 0.61;
           if (bone.endsWith("Ear"))
             z =
@@ -343,13 +381,43 @@ export function reactionScript(id, role, duration = 1.5) {
 }
 
 export function rigCharacter(source, scene, project, op, protectedPaths, check) {
-  const { parts, seconds = 4.5, patSeconds = 1.5, lift = 0.018, tilt = 8 } = op;
+  const { parts: baseParts, follow = [], seconds = 4.5, patSeconds = 1.5, lift = 0.018, tilt = 8 } = op;
+  const parts = { ...baseParts };
   check(
-    Object.keys(op).every((k) => ["op", "parts", "seconds", "patSeconds", "lift", "tilt"].includes(k)) &&
-      parts &&
-      typeof parts === "object" &&
-      !Array.isArray(parts) &&
-      Object.keys(parts).every((k) => roles.includes(k)) &&
+    Array.isArray(follow) &&
+      follow.length <= 14 &&
+      baseParts &&
+      typeof baseParts === "object" &&
+      !Array.isArray(baseParts),
+    "INVALID_CHARACTER",
+    "部件列表无效",
+  );
+  const parents = new Set([baseParts.body, baseParts.head]);
+  for (const p of follow) {
+    check(
+      p &&
+        Object.keys(p).every((k) => ["layerId", "parentId", "anchor", "swing", "lag", "pin"].includes(k)) &&
+        Number.isSafeInteger(p.layerId) &&
+        p.layerId >= 0 &&
+        (p.pin === undefined || ["top", "bottom", "left", "right"].includes(p.pin)) &&
+        Number.isSafeInteger(p.parentId) &&
+        parents.has(p.parentId) &&
+        !parents.has(p.layerId) &&
+        Array.isArray(p.anchor) &&
+        p.anchor.length === 2 &&
+        p.anchor.every((n) => Number.isFinite(n) && n >= 0 && n <= 1) &&
+        (p.swing === undefined || (Number.isFinite(p.swing) && Math.abs(p.swing) <= 15)) &&
+        (p.lag === undefined || (Number.isFinite(p.lag) && p.lag >= 0 && p.lag <= 1)),
+      "INVALID_CHARACTER",
+      "挂接需按父级优先排列，锚点为图层 UV，摆幅 ±15 度以内，延迟 0 到 1 周期",
+    );
+    check(!Object.hasOwn(parts, "part" + p.layerId), "DUPLICATE_TARGET", "部件重复");
+    if (!p.pin) parents.add(p.layerId);
+    parts["part" + p.layerId] = p.layerId;
+  }
+  check(
+    Object.keys(op).every((k) => ["op", "parts", "follow", "seconds", "patSeconds", "lift", "tilt"].includes(k)) &&
+      Object.keys(baseParts).every((k) => roles.includes(k)) &&
       Object.hasOwn(parts, "body") &&
       Object.hasOwn(parts, "head") &&
       Object.hasOwn(parts, "openEyes") === Object.hasOwn(parts, "closedEyes") &&
@@ -371,7 +439,7 @@ export function rigCharacter(source, scene, project, op, protectedPaths, check) 
     "需指定独立的躯干和头部，可选双耳及配对眼部，呼吸 2 到 10 秒，起伏 0.005 到 0.04，抬头 2 到 14 度",
   );
   const targets = collect(source, scene, parts, protectedPaths, check),
-    joints = skeleton(targets);
+    joints = skeleton(targets, follow);
   const id = parts.head,
     props = ((project.general ??= {}).properties ??= {}),
     properties = [];
@@ -389,7 +457,7 @@ export function rigCharacter(source, scene, project, op, protectedPaths, check) 
     properties.push(key);
   }
   expose("wwlbreath", "呼吸幅度");
-  expose("wwldoze", "摇头与动耳");
+  expose("wwldoze", follow.length ? "摇头与部件摆动" : "摇头与动耳");
   expose("wwlpat", "点击头部回应", true);
   props[properties[1]].max = 0.5;
   props[properties[1]].value = 0.5;
