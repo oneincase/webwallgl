@@ -10,7 +10,7 @@ import { BGM_SPECTRUM_GAIN, type AudioMediaStage } from "./audio";
 import type { ParticlesStage } from "./particles";
 import type { PuppetsAndTextStage } from "./puppets";
 import { applyLayerTransformPatch, scalarFieldSlot, upsertRun } from "./stage-types";
-import { attachBuiltinMatTint, applyBuiltinMatTint, type TexturesStage } from "./textures";
+import { attachBuiltinMatTint, applyBuiltinMatTint, materialIgnoresLayerColor, type TexturesStage } from "./textures";
 
 const foldVisibleRet = wtext.foldVisibleReturn as (ret: unknown) => boolean | undefined;
 
@@ -319,7 +319,10 @@ export async function mountScriptsStage(
               const matEntry = mat ? await readAsset(mat.materialPath) : null;
               const material = matEntry ? readMaterialDoc(matEntry) : null;
               const pass = material?.passes?.[0];
-              if (material) attachBuiltinMatTint(clone, material, tintEnabled());
+              if (material) {
+                clone.ignoreLayerColor = materialIgnoresLayerColor(material);
+                attachBuiltinMatTint(clone, material, tintEnabled());
+              }
               if (pass?.combos) {
                 for (const k of Object.keys(pass.combos)) {
                   if (k.toLowerCase() === "spritesheet" && Number(pass.combos[k]) === 1) {

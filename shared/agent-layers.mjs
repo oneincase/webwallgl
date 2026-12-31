@@ -438,6 +438,7 @@ export function addComponents(source, scene, project, proposal, check, measure) 
           passes: [
             {
               shader: "genericimage2",
+              combos: { VERSION: 2 },
               blending: "translucent",
               cullmode: "nocull",
               depthtest: "disabled",

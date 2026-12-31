@@ -13,10 +13,13 @@
  */
 import { build } from "esbuild";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { LIB, dec, readSceneSources } from "./lib/verify-kit.mjs";
+import { buildSyntheticModelTruthSet } from "./lib/core-fixtures.mjs";
 
 const here = join(fileURLToPath(import.meta.url), "..");
 const ROOT = join(here, "..");
@@ -2825,50 +2828,355 @@ async function compressedSpriteSheetMutations() {
   check(after === before, `变异只发生在内存里：真实文件 sha256 前后一致（${before.slice(0, 12)}…）`);
 }
 
-async function legacyGenericImageColorChecks() {
-  console.log("\n[11] 旧版 genericimage / 无 VERSION 的 genericimage2 材质忽略 layer.color");
-  const mod = await loadTexturesStageModule();
+async function loadBundleWithPatches(entryCode, patchesByRel = {}) {
+  const res = await build({
+    stdin: { contents: entryCode, resolveDir: ROOT, loader: "ts" },
+    write: false,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    absWorkingDir: ROOT,
+    plugins: Object.keys(patchesByRel).length
+      ? [{
+          name: "mem-patch",
+          setup(b) {
+            b.onLoad({ filter: /\.(?:[cm]?[jt]s|tsx?)$/ }, (args) => {
+              const rel = path.relative(ROOT, args.path).replace(/\\/g, "/");
+              const muts = patchesByRel[rel];
+              if (!muts) return null;
+              let src = fs.readFileSync(args.path, "utf8");
+              for (const [from, to] of muts) {
+                const hits = src.split(from).length - 1;
+                if (hits !== 1) throw new Error(`变异锚点 ${rel} 应唯一命中（实得 ${hits} 次）：${from.slice(0, 64)}`);
+                src = src.replace(from, to);
+              }
+              return { contents: src, loader: args.path.endsWith(".ts") ? "ts" : "js" };
+            });
+          },
+        }]
+      : [],
+  });
+  const tmp = fs.mkdtempSync(join(os.tmpdir(), "wwl-vt11-"));
+  try {
+    const out = join(tmp, "bundle.mjs");
+    fs.writeFileSync(out, res.outputFiles[0].text);
+    return await import(`${pathToFileURL(out).href}?t=${Date.now()}_${Math.random()}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function makeColorRecorderGl(recordedColors) {
+  const texObj = { __tex: true };
+  const gl = new Proxy(
+    {
+      TEXTURE0: 0x84c0,
+      TEXTURE_2D: 0x0de1,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      FRAMEBUFFER_COMPLETE: 0x8cd5,
+      FLOAT: 0x1406,
+      ARRAY_BUFFER: 0x8892,
+      ELEMENT_ARRAY_BUFFER: 0x8893,
+      STATIC_DRAW: 0x88e4,
+      TRIANGLES: 0x0004,
+      BLEND: 0x0be2,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      ONE: 1,
+      ZERO: 0,
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      COLOR_BUFFER_BIT: 0x4000,
+      DEPTH_BUFFER_BIT: 0x0100,
+      DEPTH_TEST: 0x0b71,
+      CULL_FACE: 0x0b44,
+      FRAMEBUFFER: 0x8d40,
+      RENDERBUFFER: 0x8d41,
+      MAX_TEXTURE_SIZE: 0x0d33,
+      MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+    },
+    {
+      get(t, k) {
+        if (k in t) return t[k];
+        if (/^create(Shader|Program|VertexArray|Buffer|Framebuffer|Renderbuffer)$/.test(String(k))) return () => ({});
+        if (k === "createTexture") return () => texObj;
+        if (k === "getUniformLocation") return (_p, n) => ({ __loc: n });
+        if (k === "getShaderParameter" || k === "getProgramParameter") return () => true;
+        if (k === "getShaderInfoLog" || k === "getProgramInfoLog") return () => "";
+        if (k === "getAttribLocation") return () => 0;
+        if (k === "getParameter") return () => 2048;
+        if (k === "checkFramebufferStatus") return () => 0x8cd5;
+        if (k === "isContextLost") return () => false;
+        if (k === "getExtension") return () => null;
+        if (k === "uniform4f" || k === "uniform4fv") {
+          return (loc, ...a) => {
+            if (loc?.__loc === "u_Color4" || loc?.__loc === "u_color") {
+              const v = a.length === 1 && a[0]?.length ? Array.from(a[0]) : a;
+              recordedColors.push({ loc: loc.__loc, val: v.map((n) => +Number(n).toFixed(4)) });
+            }
+          };
+        }
+        if (typeof k === "string" && /^[A-Z0-9_]+$/.test(k)) return 0x1000;
+        return () => {};
+      },
+    },
+  );
+  return { gl, texObj };
+}
+
+async function legacyGenericImageColorChecks({ texMod = null, patches = {}, quiet = false } = {}) {
+  const assertCheck = quiet ? (ok) => { if (!ok) failed++; } : check;
+  const mod = texMod || await loadTexturesStageModule();
   const fn = mod.materialIgnoresLayerColor;
-  check(typeof fn === "function", "textures.ts 必须导出 materialIgnoresLayerColor");
+  assertCheck(typeof fn === "function", "textures.ts 必须导出 materialIgnoresLayerColor");
   if (typeof fn === "function") {
-    check(fn({ passes: [{ shader: "genericimage" }] }) === true, "genericimage 应忽略 layer.color");
-    check(fn({ passes: [{ shader: "genericimage2" }] }) === true, "无 VERSION combo 的 genericimage2 应忽略 layer.color");
-    check(fn({ passes: [{ shader: "genericimage2", combos: {} }] }) === true, "空 combos 的 genericimage2 应忽略 layer.color");
-    check(fn({ passes: [{ shader: "genericimage2", combos: { VERSION: 1 } }] }) === true, "VERSION=1 的 genericimage2 应忽略 layer.color");
-    check(fn({ passes: [{ shader: "genericimage2", combos: { VERSION: 2 } }] }) === false, "VERSION=2 的 genericimage2 应保留 layer.color");
-    check(fn({ passes: [{ shader: "genericimage2", combos: { version: 2 } }] }) === false, "小写 version=2 的 genericimage2 应保留 layer.color");
-    check(fn({ passes: [{ shader: "genericimage3" }] }) === false, "genericimage3 应保留 layer.color");
-    check(fn({ passes: [{ shader: "genericimage4" }] }) === false, "genericimage4 应保留 layer.color");
-    check(fn({ passes: [{ shader: "flat" }] }) === false, "flat（solidlayer）应保留 layer.color");
-    check(fn(null) === false, "空材质返回 false");
+    assertCheck(fn({ passes: [{ shader: "genericimage" }] }) === true, "genericimage 应忽略 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage2" }] }) === true, "无 VERSION combo 的 genericimage2 应忽略 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage2", combos: {} }] }) === true, "空 combos 的 genericimage2 应忽略 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage2", combos: { VERSION: 1 } }] }) === true, "VERSION=1 的 genericimage2 应忽略 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage2", combos: { version: 1 } }] }) === true, "小写 version=1 的 genericimage2 应忽略 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage2", combos: { VERSION: 2 } }] }) === false, "VERSION=2 的 genericimage2 应保留 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage2", combos: { version: 2 } }] }) === false, "小写 version=2 的 genericimage2 应保留 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage3" }] }) === false, "genericimage3 应保留 layer.color");
+    assertCheck(fn({ passes: [{ shader: "genericimage4" }] }) === false, "genericimage4 应保留 layer.color");
+    assertCheck(fn({ passes: [{ shader: "flat" }] }) === false, "flat（solidlayer）应保留 layer.color");
+    assertCheck(fn(null) === false, "空材质返回 false");
   }
 
-  // 合成挂载：旧版 genericimage2（无 VERSION）标记 ignoreLayerColor=true，VERSION=2 为 false
+  // [11.1] mountTexturesStage 真挂载：genericimage / 无 VERSION / VERSION=1 标 true，VERSION=2 标 false
   const texBytes = buildSyntheticDxt5SpriteTex({ cw: 16, ch: 16, pw: 16, ph: 16, mips: [[16, 16]] });
-  const layers = [
-    { id: 1, name: "legacy", visible: true, image: "models/legacy.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
-    { id: 2, name: "v2", visible: true, image: "models/v2.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
+  const texLayers = [
+    { id: 1, name: "img1", visible: true, image: "models/img1.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
+    { id: 2, name: "legacy", visible: true, image: "models/legacy.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
+    { id: 3, name: "v1", visible: true, image: "models/v1.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
+    { id: 4, name: "v2", visible: true, image: "models/v2.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
   ];
   await runSyntheticMountTexCase(mod.mountTexturesStage, {
-    layers,
+    layers: texLayers,
     files: {
+      "models/img1.json": { material: "materials/img1.json" },
+      "materials/img1.json": { passes: [{ shader: "genericimage", textures: ["t1"] }] },
+      "materials/t1.tex": texBytes,
       "models/legacy.json": { material: "materials/legacy.json" },
-      "materials/legacy.json": { passes: [{ shader: "genericimage2", textures: ["legacy"] }] },
-      "materials/legacy.tex": texBytes,
+      "materials/legacy.json": { passes: [{ shader: "genericimage2", textures: ["t2"] }] },
+      "materials/t2.tex": texBytes,
+      "models/v1.json": { material: "materials/v1.json" },
+      "materials/v1.json": { passes: [{ shader: "genericimage2", combos: { VERSION: 1 }, textures: ["t3"] }] },
+      "materials/t3.tex": texBytes,
       "models/v2.json": { material: "materials/v2.json" },
-      "materials/v2.json": { passes: [{ shader: "genericimage2", combos: { VERSION: 2 }, textures: ["v2"] }] },
-      "materials/v2.tex": texBytes,
+      "materials/v2.json": { passes: [{ shader: "genericimage2", combos: { VERSION: 2 }, textures: ["t4"] }] },
+      "materials/t4.tex": texBytes,
     },
   });
-  check(layers[0].ignoreLayerColor === true, `旧版 genericimage2 图层应标记 ignoreLayerColor=true（实得 ${layers[0].ignoreLayerColor}）`);
-  check(layers[1].ignoreLayerColor === false, `VERSION=2 图层应标记 ignoreLayerColor=false（实得 ${layers[1].ignoreLayerColor}）`);
+  assertCheck(texLayers[0].ignoreLayerColor === true, `genericimage 图层应标记 ignoreLayerColor=true（实得 ${texLayers[0].ignoreLayerColor}）`);
+  assertCheck(texLayers[1].ignoreLayerColor === true, `无 VERSION genericimage2 图层应标记 ignoreLayerColor=true（实得 ${texLayers[1].ignoreLayerColor}）`);
+  assertCheck(texLayers[2].ignoreLayerColor === true, `VERSION=1 genericimage2 图层应标记 ignoreLayerColor=true（实得 ${texLayers[2].ignoreLayerColor}）`);
+  assertCheck(texLayers[3].ignoreLayerColor === false, `VERSION=2 图层应标记 ignoreLayerColor=false（实得 ${texLayers[3].ignoreLayerColor}）`);
 
-  const rendererSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
-  const fsrSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer-fsr.js"), "utf8");
-  const puppetsSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/puppets.ts"), "utf8");
-  check(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(rendererSrc), "renderer.js 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
-  check(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(fsrSrc), "renderer-fsr.js 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
-  check(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(puppetsSrc), "puppets.ts 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
+  // [11.2] 真 createRenderer Mock-GL 渲染行为 + puppets.ts / scripts.ts 装配路径
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevPerf = globalThis.performance;
+  try {
+    globalThis.window = Object.assign(globalThis, { addEventListener: () => {}, removeEventListener: () => {}, devicePixelRatio: 1 });
+    globalThis.document = { addEventListener: () => {}, removeEventListener: () => {}, body: { appendChild: () => {} }, createElement: () => ({ getContext: () => null, style: {}, appendChild: () => {}, remove: () => {} }) };
+    if (!globalThis.performance) globalThis.performance = { now: () => 0 };
+
+    const stageBundle = await loadBundleWithPatches(
+      `
+        export { createRenderer } from "./renderer/vendor/we-scene/render/renderer.js";
+        export { mountPuppetsAndTextStage } from "./renderer/src/scene/puppets.ts";
+        export { mountScriptsStage } from "./renderer/src/scene/scripts.ts";
+        export { createScriptHost } from "./renderer/src/script-host.ts";
+        export { wtext, scn, pkg } from "./renderer/src/vendor";
+        export { imageLayerFiles } from "./editor/create.ts";
+        export { videoLayerFiles } from "./editor/video.ts";
+      `,
+      patches,
+    );
+
+    const recorded = [];
+    const { gl, texObj } = makeColorRecorderGl(recorded);
+    const canvas = { width: 64, height: 64, getContext: () => gl, addEventListener: () => {}, removeEventListener: () => {} };
+    const r = stageBundle.createRenderer(canvas, { shaderResolver: async () => null });
+    const mkGlLayer = (id, ignore) => ({
+      id,
+      name: `gl-${id}`,
+      visible: true,
+      size: [16, 16],
+      origin: [32, 32, 0],
+      scale: [1, 1, 1],
+      angles: [0, 0, 0],
+      color: [0, 0, 0],
+      brightness: 1.5,
+      alpha: 0.4,
+      ignoreLayerColor: ignore,
+      blendMode: "translucent",
+      alignment: "center",
+      parallaxDepth: [0, 0],
+      tex: { glTex: texObj, w: 16, h: 16, mip0W: 16, mip0H: 16 },
+      effects: [],
+    });
+    await r.render(
+      {
+        size: [64, 64],
+        general: { ambientcolor: [1, 1, 1], clearcolor: [0, 0, 0], orthogonalprojection: { width: 64, height: 64 }, cameraparallax: false },
+        camera: { origin: [32, 32, 0], eye: [32, 32, 0], center: [32, 32, 0], up: [0, 1, 0], zoom: 1, fov: 45, nearz: 0.1, farz: 1000 },
+        layers: [mkGlLayer(1, true), mkGlLayer(2, false)],
+      },
+      0,
+    );
+    const uColor4Calls = recorded.filter((c) => c.loc === "u_Color4").map((c) => c.val);
+    assertCheck(
+      uColor4Calls.length >= 2 &&
+        JSON.stringify(uColor4Calls[0]) === "[1.5,1.5,1.5,0.4]" &&
+        JSON.stringify(uColor4Calls[1]) === "[0,0,0,0.4]",
+      `createRenderer Mock-GL u_Color4 应分别传 [1.5,1.5,1.5,0.4] 与 [0,0,0,0.4]（实得 ${JSON.stringify(uColor4Calls)}）`,
+    );
+
+    // puppets.ts（静态 3D model + 木偶 skin 覆盖 + mdlRenderer u_color）与 scripts.ts（createLayer 动态实例）
+    const { read } = await buildSyntheticModelTruthSet();
+    const enc = new TextEncoder();
+    const vfs = new Map([
+      ["models/synth/box.mdl", read("models/synth/box.mdl")],
+      ["materials/synth/box.json", enc.encode(JSON.stringify({ passes: [{ shader: "genericimage2", textures: ["synth/box"] }] }))],
+      ["models/puppet-skin.mdl", read("models/synth/puppet.mdl")],
+      ["materials/synth/body.json", enc.encode(JSON.stringify({ passes: [{ shader: "genericimage2", combos: { VERSION: 2 }, textures: ["t"] }] }))],
+      ["materials/synth/skin1.json", enc.encode(JSON.stringify({ passes: [{ shader: "genericimage2", textures: ["t"] }] }))],
+      ["models/puppet-skin.json", enc.encode(JSON.stringify({ material: "materials/synth/body.json", puppet: "models/puppet-skin.mdl", skins: [{ synth: "skin1" }] }))],
+      ["models/scr-legacy.json", enc.encode(JSON.stringify({ material: "materials/scr-legacy.json", width: 16, height: 16 }))],
+      ["materials/scr-legacy.json", enc.encode(JSON.stringify({ passes: [{ shader: "genericimage2", textures: ["t"] }] }))],
+      ["models/scr-v2.json", enc.encode(JSON.stringify({ material: "materials/scr-v2.json", width: 16, height: 16 }))],
+      ["materials/scr-v2.json", enc.encode(JSON.stringify({ passes: [{ shader: "genericimage2", combos: { VERSION: 2 }, textures: ["t"] }] }))],
+    ]);
+    const pkgEntries = [...vfs.entries()].map(([name, data]) => ({ name, data }));
+    const synthPkg = stageBundle.pkg.parsePkg(stageBundle.pkg.writePkg(pkgEntries));
+    const mdlRecorded = [];
+    const mdlGl = makeColorRecorderGl(mdlRecorded).gl;
+    let puppetRendererCb = null;
+    const rendererMock = {
+      gl: mdlGl,
+      uploadTexture: () => ({ glTex: texObj, w: 4, h: 4 }),
+      uploadDxt5Mip0: () => null,
+      uploadDdsMips: () => null,
+      compileLayerEffect: async () => null,
+      invalidateLayerTex: () => {},
+      setPuppetRenderer: (cb) => { puppetRendererCb = cb; },
+      setMeshProvider: () => {},
+      setMeshMaterialEnabled: () => {},
+    };
+    const scene = stageBundle.scn.parseScene(
+      {
+        general: { orthogonalprojection: { width: 64, height: 64 } },
+        objects: [
+          { id: 1, name: "m-legacy", visible: true, model: "models/synth/box.mdl", origin: "0 0 0", scale: "1 1 1", angles: "0 0 0", color: "0 0 0", brightness: 1.5, alpha: 0.4 },
+          { id: 2, name: "p-skin", visible: true, image: "models/puppet-skin.json", origin: "0 0 0", scale: "1 1 1", angles: "0 0 0", size: "10 10", color: "0 0 0", brightness: 1.5, alpha: 0.4, skin: 0 },
+          { id: 3, name: "scr-host", visible: true, origin: { value: "0 0 0", script: "\"use strict\"; export function init(v) { thisScene.createLayer(\"models/scr-legacy.json\"); thisScene.createLayer(\"models/scr-v2.json\"); return v; }" }, scale: "1 1 1", angles: "0 0 0", size: "10 10" },
+        ],
+      },
+      null,
+    );
+    scene.layers[1].ignoreLayerColor = false;
+    const lateHooks = { animLayerScriptRuns: [], overrideScriptRuns: [], effectVisibleRuns: [], objectScriptRuns: [], generalScriptRuns: [], animLayerFieldRuns: [], resizeHooks: new Set(), mediaHooks: [], animEventSinks: new Map(), cursorHooks: new Map(), animRuns: [], particleSystems: [], particleSystemsByLayer: new Map(), particleDirty: [], applyBuiltinMatTint: () => {}, currentTime: () => 0, getClockScale: () => 1, setClockScale: () => {}, rebaseClock: () => {}, sceneTimeAt: () => 0, pausedTotal: () => 0, setAnimSeekPending: () => {}, setResetUpscalingHistory: () => {}, applyLiveProps: () => {}, getBoneOverrides: () => null, puppetPrevFrames: new Map() };
+    const texStage = { textures: new Map([["synth/box", { glTex: texObj, w: 4, h: 4 }], ["t", { glTex: texObj, w: 4, h: 4 }]]), markSpriteTex: () => {}, loadTex: async () => ({ glTex: texObj, w: 4, h: 4 }), uploadThumbnailBitmap: () => null, propTexSlots: new Set(), refreshPropTexture: async () => {}, prewarmPrograms: null, resScaleBase: 1, resScaleNormal: 1, mountLayerEffects: async () => {} };
+    const partStage = { particleSystems: [], particleSystemsByLayer: new Map(), particleDirty: [], animEventSinks: new Map() };
+    const audioStage = {
+      audioCtl: null, audioLevels: null, soundLayers: [], holdMediaReplay: () => {}, flushMediaReplay: () => {}, dispatchMediaNow: () => {},
+      mediaHooks: [], resizeHooks: new Set(), simAudio: {}, simMedia: {}, simWindow: {}, shortcuts: {}, audioViews: new Map(),
+      animEventSinks: new Map(), registerAnimEventSink: () => {}, registerMediaHook: () => {}, registerResizeHook: () => {}, dispatchResize: () => {},
+      getTimeOfDay: () => 0, getWindowTitleSnapshot: () => ({}), mediaSnapshot: () => ({}),
+      mediaControl: { snapshot: {}, skipNext: () => {}, skipPrevious: () => {}, play: () => {}, pause: () => {}, playPause: () => {} },
+      activeAudioSnapshot: () => ({}),
+    };
+    const scriptHost = stageBundle.createScriptHost({ mode: "trusted", wtext: stageBundle.wtext, onDiagnostic: () => {} });
+    const assets = {
+      rt: { scene, renderer: rendererMock }, scene, renderer: rendererMock, cfg: {}, canvas: { width: 64, height: 64 }, cleanup: [],
+      bridge: { isDisposed: () => false }, lateHooks, hooksOn: () => false, parsedPkg: synthPkg, sceneDir: "", scn: stageBundle.scn,
+      layerTeardownHooks: [], propSandboxes: [], materialDocs: [], noMaterialProps: false, registerMaterialDoc: (d) => d,
+      readAsset: async (p) => vfs.get(p) ?? null, readMaterialDoc: (b) => JSON.parse(dec.decode(b)), readModelSkinTable: async () => null, readText: (b) => dec.decode(b),
+      recomputeVisibility: () => {}, setVisibilityDeferred: () => {}, consumeVisibilityPending: () => false, markVisibilityDirty: () => {},
+      trustMode: "trusted", sceneStorage: { get: () => undefined, set: () => {}, delete: () => {}, clear: () => {} }, scriptsOff: false, getSkippedScripts: () => 0, addSkippedScript: () => {},
+      scriptHost, evalObjectScript: (code, sp, opts) => scriptHost.evalObjectScript(code, sp, opts), evalTextScript: () => null,
+      makeScriptSlot: (_l, _t, buildFn, activate) => ({ current: null, sandbox: null, swap(code) { const sb = buildFn(code); if (!sb) return false; activate(sb, true); return true; } }),
+      getEditorExt: () => null, noteScriptIssue: () => {}, liveUserProps: {}, reportDiag: () => {}, reportStage: () => {}, tintEnabled: () => true,
+    };
+    const pupStage = await stageBundle.mountPuppetsAndTextStage(assets, audioStage, texStage, partStage);
+    assertCheck(scene.layers[0].ignoreLayerColor === true, `puppets.ts 静态 3D MDL 无 VERSION genericimage2 应标 ignoreLayerColor=true（实得 ${scene.layers[0].ignoreLayerColor}）`);
+    assertCheck(scene.layers[1].ignoreLayerColor === true, `puppets.ts 木偶 skin 覆盖为无 VERSION genericimage2 时应标 ignoreLayerColor=true（实得 ${scene.layers[1].ignoreLayerColor}）`);
+    if (puppetRendererCb) {
+      puppetRendererCb(scene.layers[0], new Float32Array(16), { time: 0 });
+      scene.layers[0].ignoreLayerColor = false;
+      puppetRendererCb(scene.layers[0], new Float32Array(16), { time: 0 });
+      scene.layers[0].ignoreLayerColor = true;
+    }
+    const mdlColors = mdlRecorded.filter((c) => c.loc === "u_color").map((c) => c.val);
+    assertCheck(
+      mdlColors.length >= 2 && JSON.stringify(mdlColors[0]) === "[1.5,1.5,1.5,0.4]" && JSON.stringify(mdlColors[1]) === "[0,0,0,0.4]",
+      `puppets.ts mdlRenderer u_color 应分别传 [1.5,1.5,1.5,0.4] 与 [0,0,0,0.4]（实得 ${JSON.stringify(mdlColors)}）`,
+    );
+
+    await stageBundle.mountScriptsStage(assets, audioStage, texStage, partStage, pupStage);
+    await new Promise((res) => setTimeout(res, 50));
+    const dynLegacy = scene.layers.find((l) => l.image === "models/scr-legacy.json");
+    const dynV2 = scene.layers.find((l) => l.image === "models/scr-v2.json");
+    assertCheck(dynLegacy?.ignoreLayerColor === true, `scripts.ts createLayer 旧版 genericimage2 应标 ignoreLayerColor=true（实得 ${dynLegacy?.ignoreLayerColor}）`);
+    assertCheck(dynV2?.ignoreLayerColor === false, `scripts.ts createLayer VERSION=2 应标 ignoreLayerColor=false（实得 ${dynV2?.ignoreLayerColor}）`);
+
+    // [11.3] 编辑器与 authoring 新建 genericimage2 模板必须带 combos.VERSION=2
+    const imgFiles = stageBundle.imageLayerFiles("demo", { width: 10, height: 10, bytes: new Uint8Array(4) });
+    const imgMat = JSON.parse(dec.decode(imgFiles.find((f) => f.name === "materials/editor/demo.json").data));
+    const vidFiles = stageBundle.videoLayerFiles("vid", { width: 10, height: 10, bytes: new Uint8Array(4) });
+    const vidMat = JSON.parse(dec.decode(vidFiles.find((f) => f.name === "materials/editor/vid.json").data));
+    assertCheck(typeof fn === "function" && fn(imgMat) === false && imgMat.passes?.[0]?.combos?.VERSION === 2, "editor/create.ts 新建图片层材质必须带 combos.VERSION=2");
+    assertCheck(typeof fn === "function" && fn(vidMat) === false && vidMat.passes?.[0]?.combos?.VERSION === 2, "editor/video.ts 新建视频层材质必须带 combos.VERSION=2");
+
+    const fsrSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer-fsr.js"), "utf8");
+    assertCheck(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(fsrSrc), "renderer-fsr.js 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevPerf === undefined) delete globalThis.performance;
+    else globalThis.performance = prevPerf;
+  }
+}
+
+async function legacyGenericImageColorMutations() {
+  console.log("\n[11b] 记忆体突变：改坏 ignoreLayerColor 任何接线时 [11] 判据必须变红");
+  const watched = [
+    "renderer/src/scene/textures.ts",
+    "renderer/vendor/we-scene/render/renderer.js",
+    "renderer/src/scene/puppets.ts",
+    "renderer/src/scene/scripts.ts",
+  ];
+  const before = Object.fromEntries(watched.map((r) => [r, createHash("sha256").update(fs.readFileSync(join(ROOT, r))).digest("hex")]));
+  const cases = [
+    ["M1 materialIgnoresLayerColor 失效（恒返 false）", { texMuts: [["if (sh === \"genericimage\") return true;\n  if (sh !== \"genericimage2\") return false;", "return false;"]], patches: {} }],
+    ["M2 textures.ts 丢弃 layer.ignoreLayerColor 标记", { texMuts: [["layer.ignoreLayerColor = materialIgnoresLayerColor(material);", "layer.ignoreLayerColor = false;"]], patches: {} }],
+    ["M3 renderer.js 直接使用 layer.color", { texMuts: null, patches: { "renderer/vendor/we-scene/render/renderer.js": [["const baseCol = layer.ignoreLayerColor ? [1, 1, 1] : layer.color", "const baseCol = layer.color"]] } }],
+    ["M4 puppets.ts 静态 3D MDL 丢弃 ignoreLayerColor", { texMuts: null, patches: { "renderer/src/scene/puppets.ts": [["layer.ignoreLayerColor = materialIgnoresLayerColor(material);", "layer.ignoreLayerColor = false;"]] } }],
+    ["M5 scripts.ts createLayer 丢弃 ignoreLayerColor", { texMuts: null, patches: { "renderer/src/scene/scripts.ts": [["clone.ignoreLayerColor = materialIgnoresLayerColor(material);", "clone.ignoreLayerColor = false;"]] } }],
+  ];
+  for (const [name, spec] of cases) {
+    let added = 0;
+    let err = "";
+    try {
+      const texMod = spec.texMuts ? await loadTexturesStageModule(spec.texMuts) : await loadTexturesStageModule();
+      const snapshot = failed;
+      await legacyGenericImageColorChecks({ texMod, patches: spec.patches, quiet: true });
+      added = failed - snapshot;
+      failed = snapshot;
+    } catch (e) {
+      err = String((e && e.message) || e);
+    }
+    check(added > 0 && err === "", `${name} ⇒ 至少 1 条判据变红（实得 ${added} 条${err ? "；执行异常：" + err : ""}）`);
+  }
+  const allUnchanged = watched.every((r) => createHash("sha256").update(fs.readFileSync(join(ROOT, r))).digest("hex") === before[r]);
+  check(allUnchanged, "变异只发生在内存里：4 个源码文件 sha256 前后一致");
 }
 
 console.log("\n[6c] 单张贴图失败隔离：loadTex 必须把 reject 折成 null（一张坏图不得整墙黑屏）");
@@ -2879,7 +3187,9 @@ await nonSpriteSpuriousTexs();
 await nonSpriteSpuriousTexsMutations();
 await compressedSpriteSheetUploads();
 await compressedSpriteSheetMutations();
+console.log("\n[11] 旧版 genericimage / 无 VERSION 的 genericimage2 材质忽略 layer.color");
 await legacyGenericImageColorChecks();
+await legacyGenericImageColorMutations();
 
 console.log(failed === 0 ? "\nverify-textures: 全部通过 ✓" : `\nverify-textures: ${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

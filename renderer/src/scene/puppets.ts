@@ -19,7 +19,7 @@ import {
   type RuntimeModelDoc,
   type RuntimePuppetMesh,
 } from "./stage-types";
-import { attachBuiltinMatTint, type TexturesStage } from "./textures";
+import { attachBuiltinMatTint, materialIgnoresLayerColor, type TexturesStage } from "./textures";
 
 /** [we-scene patch 2026-09-28] 平行光强度 → 漫反射系数的标定常数。 */
 export const SCENE_LIGHT_K = 0.4;
@@ -182,9 +182,13 @@ export async function mountPuppetsAndTextStage(
       let ppass0Tex0: string | null = null;
       if (mdlObj.materialPath) {
         const pmatEntry = await readAsset(mdlObj.materialPath);
-        const ppass0 = pmatEntry ? (readMaterialDoc(pmatEntry) as RuntimeMaterialDoc | null)?.passes?.[0] : undefined;
+        const pmat = pmatEntry ? (readMaterialDoc(pmatEntry) as RuntimeMaterialDoc | null) : null;
+        const ppass0 = pmat?.passes?.[0];
         if (typeof ppass0?.textures?.[0] === "string" && ppass0.textures[0]) ppass0Tex0 = ppass0.textures[0];
         if (String(ppass0?.depthtest ?? "").toLowerCase() === "enabled") layer.depthMesh = true;
+        if (pmat && (layer.ignoreLayerColor === undefined || skinIdxPuppet !== null)) {
+          layer.ignoreLayerColor = materialIgnoresLayerColor(pmat);
+        }
         const dl = ppass0?.defaultlight;
         if (
           dl === true ||
@@ -277,6 +281,7 @@ export async function mountPuppetsAndTextStage(
           const L = pass0?.combos?.LIGHTING ?? pass0?.combos?.lighting;
           if (Number(L) === 1) layer.lightingEnabled = true;
           attachBuiltinMatTint(layer, material, tintEnabled());
+          layer.ignoreLayerColor = materialIgnoresLayerColor(material);
           if (typeof pass0?.shader === "string" && pass0.shader && eff.canUseMaterialMeshPath(pass0.shader)) {
             const matSpec: RuntimeMeshMaterialSpec = {
               shader: pass0.shader,
