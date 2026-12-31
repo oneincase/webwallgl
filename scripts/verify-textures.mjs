@@ -2825,6 +2825,52 @@ async function compressedSpriteSheetMutations() {
   check(after === before, `变异只发生在内存里：真实文件 sha256 前后一致（${before.slice(0, 12)}…）`);
 }
 
+async function legacyGenericImageColorChecks() {
+  console.log("\n[11] 旧版 genericimage / 无 VERSION 的 genericimage2 材质忽略 layer.color");
+  const mod = await loadTexturesStageModule();
+  const fn = mod.materialIgnoresLayerColor;
+  check(typeof fn === "function", "textures.ts 必须导出 materialIgnoresLayerColor");
+  if (typeof fn === "function") {
+    check(fn({ passes: [{ shader: "genericimage" }] }) === true, "genericimage 应忽略 layer.color");
+    check(fn({ passes: [{ shader: "genericimage2" }] }) === true, "无 VERSION combo 的 genericimage2 应忽略 layer.color");
+    check(fn({ passes: [{ shader: "genericimage2", combos: {} }] }) === true, "空 combos 的 genericimage2 应忽略 layer.color");
+    check(fn({ passes: [{ shader: "genericimage2", combos: { VERSION: 1 } }] }) === true, "VERSION=1 的 genericimage2 应忽略 layer.color");
+    check(fn({ passes: [{ shader: "genericimage2", combos: { VERSION: 2 } }] }) === false, "VERSION=2 的 genericimage2 应保留 layer.color");
+    check(fn({ passes: [{ shader: "genericimage2", combos: { version: 2 } }] }) === false, "小写 version=2 的 genericimage2 应保留 layer.color");
+    check(fn({ passes: [{ shader: "genericimage3" }] }) === false, "genericimage3 应保留 layer.color");
+    check(fn({ passes: [{ shader: "genericimage4" }] }) === false, "genericimage4 应保留 layer.color");
+    check(fn({ passes: [{ shader: "flat" }] }) === false, "flat（solidlayer）应保留 layer.color");
+    check(fn(null) === false, "空材质返回 false");
+  }
+
+  // 合成挂载：旧版 genericimage2（无 VERSION）标记 ignoreLayerColor=true，VERSION=2 为 false
+  const texBytes = buildSyntheticDxt5SpriteTex({ cw: 16, ch: 16, pw: 16, ph: 16, mips: [[16, 16]] });
+  const layers = [
+    { id: 1, name: "legacy", visible: true, image: "models/legacy.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
+    { id: 2, name: "v2", visible: true, image: "models/v2.json", size: [16, 16], scale: [1, 1, 1], color: [0, 0, 0] },
+  ];
+  await runSyntheticMountTexCase(mod.mountTexturesStage, {
+    layers,
+    files: {
+      "models/legacy.json": { material: "materials/legacy.json" },
+      "materials/legacy.json": { passes: [{ shader: "genericimage2", textures: ["legacy"] }] },
+      "materials/legacy.tex": texBytes,
+      "models/v2.json": { material: "materials/v2.json" },
+      "materials/v2.json": { passes: [{ shader: "genericimage2", combos: { VERSION: 2 }, textures: ["v2"] }] },
+      "materials/v2.tex": texBytes,
+    },
+  });
+  check(layers[0].ignoreLayerColor === true, `旧版 genericimage2 图层应标记 ignoreLayerColor=true（实得 ${layers[0].ignoreLayerColor}）`);
+  check(layers[1].ignoreLayerColor === false, `VERSION=2 图层应标记 ignoreLayerColor=false（实得 ${layers[1].ignoreLayerColor}）`);
+
+  const rendererSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer.js"), "utf8");
+  const fsrSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer-fsr.js"), "utf8");
+  const puppetsSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/puppets.ts"), "utf8");
+  check(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(rendererSrc), "renderer.js 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
+  check(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(fsrSrc), "renderer-fsr.js 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
+  check(/layer\.ignoreLayerColor\s*\?\s*\[1,\s*1,\s*1\]\s*:\s*layer\.color/.test(puppetsSrc), "puppets.ts 必须按 layer.ignoreLayerColor 跳过 layer.color 乘法");
+}
+
 console.log("\n[6c] 单张贴图失败隔离：loadTex 必须把 reject 折成 null（一张坏图不得整墙黑屏）");
 await texFailureIsolation();
 await texPreview();
@@ -2833,6 +2879,7 @@ await nonSpriteSpuriousTexs();
 await nonSpriteSpuriousTexsMutations();
 await compressedSpriteSheetUploads();
 await compressedSpriteSheetMutations();
+await legacyGenericImageColorChecks();
 
 console.log(failed === 0 ? "\nverify-textures: 全部通过 ✓" : `\nverify-textures: ${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

@@ -101,6 +101,7 @@ export function imageLayerFiles(slug: string, img: ImageInput): Array<{ name: st
             passes: [
               {
                 blending: "translucent",
+                combos: { VERSION: 2 },
                 cullmode: "nocull",
                 depthtest: "disabled",
                 depthwrite: "disabled",

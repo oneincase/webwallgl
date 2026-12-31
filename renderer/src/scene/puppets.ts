@@ -645,12 +645,15 @@ export async function mountPuppetsAndTextStage(
               !(hooksOn() && (window as unknown as Record<string, unknown>).__noSceneFog === true)
                 ? { ...sceneFog, eye: o.eye }
                 : null,
-            color: [
-              layer.color[0] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[0] ?? 1)),
-              layer.color[1] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[1] ?? 1)),
-              layer.color[2] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[2] ?? 1)),
-              layer.alpha,
-            ],
+            color: (() => {
+              const baseCol = layer.ignoreLayerColor ? [1, 1, 1] : layer.color;
+              return [
+                baseCol[0] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[0] ?? 1)),
+                baseCol[1] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[1] ?? 1)),
+                baseCol[2] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[2] ?? 1)),
+                layer.alpha,
+              ];
+            })(),
           },
           o.fallbackTex || (item.followName && layer.textureName && textures.get(layer.textureName)) || item.tex,
         );
