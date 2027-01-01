@@ -1475,7 +1475,10 @@ export function createRenderer(canvas, opts = {}) {
     const groupContainers = []
     for (const layer of scene.layers) {
       if (!layer.visible || layer.destroyed || !layer.isContainer || !layer.hasChildren) continue
-      if (!(layer.effects || []).some((e) => e.visible)) continue
+      // [3448845950] 带效果槽且有显式 size 的 composelayer（即便当前效果全关）仍走组 FBO，
+      // 以维持容器矩形对子层的裁剪边界（669 长条框 1380x1000 裁掉左滑隐藏的长条阴影 90）。
+      const hasBoundedFx = (layer.effects || []).length > 0 && Number(layer.size?.[0]) > 0 && Number(layer.size?.[1]) > 0
+      if (!hasBoundedFx && !(layer.effects || []).some((e) => e.visible)) continue
       const kids = layer.childIds || []
       if (kids.length === 0) continue
       groupContainers.push(layer)
@@ -1552,6 +1555,39 @@ export function createRenderer(canvas, opts = {}) {
       if (!effectsEnabled && layer.isPostProcess) continue
       // 组渲染目标的子层：由所属容器在自己的位置统一画（见下方 renderContainerGroup）
       if (groupChildIds.has(layer.id)) continue
+      if (layer.isPostProcess && cam.perspective) {
+        // 3D 透视场景中的 fullscreenlayer / fullscreen 模型层（如 neon_sunset cloudsbg）：
+        // 若按 3D 透视 origin=[0,0,0] 与 eye=[0,0,0] 投影会被近裁剪面吞掉，必须切到 2D 全屏正交。
+        const postCam = {
+          view: mat4Identity(),
+          projection: mat4Ortho(0, width, 0, height, -10000, 10000),
+          eye: [0, 0, 0],
+          projW: width,
+          projH: height,
+          offX: 0,
+          offY: 0,
+          viewW: width,
+          viewH: height,
+          perspective: false,
+        }
+        const savedOrigin = layer.origin
+        const savedSize = layer.size
+        const savedScale = layer.scale
+        const savedAngles = layer.angles
+        layer.origin = [width / 2, height / 2, 0]
+        layer.size = [width, height]
+        layer.scale = [1, 1, 1]
+        layer.angles = [0, 0, 0]
+        try {
+          await renderLayer(layer, textures, postCam, postCam.projection, width, height, time)
+        } finally {
+          layer.origin = savedOrigin
+          layer.size = savedSize
+          layer.scale = savedScale
+          layer.angles = savedAngles
+        }
+        continue
+      }
       if (layer.isContainer) {
         // composelayer 的子层已拆成世界坐标独立渲染，容器自身无内容。
         // 但「空容器 + 图层效果」是 WE 音频可视化的标准做法（全库 186 处：
@@ -2076,11 +2112,16 @@ export function createRenderer(canvas, opts = {}) {
     const children = scene.layers.filter((l) => idSet.has(l.id) && l.visible)
     if (children.length === 0) return
 
-    const groupFBO = fboSys.getFBO(gw, gh, 'group')
-    gl.bindFramebuffer(gl.FRAMEBUFFER, groupFBO.fbo)
-    gl.viewport(0, 0, gw, gh)
-    gl.clearColor(0, 0, 0, 0)
-    gl.clear(gl.COLOR_BUFFER_BIT)
+    const groupFBO = fboSys.getFBO(gw, gh, 'group', hdrActive ? 'rgba161616f' : undefined)
+    // 粒子组拷背景防 WRITEALPHA 涂实色
+    if (!container.copybackgroundExplicit && !children.some((c) => !c.particle)) {
+      drawBackdropToFBO(container, groupFBO, gw, gh, cam, viewProj, width, height)
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, groupFBO.fbo)
+      gl.viewport(0, 0, gw, gh)
+      gl.clearColor(0, 0, 0, 0)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+    }
 
     // 组内相机：视口 = 容器矩形（左上角为原点），世界 y-down 与主相机一致。
     const groupCam = {
@@ -2104,12 +2145,20 @@ export function createRenderer(canvas, opts = {}) {
     const sin = Math.sin(-cang)
 
     groupTarget = { fbo: groupFBO, w: gw, h: gh }
+    const groupXform = { cx: container.origin[0], cy: container.origin[1], csx, csy, cang, gw, gh }
     try {
       for (const child of children) {
-        if (child.isPostProcess || child.particle) continue
+        if (child.isPostProcess) continue
         // 分组用的 composelayer 自己没有像素，子孙会按世界坐标单独画进同一块 FBO。
         // 把它当空层再跑一遍效果，等于在组图上盖一块空白画布。
         if (child.isContainer && (child.childIds || []).length > 0) continue
+        if (child.particle) {
+          if (particleRenderByLayer) {
+            try { await particleRenderByLayer(child.id, groupCam, groupViewProj, gw, gh, groupXform) }
+            catch (e) { diag('group particle render error: ' + (e && e.message)) }
+          }
+          continue
+        }
         const savedOrigin = child.origin
         const savedScale = child.scale
         const savedAngles = child.angles
@@ -2396,12 +2445,17 @@ export function createRenderer(canvas, opts = {}) {
     // shader 不读该 uniform（#if LIGHTING=0），ambient 仍在 color4 侧应用。
     const amb = layer.lightingEnabled ? [1, 1, 1] : layerColorAmbient(layer.lightingEnabled, sceneAmbient)
     const baseCol = layer.ignoreLayerColor ? [1, 1, 1] : layer.color
-    const color4 = [
-      baseCol[0] * layer.brightness * amb[0],
-      baseCol[1] * layer.brightness * amb[1],
-      baseCol[2] * layer.brightness * amb[2],
-      layer.alpha,
-    ]
+    const textCol = layer.isText && !layer.ignoreLayerColor && layer.textColor ? layer.textColor : baseCol
+    // WE CSceneText (font.frag / flat.frag) only consumes color & alpha, never brightness.
+    const bright = layer.isText ? 1 : layer.brightness
+    const color4 = (layer.isText && layer.textOpaquebackground)
+      ? [1, 1, 1, 1]
+      : [
+          textCol[0] * bright * amb[0],
+          textCol[1] * bright * amb[1],
+          textCol[2] * bright * amb[2],
+          layer.alpha,
+        ]
     // [we-scene patch] 后处理关档：效果列表置空，落入下方既有的「无效果直接
     // 合成」路径（基础层照常绘制，效果链整体直通）。
     const effects = effectsEnabled ? (layer.effects || []).filter((e) => e.visible) : []
@@ -2424,6 +2478,16 @@ export function createRenderer(canvas, opts = {}) {
         const capH = Math.max(64, Math.round(screenH * fboCapFactor))
         if (capW < w) fboW = capW
         if (capH < h) fboH = capH
+      }
+    }
+    if (!groupTarget && width > 0 && height > 0) {
+      // [3018519288] 按视口面积封顶离屏效果链 FBO（<= 2x 视口像素，保持长宽比），
+      // 防止 size*scale 倍增（如 8812x8763 x 12 pass）拖垮 GPU（~200ms -> <20ms）。
+      const maxFboPixels = width * height * 2
+      if (fboW * fboH > maxFboPixels) {
+        const s = Math.sqrt(maxFboPixels / (fboW * fboH))
+        fboW = Math.max(1, Math.round(fboW * s))
+        fboH = Math.max(1, Math.round(fboH * s))
       }
     }
 
@@ -2477,12 +2541,20 @@ export function createRenderer(canvas, opts = {}) {
     if (effects.length === 0) {
       if (isPuppet) meshDrawer.drawPuppetDirect(layer, cam, viewProj, width, height, time)
       else {
+        let directTex = srcTex
+        let directBasis
+        let hasDirectBasis = false
+        if (!layer.groupTex && texObj && layer.spriteSheet && texObj.pages && texObj.pages.length > 1) {
+          directBasis = camCtrl.spriteFrameBasis(layer, texObj, time)
+          hasDirectBasis = true
+          if (layer.spritePageGlTex) directTex = layer.spritePageGlTex
+        }
         compositeLayer(
           // [we-scene patch] LIGHTING 层走直射光变体（color4 里没有 ambient，
           // 由着色器按官方公式把 ambient 与直射项一起算，见 COPY_LIT_FRAG）。
           layer.lightingEnabled ? copyLitProg : copyProg,
-          srcTex, color4, layer, cam, viewProj, width, height, false,
-          camCtrl.spriteFrameBasis(layer, texObj, time), null, null, texObj && !groupTarget ? fsrCtrl.getMipBias() : 0,
+          directTex, color4, layer, cam, viewProj, width, height, false,
+          hasDirectBasis ? directBasis : camCtrl.spriteFrameBasis(layer, texObj, time), null, null, texObj && !groupTarget ? fsrCtrl.getMipBias() : 0,
         )
       }
       return
@@ -2491,8 +2563,8 @@ export function createRenderer(canvas, opts = {}) {
     // copy pass → FBO A（乒乓 A/B 必须独立实例）。[issue #23] 尺寸 = 内容 + 2×padding，
     // copy 的 MVP 用 ortho(-P, w+P, -P, h+P) 把内容画进内区（FBO 存储倒置约定不变），
     // padding 区保持 copy 前清好的透明。
-    const fboA = fboSys.getFBO(chainW, chainH, 'ping')
-    const fboB = fboSys.getFBO(chainW, chainH, 'pong')
+    const fboA = hdrActive ? fboSys.getFBO(chainW, chainH, 'ping', 'rgba161616f') : fboSys.getFBO(chainW, chainH, 'ping')
+    const fboB = hdrActive ? fboSys.getFBO(chainW, chainH, 'pong', 'rgba161616f') : fboSys.getFBO(chainW, chainH, 'pong')
     const layerOrtho = mat4Ortho(-padPx, fboW + padPx, -padPx, fboH + padPx, -10000, 10000)
     if (isPuppet) {
       // puppet 的效果链在贴图空间：这里走和普通图片层完全相同的 copy pass，
@@ -2562,8 +2634,12 @@ export function createRenderer(canvas, opts = {}) {
         ? [1, 1, 1, color4[3]]
         : color4
       gl.uniform4f(baseUni.color, copyColor[0], copyColor[1], copyColor[2], copyColor[3])
-      // 序列帧：只采样当前帧那一格（非序列帧层为整图直通）
-      setFrameBasis(baseUni, camCtrl.spriteFrameBasis(layer, texObj, time))
+      // 序列帧：只采样当前帧那一格（非序列帧层为整图直通）；多页图集按页切绑定纹理
+      const copyBasis = camCtrl.spriteFrameBasis(layer, texObj, time)
+      if (!layer.groupTex && texObj && layer.spriteSheet && layer.spritePageGlTex) {
+        gl.bindTexture(gl.TEXTURE_2D, layer.spritePageGlTex)
+      }
+      setFrameBasis(baseUni, copyBasis)
       // 层 FBO 初始 copy 是纯直通：写进 FBO 的就是纹理原样，不做 Screen/Multiply
       // 预处理。那些只在最终合成到画布时才用，留在 compositeLayer 里设置。
       if (baseUni.blendPrep !== null && baseUni.blendPrep !== undefined) {
@@ -2589,6 +2665,7 @@ export function createRenderer(canvas, opts = {}) {
     // SRC_ALPHA 恒为 1 ⇒ 每帧满量叠加）几十帧后饱和成蒙版形状的**纯白块**。
     // 修法：本帧第一次写 fboB 时无条件清一次，语义回到「每帧从干净目标开始」。
     const effectFBOs = new Map()
+    const uniqueFboTags = layer._uniqueFboTags || (layer._uniqueFboTags = new Map())
     let inTargetSeq = false
     let seqInput = fboA
     const flatPasses = []
@@ -2597,9 +2674,10 @@ export function createRenderer(canvas, opts = {}) {
       for (const f of eff.fbos || []) {
         if (!effectFBOs.has(f.name)) {
           const [ew, eh] = effectFboSize(f, fboW, fboH)
-          // unique: 每层一份历史缓冲。1444077782 挂了两个 fullscreen motionblur，
-          // 同名 `_rt_FullCompoBuffer1` 若走全局缓存会串历史，第二趟读到半块白。
-          const tag = f.unique ? layer.id + ':' + f.name : f.name
+          // unique: 每层一份历史缓冲，并持久化 swap 后的槽位→缓冲映射（fluidsimulation Velocity/Dye 跨帧乒乓）。
+          const defaultTag = f.unique ? layer.id + ':' + f.name : f.name
+          const tag = f.unique ? (uniqueFboTags.get(f.name) || defaultTag) : defaultTag
+          if (f.unique && !uniqueFboTags.has(f.name)) uniqueFboTags.set(f.name, tag)
           // FBO 像素格式（fluidsimulation 需要浮点速度/压力场；缺省 rgba8888）。
           effectFBOs.set(f.name, fboSys.getFBO(ew, eh, tag, f.format))
         }
@@ -2736,6 +2814,12 @@ export function createRenderer(canvas, opts = {}) {
         if (a && b && mp.source !== mp.target) {
           effectFBOs.set(mp.source, b)
           effectFBOs.set(mp.target, a)
+          const ta = uniqueFboTags.get(mp.source)
+          const tb = uniqueFboTags.get(mp.target)
+          if (ta && tb) {
+            uniqueFboTags.set(mp.source, tb)
+            uniqueFboTags.set(mp.target, ta)
+          }
         }
         continue
       }
@@ -3172,12 +3256,13 @@ export function createRenderer(canvas, opts = {}) {
     // [we-scene patch] 当前帧的「最终绘制目标」FBO（MSAA 开 = 多重采样 FBO，
     // 关 = null 即默认帧缓冲）。粒子系统自己绑帧缓冲，经这个出口拿同一目标。
     getFrameTarget: function () {
-      return frameTarget()
+      return groupTarget ? groupTarget.fbo.fbo : frameTarget()
     },
     // [we-scene patch] 「当前已绘制内容」纹理捕获（REFRACT 粒子注入用）。
-    // 内部带 MSAA blit 分支；MSAA 关时 = 原 copyTexImage2D 画布回读。
+    // 使用 backdropForDraw 带出独立 scratch 副本：HDR/组目标激活时 captureBackdrop
+    // 会直接返回当前绑定写入的目标纹理，直接采样会在 drawArraysInstanced 触发 GL_INVALID_OPERATION (1282)。
     captureSceneTexture: function (w, h) {
-      return fboSys.captureBackdrop(w, h)
+      return fboSys.backdropForDraw(w, h)
     },
     // [we-scene patch] 注入粒子推进+按层渲染回调：
     //   advanceFn() — 每帧推进所有粒子系统（由宿主管理 dt 和 audio）

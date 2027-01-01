@@ -420,11 +420,20 @@ const SHADOW_NAMES = [
 function wrapVec3(x, y, z) {
   if (x && typeof x === "object" && !Array.isArray(x)) return wrapVec3(x.x, x.y, x.z);
   if (Array.isArray(x)) return wrapVec3(x[0], x[1], x[2]);
-  const vx = Number(x) || 0, vy = Number(y) || 0, vz = Number(z) || 0;
+  const scalar = typeof x === "number" && y === undefined && z === undefined;
+  const vx = Number(x) || 0;
+  const vy = scalar ? vx : Number(y) || 0;
+  const vz = scalar ? vx : Number(z) || 0;
   return {
     x: vx, y: vy, z: vz,
-    add(o) { const b = wrapVec3(o); return wrapVec3(this.x + b.x, this.y + b.y, this.z + b.z); },
-    subtract(o) { const b = wrapVec3(o); return wrapVec3(this.x - b.x, this.y - b.y, this.z - b.z); },
+    add(o) {
+      if (typeof o === "number") return wrapVec3(this.x + o, this.y + o, this.z + o);
+      const b = wrapVec3(o); return wrapVec3(this.x + b.x, this.y + b.y, this.z + b.z);
+    },
+    subtract(o) {
+      if (typeof o === "number") return wrapVec3(this.x - o, this.y - o, this.z - o);
+      const b = wrapVec3(o); return wrapVec3(this.x - b.x, this.y - b.y, this.z - b.z);
+    },
     multiply(s) {
       if (typeof s === "number") return wrapVec3(this.x * s, this.y * s, this.z * s);
       const b = wrapVec3(s); return wrapVec3(this.x * b.x, this.y * b.y, this.z * b.z);
@@ -444,13 +453,21 @@ function wrapVec3(x, y, z) {
 }
 
 function wrapVec2(x, y) {
-  if (x && typeof x === "object") return wrapVec2(x.x, x.y);
+  if (x && typeof x === "object" && !Array.isArray(x)) return wrapVec2(x.x, x.y);
   if (Array.isArray(x)) return wrapVec2(x[0], x[1]);
-  const vx = Number(x) || 0, vy = Number(y) || 0;
+  const scalar = typeof x === "number" && y === undefined;
+  const vx = Number(x) || 0;
+  const vy = scalar ? vx : Number(y) || 0;
   return {
     x: vx, y: vy,
-    add(o) { const b = wrapVec2(o); return wrapVec2(this.x + b.x, this.y + b.y); },
-    subtract(o) { const b = wrapVec2(o); return wrapVec2(this.x - b.x, this.y - b.y); },
+    add(o) {
+      if (typeof o === "number") return wrapVec2(this.x + o, this.y + o);
+      const b = wrapVec2(o); return wrapVec2(this.x + b.x, this.y + b.y);
+    },
+    subtract(o) {
+      if (typeof o === "number") return wrapVec2(this.x - o, this.y - o);
+      const b = wrapVec2(o); return wrapVec2(this.x - b.x, this.y - b.y);
+    },
     multiply(s) { return typeof s === "number" ? wrapVec2(this.x * s, this.y * s) : wrapVec2(this.x * s.x, this.y * s.y); },
     length() { return Math.hypot(this.x, this.y); },
   };
@@ -473,7 +490,7 @@ function transformScript(code) {
     })
     .replace(/export\\s*\\{[^}]*\\}\\s*;?/g, "");
   const ret = exported.map((n) => JSON.stringify(n) + ": typeof " + n + " !== 'undefined' ? " + n + " : undefined").join(", ");
-  return "var localstorage = localStorage;\\n" + body + "\\nreturn { " + ret + " };";
+  return "var localstorage = localStorage;\\n" + body + "\\nreturn { " + (ret ? ret + ", " : "") + "__getShared: function(){ return shared; }, __setShared: function(s){ shared = s; } };";
 }
 
 function makePropBuilder(initialProps) {
@@ -506,6 +523,15 @@ const MAX_STORAGE_BYTES = 100 * 1024;
 const MAX_SLOT_TIMERS = 32;
 const MIN_TIMER_MS = 16;
 const MAX_TIMER_MS = 60_000;
+
+function syncWorkerShared(exportsObj) {
+  if (!exportsObj || typeof exportsObj.__getShared !== "function") return;
+  const cur = exportsObj.__getShared();
+  if (cur !== shared) {
+    if (cur && typeof cur === "object") applySharedSeed({ set: cur });
+    if (typeof exportsObj.__setShared === "function") exportsObj.__setShared(shared);
+  }
+}
 
 const storageState = [Object.create(null), Object.create(null)];
 const pendingStorageOps = [];
@@ -850,6 +876,7 @@ subscribe((msg) => {
         { log() {}, warn() {}, error() {}, info() {} },
         ...SHADOW_NAMES.map(() => undefined)
       ) || {};
+      syncWorkerShared(exportsObj);
       slots.set(slotId, { kind: msg.kind || "object", exportsObj, engine, inputObj, layerProxy, propInfo, thisScene, timers });
       send({
         callId,
@@ -921,6 +948,7 @@ subscribe((msg) => {
       const arg = msg.value && typeof msg.value === "object" && "x" in msg.value ? wrapVec3(msg.value) : msg.value;
       ret = s.exportsObj.animationEvent(wrapEventObject(msg.event), arg);
     }
+    syncWorkerShared(s.exportsObj);
 
     send({
       callId,

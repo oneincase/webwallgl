@@ -709,6 +709,7 @@ export interface PageHost {
   scriptDrafts: Map<string, string>;
   clearUiDock(): void;
   kvGroup?: typeof kvGroup;
+  stockFonts?(): string[];
 }
 
 const noop = () => {};

@@ -259,8 +259,12 @@ export function parseTex(buf, opts = {}) {
           // hypot 得到极小正数会骗过下面的 || frameW 回退，这里低于 1e-30 视为无效。
           const uLen = Math.hypot(uX, uY)
           const vLen = Math.hypot(vX, vY)
+          // TEXS 的首字段是 u32 imageId（多页图集 0..imageCount-1），此前误按 f32|0 读把
+          // 1/2/3... 当成次正规浮点的 0；若极少数非标文件写成了浮点 >=1.0，仍兼容转整。
+          const rawImgId = u32(buf, off)
+          const imageId = rawImgId >= 0x3f800000 ? (f32(buf, off) | 0) : rawImgId
           list.push({
-            imageId: f32(buf, off) | 0,
+            imageId,
             duration: f32(buf, off + 4),
             x: ox,
             y: oy,
@@ -273,21 +277,71 @@ export function parseTex(buf, opts = {}) {
             rotated: Math.abs(uY) > 0.5 || Math.abs(vX) > 0.5,
           })
         }
-        // 仅在帧的**四个角**都落在图集内时采用，否则宁可退回无序列帧
+        // 仅在帧的**四个角**都落在对应页图集内时采用，否则宁可退回无序列帧
         const sane =
           list.length === frameCount &&
           list.every((f) => {
             if (!(f.width > 0 && f.height > 0)) return false
+            if (f.imageId < 0 || f.imageId >= images.length) return false
+            const pm0 = images[f.imageId] && images[f.imageId][0]
+            const pw = pm0 ? pm0.width : atlasW
+            const ph = pm0 ? pm0.height : atlasH
             const xs = [f.x, f.x + f.uDir[0], f.x + f.vDir[0], f.x + f.uDir[0] + f.vDir[0]]
             const ys = [f.y, f.y + f.uDir[1], f.y + f.vDir[1], f.y + f.uDir[1] + f.vDir[1]]
             return (
               Math.min(...xs) >= -1 &&
-              Math.max(...xs) <= atlasW + 1 &&
+              Math.max(...xs) <= pw + 1 &&
               Math.min(...ys) >= -1 &&
-              Math.max(...ys) <= atlasH + 1
+              Math.max(...ys) <= ph + 1
             )
           })
-        if (sane) {
+        // WE 编译器偶发把均匀序列帧按 floor(pw / u0) 少算 1 列（如 512/85.334=5.9999→5），
+        // 把最后一排挤出纹理底边导致全表被判越界（particle/nature/leaves1..10、rosepetals、
+        // bubble1、jellyfish1 共 13 张官方图集全中）。仅在严格符合该单页均匀网格溢出模式时纠正列宽。
+        let recovered = false
+        if (!sane && list.length === frameCount && frameCount > 1) {
+          const pm0 = images[0] && images[0][0]
+          const pw = pm0 ? pm0.width : atlasW
+          const ph = pm0 ? pm0.height : atlasH
+          const f0 = list[0]
+          const u0 = f0.uDir[0]
+          const v0 = f0.vDir[1]
+          const wrongCols = u0 > 1 ? Math.floor(pw / u0) : 0
+          const cols = u0 > 1 ? Math.round(pw / u0) : 0
+          const rows = cols > 0 ? Math.ceil(frameCount / cols) : 0
+          const isUniformWrappedGrid =
+            pw > 0 &&
+            ph > 0 &&
+            u0 > 1 &&
+            v0 > 1 &&
+            wrongCols >= 1 &&
+            cols > wrongCols &&
+            Math.abs(cols * u0 - pw) <= Math.max(2, cols * 0.5) &&
+            rows * v0 <= ph + 1 &&
+            list.every((f, idx) => {
+              if (f.imageId !== 0 || f.rotated || !(f.duration >= 0)) return false
+              if (Math.abs(f.uDir[1]) > 1e-4 || Math.abs(f.vDir[0]) > 1e-4) return false
+              if (Math.abs(f.uDir[0] - u0) > 0.5 || Math.abs(f.vDir[1] - v0) > 0.5) return false
+              const wx = (idx % wrongCols) * u0
+              const wy = Math.floor(idx / wrongCols) * v0
+              return Math.abs(f.x - wx) <= 1.5 && Math.abs(f.y - wy) <= 1.5
+            })
+          if (isUniformWrappedGrid) {
+            const cellW = cols * u0 > pw ? pw / cols : u0
+            const cellH = rows * v0 > ph ? ph / rows : v0
+            for (let idx = 0; idx < list.length; idx++) {
+              const f = list[idx]
+              f.x = (idx % cols) * cellW
+              f.y = Math.floor(idx / cols) * cellH
+              f.uDir = [cellW, 0]
+              f.vDir = [0, cellH]
+              f.width = cellW
+              f.height = cellH
+            }
+            recovered = true
+          }
+        }
+        if (sane || recovered) {
           frames = {
             magic: texsMagic,
             frameWidth: frameW,

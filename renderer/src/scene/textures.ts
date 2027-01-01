@@ -3,7 +3,7 @@
 import { bakeCacheKey, bitmapToPngBlob, shouldBakeEmbedded } from "../bake-cache";
 import { classifyDiag } from "../diag-level";
 import { countJobSettle, fadeOpacityOf } from "../fade-in";
-import { ensureLocalAsset, installLocalAssets, localAssetsSourceId } from "../local-assets";
+import { ensureLocalAsset, getLocalAssetPixel, installLocalAssets, localAssetsSourceId } from "../local-assets";
 import { rasterizeArtwork, sampleArtworkPalette } from "../live-system";
 import {
   footprintTarget,
@@ -598,6 +598,34 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
         }
       }
       await ensureLocalAsset(name);
+      if (
+        !ptex.isBuiltinParticleTextureName(name) &&
+        !patTex.isBuiltinPatternTextureName(name) &&
+        !gtex.isBuiltinGradientTextureName(name)
+      ) {
+        const localPx = getLocalAssetPixel(name);
+        if (localPx) {
+          const clampUvs = localPx.clampUvs === true || ptex.isBuiltinClampUvsName(name);
+          const localEntry: any = {
+            glTex: rnd.makeTextureMip(
+              renderer.gl,
+              [{ width: localPx.width, height: localPx.height, rgba: localPx.rgba }],
+              false,
+              clampUvs ? undefined : { wrap: "repeat" },
+            ),
+            width: localPx.width,
+            height: localPx.height,
+            rg88: false,
+            albedoR8: localPx.format === 9,
+            mips: [{ width: localPx.width, height: localPx.height, rgba: localPx.rgba }],
+            clampUvs,
+            packedNormal: ptex.isPackedNormalTexture(localPx),
+            frames: localPx.frames,
+          };
+          textures.set(name, localEntry);
+          return localEntry;
+        }
+      }
       if (ptex.isBuiltinParticleTextureName(name)) {
         const gen = ptex.buildBuiltinParticleTexture(name);
         if (gen) {
@@ -649,7 +677,7 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
     }
 
     const parsedTex = tex.parseTex(texEntry, { name: `materials/${name}.tex` });
-    if (!parsedTex.isVideo && parsedTex.images && parsedTex.images.length > 1) {
+    if (!parsedTex.isVideo && parsedTex.images && parsedTex.images.length > 1 && !hasSpriteTexFrames(parsedTex, name)) {
       const contentW = parsedTex.textureWidth || parsedTex.width;
       const contentH = parsedTex.textureHeight || parsedTex.height;
       if (contentW > 0 && contentH > 0 && contentW * contentH <= 4096 * 4096) {
@@ -832,17 +860,21 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       const wantW = Math.max(1, Math.round(Number(m.width || 0) * pngScale));
       const wantH = Math.max(1, Math.round(Number(m.height || 0) * pngScale));
       let bmp: ImageBitmap | undefined;
+      let cacheHit = false;
       if (cachedBlob) {
-        let got = await createImageBitmap(cachedBlob, { premultiplyAlpha: "none" });
+        let got = await createImageBitmap(cachedBlob, { imageOrientation: "none", premultiplyAlpha: "none" });
         if (got.width < wantW || got.height < wantH) {
           got.close?.();
         } else {
           bakeStats.hits++;
+          cacheHit = true;
           if (got.width !== wantW || got.height !== wantH) {
             const small = await createImageBitmap(got, {
               resizeWidth: wantW,
               resizeHeight: wantH,
               resizeQuality: "high",
+              imageOrientation: "none",
+              premultiplyAlpha: "none",
             });
             got.close?.();
             got = small;
@@ -859,17 +891,6 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
           m.height,
           pngScale,
         );
-        if (bakeKey && bakeDecision.bake) {
-          const key = bakeKey;
-          const src = bmp;
-          bakeQueue.enqueue(async () => {
-            const png = await bitmapToPngBlob(src);
-            if (!png) return;
-            await bakeCache!.set(key, png);
-            bakeStats.bytes += png.size;
-            bakeStats.baked++;
-          });
-        }
       }
       if (pngScale < 0.999) {
         mem.scaled.push({
@@ -885,9 +906,26 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
         height: bmp.height,
         rg88,
       };
+      if (!cacheHit && bakeKey && bakeDecision.bake) {
+        const key = bakeKey;
+        const src = bmp;
+        const glTex = entry.glTex;
+        bakeQueue.enqueue(async () => {
+          try {
+            const png = await bitmapToPngBlob(src, renderer.gl, glTex);
+            if (!png) return;
+            await bakeCache!.set(key, png);
+            bakeStats.bytes += png.size;
+            bakeStats.baked++;
+          } finally {
+            src.close?.();
+          }
+        });
+      }
     } else if (m.image !== undefined) {
       return null;
     } else {
+      const gl = renderer.gl as WebGL2RenderingContext;
       const rawPix = parsedTex?.images?.[0]?.[0];
       const keepFrames = hasSpriteTexFrames(parsedTex, name);
       const hasFrames = !!parsedTex?.frames?.list?.length && keepFrames;
@@ -896,34 +934,30 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       noScale = rawSkip;
       const R = rawSkip ? 1 : normalizedResScale(name);
       const target = texTargetLong(R, parsedTex, name, noScale);
-      const baseLevel = pickMipLevel(parsedTex, target, R, name, noScale);
-      {
-        const cInfo = texCompressOn ? rnd.compressedFormatFor(renderer.gl, parsedTex?.format) : null;
-        const cMips = parsedTex?.images?.[0];
+      const outerBaseLevel = pickMipLevel(parsedTex, target, R, name, noScale);
+      const glMaxTex = (typeof gl?.getParameter === "function" ? Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) : 0) || 4096;
+
+      const uploadPage = async (pageIndex: number): Promise<any | null> => {
+        const cMips = parsedTex?.images?.[pageIndex];
+        if (!cMips || !cMips.length) return null;
+        const baseLevel = Math.min(outerBaseLevel, cMips.length - 1);
+        let entry: any = null;
+        const cInfo = texCompressOn ? rnd.compressedFormatFor(gl, parsedTex?.format) : null;
         if (cInfo && cMips && cMips.length && !(Number(parsedTex?.flags) & 0x40) && !smallTex) {
           const cLevels: Array<{ width: number; height: number; data: Uint8Array }> = [];
           let cOk = true;
-          // 序列帧图集（hasFrames）按 mip0 完整画布上传，不按 parsedTex.width/height 裁剪：
-          // 部分 .tex 的头部声明尺寸是单帧宽高而非整张图集宽高（如 1444077782）。
           const srcW = hasFrames ? cMips[0].width : Number(parsedTex?.width || cMips[0].width);
           const srcH = hasFrames ? cMips[0].height : Number(parsedTex?.height || cMips[0].height);
           const cW0raw = Math.max(1, Math.floor(srcW / 2 ** baseLevel));
           const cH0raw = Math.max(1, Math.floor(srcH / 2 ** baseLevel));
           const cW0 = Math.min(cMips[baseLevel].width, Math.ceil(cW0raw / 4) * 4);
           const cH0 = Math.min(cMips[baseLevel].height, Math.ceil(cH0raw / 4) * 4);
-          for (let i = 0; i < cMips.length - baseLevel; i++) {
+          if (Math.max(cW0, cH0) > glMaxTex) cOk = false;
+          for (let i = 0; cOk && i < cMips.length - baseLevel; i++) {
             const cm = cMips[baseLevel + i];
             const bw = Math.max(1, Math.floor(cW0 / 2 ** i));
             const bh = Math.max(1, Math.floor(cH0 / 2 ** i));
             if (bw > cm.width || bh > cm.height) break;
-            // 块对齐兜底：S3TC/BPTC 的 compressedTexImage2D 要求每级宽高为 4 的倍数
-            // （EXT_texture_compression_bptc 明文约束；ceil 到 4 倍数只在源尺寸本身对齐
-            // 时才真正对齐，mip 链尾部的 2×1 等级别天然不满足）。宽度非 4 倍数时
-            // cropBlocks 的字节长度校验依然能通过（按 ceil 计块数），但真机 GL 会报
-            // INVALID_OPERATION 且 gl-util 无守卫照传 —— 此前是带着 GL 错误继续跑。
-            // 这里截断：链上从第一个非对齐级起全部丢弃（makeCompressedTextureMip 会按
-            // 实际级数设 TEXTURE_MAX_LEVEL，截断后采样合法）；若 level0 本身就不对齐
-            // 则整体放弃，落回 CPU 解码。
             if (bw % 4 !== 0 || bh % 4 !== 0) {
               if (cLevels.length === 0) cOk = false;
               break;
@@ -939,7 +973,6 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
             cLevels.push({ width: bw, height: bh, data });
           }
           if (cOk && cLevels.length) {
-            const gl = renderer.gl;
             const lv0 = cLevels[0];
             entry = {
               glTex: rnd.makeCompressedTextureMip(gl, cLevels, cInfo.internalFormat),
@@ -953,106 +986,139 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
               mipLevel: baseLevel,
             };
             mem.compressed += lv0.width * lv0.height * (parsedTex.format === 7 ? 0.5 : 1);
-            mem.scaled.push({ name, how: `compressed-${parsedTex.format}${baseLevel ? `+mip${baseLevel}` : ""}`, from: `${rawPix?.width}x${rawPix?.height}`, to: `${lv0.width}x${lv0.height}` });
+            mem.scaled.push({ name: pageIndex > 0 ? `${name}[${pageIndex}]` : name, how: `compressed-${parsedTex.format}${baseLevel ? `+mip${baseLevel}` : ""}`, from: `${cMips[0].width}x${cMips[0].height}`, to: `${lv0.width}x${lv0.height}` });
           }
         }
-      }
-      const rawM0 = (entry
-        ? null
-        : tex.decodeMipLevel(parsedTex, baseLevel)) as { width: number; height: number; rgba?: Uint8Array; png?: unknown; image?: unknown; video?: unknown; level?: number } | null;
-      const m0 =
-        rawM0 && !keepFrames && parsedTex.frames?.list?.length && rawM0.rgba !== undefined
-          ? (tex.cropDecodedMipToTex(parsedTex, rawM0) as typeof rawM0)
-          : rawM0;
-      const r8Native =
-        !entry &&
-        texR8On &&
-        Number(parsedTex?.format) === 9 &&
-        !rawSkip &&
-        !(Number(parsedTex?.flags) & 0x40) &&
-        m0 != null &&
-        m0.png === undefined && m0.image === undefined && m0.video === undefined;
-      if (!entry && m0 && (m0.png !== undefined || m0.image !== undefined || m0.video !== undefined)) {
-        const rawM00 = tex.decodeMip0(parsedTex) as { width: number; height: number; rgba?: Uint8Array };
-        const m00 = (
-          !keepFrames && parsedTex.frames?.list?.length && rawM00.rgba !== undefined
-            ? tex.cropDecodedMipToTex(parsedTex, rawM00)
-            : rawM00
-        ) as { width: number; height: number; rgba: Uint8Array };
-        entry = {
-          glTex: rnd.makeTextureMip(renderer.gl, [m00], rg88),
-          width: m00.width,
-          height: m00.height,
-          rg88,
-          cpuMips: [m00],
-        };
-        mem.cpuDecoded += m00.rgba.byteLength;
-      } else if (!entry && r8Native && m0) {
-        const a0 = m0 as { width: number; height: number; rgba: Uint8Array };
-        const n = a0.width * a0.height;
-        const r8 = new Uint8Array(n);
-        for (let i = 0; i < n; i++) r8[i] = a0.rgba[i * 4];
-        entry = {
-          glTex: rnd.makeR8TextureMip(renderer.gl, [{ width: a0.width, height: a0.height, data: r8 }]),
-          width: a0.width,
-          height: a0.height,
-          rg88: false,
-          r8: true,
-          albedoR8: true,
-          cpuMips: null,
-          looksAlbedo: false,
-          packedNormal: false,
-          mipLevel: baseLevel,
-        };
-        mem.r8Native += n;
-        mem.scaled.push({ name, how: `r8${baseLevel ? `+mip${baseLevel}` : ""}`, from: `${rawPix?.width}x${rawPix?.height}`, to: `${a0.width}x${a0.height}` });
-      } else if (!entry) {
-        const m0r = m0 as { width: number; height: number; rgba: Uint8Array };
-        const long0 = Math.max(m0r.width, m0r.height);
-        const mips = parsedTex.images?.[0]?.length || 1;
-        const tw = Math.max(1, Math.round((m0r.width * target) / long0));
-        const th = Math.max(1, Math.round((m0r.height * target) / long0));
-        let shrunk: { width: number; height: number; rgba: Uint8Array } = m0r;
-        let bmp: ImageBitmap | null = null;
-        let how = baseLevel > 0 ? `mip${baseLevel}` : "";
-        if (baseLevel === 0 && mips === 1 && target > 0 && long0 > target) {
-          if (rg88 || looksOpaquePure(m0r.rgba)) {
-            const viaBitmap = !rg88 ? await scaleViaBitmap(m0r, tw, th) : null;
-            if (viaBitmap) {
-              bmp = viaBitmap;
-              shrunk = { width: viaBitmap.width, height: viaBitmap.height, rgba: m0r.rgba };
-              how = "resample-native";
-            } else if (m0r.width * m0r.height <= 16e6 || rg88) {
-              shrunk = shrinkDecoded(m0r, target);
-              how = "resample";
-            } else {
-              how = "skip-big-alpha";
-            }
-          } else if (m0r.width * m0r.height <= 16e6) {
-            shrunk = shrinkDecoded(m0r, target);
-            how = "resample";
+        const rawM0 = (entry
+          ? null
+          : pageIndex === 0
+            ? tex.decodeMipLevel(parsedTex, baseLevel)
+            : tex.decodeMipLevel(parsedTex, baseLevel, pageIndex)) as { width: number; height: number; rgba?: Uint8Array; png?: unknown; image?: unknown; video?: unknown; level?: number } | null;
+        const m0 =
+          rawM0 && !keepFrames && parsedTex.frames?.list?.length && rawM0.rgba !== undefined
+            ? (tex.cropDecodedMipToTex(parsedTex, rawM0) as typeof rawM0)
+            : rawM0;
+        const r8Native =
+          !entry &&
+          texR8On &&
+          Number(parsedTex?.format) === 9 &&
+          !rawSkip &&
+          !(Number(parsedTex?.flags) & 0x40) &&
+          m0 != null &&
+          m0.png === undefined && m0.image === undefined && m0.video === undefined;
+        if (!entry && m0 && (m0.png !== undefined || m0.image !== undefined || m0.video !== undefined)) {
+          const rawM00 = (pageIndex === 0
+            ? tex.decodeMip0(parsedTex)
+            : tex.decodeMipLevel(parsedTex, 0, pageIndex)) as { width: number; height: number; rgba?: Uint8Array; png?: Uint8Array; image?: Uint8Array; fif?: number };
+          const m00 = (
+            !keepFrames && parsedTex.frames?.list?.length && rawM00.rgba !== undefined
+              ? tex.cropDecodedMipToTex(parsedTex, rawM00)
+              : rawM00
+          ) as { width: number; height: number; rgba?: Uint8Array; png?: Uint8Array; image?: Uint8Array; fif?: number };
+          if (m00.rgba !== undefined) {
+            entry = {
+              glTex: rnd.makeTextureMip(gl, [m00], rg88),
+              width: m00.width,
+              height: m00.height,
+              rg88,
+              cpuMips: [m00],
+            };
+            mem.cpuDecoded += m00.rgba.byteLength;
+          } else if (m00.png !== undefined || (m00.image !== undefined && m00.fif === tex.FIF.JPEG)) {
+            const bytes = (m00.png || m00.image) as Uint8Array;
+            const blob = new Blob([bytes as BlobPart], { type: m00.png ? "image/png" : "image/jpeg" });
+            const bmp = await decodeTexImageBitmap(blob, m00.png ? null : bytes, m00.width, m00.height, 1);
+            entry = {
+              glTex: rnd.makeTexture(gl, null, 0, 0, bmp),
+              width: bmp.width,
+              height: bmp.height,
+              rg88,
+            };
           } else {
-            how = "skip-big-alpha";
+            return null;
+          }
+        } else if (!entry && r8Native && m0) {
+          const a0 = m0 as { width: number; height: number; rgba: Uint8Array };
+          const n = a0.width * a0.height;
+          const r8 = new Uint8Array(n);
+          for (let i = 0; i < n; i++) r8[i] = a0.rgba[i * 4];
+          entry = {
+            glTex: rnd.makeR8TextureMip(gl, [{ width: a0.width, height: a0.height, data: r8 }]),
+            width: a0.width,
+            height: a0.height,
+            rg88: false,
+            r8: true,
+            albedoR8: true,
+            cpuMips: null,
+            looksAlbedo: false,
+            packedNormal: false,
+            mipLevel: baseLevel,
+          };
+          mem.r8Native += n;
+          mem.scaled.push({ name: pageIndex > 0 ? `${name}[${pageIndex}]` : name, how: `r8${baseLevel ? `+mip${baseLevel}` : ""}`, from: `${cMips[0].width}x${cMips[0].height}`, to: `${a0.width}x${a0.height}` });
+        } else if (!entry) {
+          if (m0) {
+            const m0r = m0 as { width: number; height: number; rgba: Uint8Array };
+            const long0 = Math.max(m0r.width, m0r.height);
+            const mips = cMips.length || 1;
+            const effTarget = target > 0 ? Math.min(target, glMaxTex) : glMaxTex;
+            const needShrink = (baseLevel === 0 && mips === 1 && ((target > 0 && long0 > target) || long0 > glMaxTex)) || long0 > glMaxTex;
+            const tw = Math.max(1, Math.round((m0r.width * effTarget) / long0));
+            const th = Math.max(1, Math.round((m0r.height * effTarget) / long0));
+            let shrunk: { width: number; height: number; rgba: Uint8Array } = m0r;
+            let bmp: ImageBitmap | null = null;
+            let how = baseLevel > 0 ? `mip${baseLevel}` : "";
+            if (needShrink && long0 > effTarget) {
+              if (rg88 || looksOpaquePure(m0r.rgba)) {
+                const viaBitmap = !rg88 ? await scaleViaBitmap(m0r, tw, th) : null;
+                if (viaBitmap) {
+                  bmp = viaBitmap;
+                  shrunk = { width: viaBitmap.width, height: viaBitmap.height, rgba: m0r.rgba };
+                  how = "resample-native";
+                } else if (m0r.width * m0r.height <= 16e6 || rg88 || long0 > glMaxTex || hasFrames) {
+                  shrunk = shrinkDecoded(m0r, effTarget);
+                  how = "resample";
+                } else {
+                  how = "skip-big-alpha";
+                }
+              } else if (m0r.width * m0r.height <= 16e6 || long0 > glMaxTex || hasFrames) {
+                shrunk = shrinkDecoded(m0r, effTarget);
+                how = "resample";
+              } else {
+                how = "skip-big-alpha";
+              }
+            }
+            const albedoLike = ptex.rgbaLooksLikeAlbedo(m0r.rgba);
+            entry = {
+              glTex: bmp
+                ? rnd.makeTexture(gl, null, 0, 0, bmp)
+                : rnd.makeTextureMip(gl, [shrunk], rg88),
+              width: shrunk.width,
+              height: shrunk.height,
+              rg88: bmp ? false : rg88,
+              cpuMips: albedoLike ? [shrunk] : null,
+              looksAlbedo: albedoLike,
+              packedNormal: ptex.isPackedNormalTexture(m0r),
+              mipLevel: baseLevel,
+            };
+            mem.cpuDecoded += m0r.rgba.byteLength;
+            if (!albedoLike) mem.cpuReleased += m0r.rgba.byteLength;
+            if (how) {
+              mem.scaled.push({ name: pageIndex > 0 ? `${name}[${pageIndex}]` : name, how, from: `${cMips[0].width}x${cMips[0].height}`, to: `${shrunk.width}x${shrunk.height}` });
+            }
           }
         }
-        const albedoLike = ptex.rgbaLooksLikeAlbedo(m0r.rgba);
-        entry = {
-          glTex: bmp
-            ? rnd.makeTexture(renderer.gl, null, 0, 0, bmp)
-            : rnd.makeTextureMip(renderer.gl, [shrunk], rg88),
-          width: shrunk.width,
-          height: shrunk.height,
-          rg88: bmp ? false : rg88,
-          cpuMips: albedoLike ? [shrunk] : null,
-          looksAlbedo: albedoLike,
-          packedNormal: ptex.isPackedNormalTexture(m0r),
-          mipLevel: baseLevel,
-        };
-        mem.cpuDecoded += m0r.rgba.byteLength;
-        if (!albedoLike) mem.cpuReleased += m0r.rgba.byteLength;
-        if (how) {
-          mem.scaled.push({ name, how, from: `${parsedTex.images[0][0].width}x${parsedTex.images[0][0].height}`, to: `${shrunk.width}x${shrunk.height}` });
+        return entry;
+      };
+
+      entry = await uploadPage(0);
+      if (entry && hasFrames && parsedTex.images.length > 1) {
+        const pages = [entry];
+        for (let pi = 1; pi < parsedTex.images.length; pi++) {
+          const pg = await uploadPage(pi);
+          pages.push(pg || entry);
         }
+        entry.pages = pages;
       }
     }
     if (!entry) return null;
@@ -1070,15 +1136,27 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
         width: Math.abs(Number(fr0?.width ?? entry.declaredWidth ?? 0)),
         height: Math.abs(Number(fr0?.height ?? entry.declaredHeight ?? 0)),
       };
-      const nativeW =
-        Number((fl as unknown as Record<string, unknown>).nativeAtlasWidth) ||
-        Number(parsedTex.images?.[0]?.[0]?.width || 0) ||
-        entry.width;
-      (fl as unknown as Record<string, unknown>).nativeAtlasWidth = nativeW;
-      const k = nativeW > 0 ? entry.width / nativeW : 1;
-      if (k < 0.999) {
-        scaleFrames(fl as unknown as Array<{ x: number; y: number; width: number; height: number }>, k);
-        mem.framesScaled.push(`${name} x${k.toFixed(3)}`);
+      if (Array.isArray(entry.pages) && entry.pages.length > 1) {
+        for (const item of fl as Array<{ imageId?: number; x: number; y: number; width: number; height: number; uDir?: number[]; vDir?: number[] }>) {
+          const iid = item.imageId || 0;
+          const pg = entry.pages[iid] || entry;
+          const pgRawW = Number(parsedTex.images?.[iid]?.[0]?.width || pg.width) || pg.width;
+          const k = pgRawW > 0 ? pg.width / pgRawW : 1;
+          if (k < 0.999) {
+            scaleFrames([item], k);
+          }
+        }
+      } else {
+        const nativeW =
+          Number((fl as unknown as Record<string, unknown>).nativeAtlasWidth) ||
+          Number(parsedTex.images?.[0]?.[0]?.width || 0) ||
+          entry.width;
+        (fl as unknown as Record<string, unknown>).nativeAtlasWidth = nativeW;
+        const k = nativeW > 0 ? entry.width / nativeW : 1;
+        if (k < 0.999) {
+          scaleFrames(fl as unknown as Array<{ x: number; y: number; width: number; height: number }>, k);
+          mem.framesScaled.push(`${name} x${k.toFixed(3)}`);
+        }
       }
       entry.frames = fl;
     }
@@ -1259,6 +1337,16 @@ export async function mountTexturesStage(assets: AssetsStage, audio: AudioMediaS
       model = JSON.parse(readText(modelEntry));
     }
     scn.applySolidFromModel(layer, model);
+    if (model && typeof model === "object" && (model as { fullscreen?: unknown }).fullscreen === true) {
+      layer.isPostProcess = true;
+      const ortho = scene.general?.orthogonalprojection as { width?: number; height?: number } | undefined;
+      const gw = Number(ortho?.width || 0);
+      const gh = Number(ortho?.height || 0);
+      if (gw > 0 && gh > 0) {
+        layer.size = [gw, gh];
+        layer.origin = [gw / 2, gh / 2, layer.origin?.[2] || 0];
+      }
+    }
     const mat = scn.resolveMaterial(model, scn.skinIndexOf(layer.srcObject));
     if (!mat) return null;
     let material: RuntimeMaterialDoc | null = null;

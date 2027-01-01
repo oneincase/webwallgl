@@ -782,6 +782,12 @@ export function parseScene(sceneJson, project) {
       parallaxDepthOwn: o.parallaxDepth !== undefined ? parseVec2(o.parallaxDepth) : null,
       disablePropagation: o.disablepropagation === true,
       lockTransforms: o.locktransforms === true,
+      _lockedParentBasis: (() => {
+        if (o.locktransforms !== true || o.parent === undefined || o.parent === null) return null
+        const pIdx = idxById.get(o.parent)
+        const pl = pIdx !== undefined ? local[pIdx] : null
+        return pl ? { origin: pl.origin.slice(), scale: pl.scale.slice(), angles: pl.angles.slice() } : null
+      })(),
       effects: (o.effects || []).map((e) => ({
         file: e.file || '',
         // [we-scene patch] 效果名要留着：对象脚本按名字取效果开关外观
@@ -1164,6 +1170,19 @@ export function resolveMaterial(modelJson, skinIndex = null) {
  * @param {object[]} layers parseScene 产出的图层数组（就地改写 origin/scale/angles）
  * @param {Set<any>|null} dirty 需要重算的 layer.id 集合；null = 全部
  */
+const TRANSFORM_FIELDS = ['origin', 'scale', 'angles']
+
+function hasRuntimeTransformAncestor(layer, byId) {
+  let cur = layer.parentId !== undefined && layer.parentId !== null ? byId.get(layer.parentId) : null
+  for (let guard = 0; cur && guard < 64; guard++) {
+    const scripts = cur.objectScripts || null
+    const anims = cur.objectAnimations || null
+    if (TRANSFORM_FIELDS.some((f) => (scripts && scripts[f]) || (anims && anims[f]))) return true
+    cur = cur.parentId !== undefined && cur.parentId !== null ? byId.get(cur.parentId) : null
+  }
+  return false
+}
+
 export function recomposeWorld(layers, dirty) {
   if (!layers || layers.length === 0) return
   const byId = new Map()
@@ -1185,9 +1204,8 @@ export function recomposeWorld(layers, dirty) {
   const targets = []
   for (const l of layers) {
     if (!l) continue
-    // isPostProcess 的 world 被强制成整幅画布（见上方 isPost 分支），local 对它无意义；
-    // lockTransforms 为 true 的层锁住变换，不跟随父级/脚本变化。
-    if (l.isPostProcess || l.lockTransforms) continue
+    // isPostProcess 的 world 被强制成整幅画布（见上方 isPost 分支），local 对它无意义。
+    if (l.isPostProcess) continue
     if (dirty && !dirty.has(l.id)) continue
     // [we-scene patch issue #9] local 三件套**必须同时是数组**才参与重算。
     // 此前只查 `!l.localOrigin`：上游若把 localAngles / localScale 写成标量
@@ -1216,7 +1234,13 @@ export function recomposeWorld(layers, dirty) {
   for (const l of targets) {
     const parent = l.parentId !== undefined && l.parentId !== null ? byId.get(l.parentId) : null
     let w
-    if (!parent) {
+    if (l.lockTransforms && !hasRuntimeTransformAncestor(l, byId)) {
+      // lockTransforms 锁住不跟随静态父级漂移，但父级有显式变换动画/脚本时仍需跟随（3163060610 255→379/429/228），
+      // 同时也允许自身 local 动画/脚本（如 3163060610 135 缩放到 0）。
+      w = l._lockedParentBasis
+        ? composeChildTransform(l._lockedParentBasis, { origin: l.localOrigin, scale: l.localScale, angles: l.localAngles }, true)
+        : { origin: l.localOrigin.slice(), scale: l.localScale.slice(), angles: l.localAngles.slice() }
+    } else if (!parent) {
       w = { origin: l.localOrigin.slice(), scale: l.localScale.slice(), angles: l.localAngles.slice() }
     } else {
       // 传播闸门与 parse 合并阶段逐字相同（父 scale 一律传播，见合并阶段的注释：
@@ -1252,6 +1276,9 @@ export function recomposeWorld(layers, dirty) {
       l.attachBase[0] = w.origin[0]
       l.attachBase[1] = w.origin[1]
     }
+    if (l.attachBaseAngle !== undefined) {
+      l.attachBaseAngle = w.angles[2]
+    }
   }
   // [we-scene patch] 视差锚点跟着动：视差节点的世界 origin 变了（组自己绑了脚本/
   // 关键帧动画），它后代层缓存的 parallaxAnchor 要刷新，否则偏移还按旧锚点算。
@@ -1285,7 +1312,6 @@ export function collectTransformDirty(layers, extraSeeds) {
     if (list) list.push(l)
     else childrenOf.set(l.parentId, [l])
   }
-  const TRANSFORM_FIELDS = ['origin', 'scale', 'angles']
   const seeds = []
   for (const l of layers) {
     if (!l || l.id === undefined || l.id === null) continue

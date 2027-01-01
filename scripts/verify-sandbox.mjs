@@ -716,6 +716,151 @@ check(
   } finally {
     isoHost.dispose();
   }
+
+  // 6) 标量 Vec3 广播算术 / shared 整体重赋同步 / 跨脚本动态 thisLayer|thisObject / ASI / constantTarget+动画保留
+  {
+    const { Vec3 } = await imp("renderer/vendor/we-scene/render/text.js");
+    const { createMaterialRuntime } = await imp("renderer/vendor/we-scene/render/renderer-materials.js");
+
+    // 6a: Vec3.add/subtract 支持标量广播 + thisLayer.origin 纯运算不动左值
+    const v0 = new Vec3(10, 20, 30);
+    const vAdd = v0.add(5);
+    const vSub = v0.subtract(2);
+    const vBroad = new Vec3(0.25);
+    check(
+      vAdd.x === 15 && vAdd.y === 25 && vAdd.z === 35 &&
+        vSub.x === 8 && vSub.y === 18 && vSub.z === 28 &&
+        vBroad.x === 0.25 && vBroad.y === 0.25 && vBroad.z === 0.25,
+      "text.js Vec3 add/subtract/new 支持标量广播",
+    );
+
+    const originLayer = { id: 1, name: "Orig", origin: [1, 2, 3], scale: [1, 1, 1], angles: [0, 0, 0] };
+    const sbOrigin = evalObjectScript(
+      "export function update() { var a = thisLayer.origin.add(5); var b = thisLayer.origin.subtract(2); return a.x + ',' + a.y + ',' + b.x + ',' + b.z; }",
+      {},
+      { layer: originLayer, onError: () => {} },
+    );
+    check(
+      sbOrigin && sbOrigin.callUpdate(0) === "6,7,-1,1" && originLayer.origin[0] === 1 && originLayer.origin[2] === 3,
+      "evalObjectScript origin.add/subtract 标量广播且不变异原 origin",
+    );
+
+    const isoVec = createScriptHost({ mode: "isolated", timeoutMs: 200, maxErrors: 2 });
+    try {
+      const rVec = await isoVec.evaluateIsolatedProbe(
+        "text",
+        "export function update() { var v = vec3(10, 20, 30); return [v.add(5).x, v.subtract(3).y].join(','); }",
+        {},
+        { updateArg: "" },
+      );
+      check(
+        rVec.updateResult === "15,17",
+        `isolated Worker wrapVec3 标量 add/subtract 正确（实得 ${JSON.stringify(rVec.updateResult)}）`,
+      );
+    } finally {
+      isoVec.dispose();
+    }
+
+    // 6b: shared = { ... } 整对象重赋值时必须同步回宿主 shared 且保持跨层引用一致
+    const sharedBag = { keep: 9 };
+    const sbSharedObj = evalObjectScript(
+      "export function init() { shared = { token: 42, flag: true }; }\nexport function update() { return shared.keep + shared.token; }",
+      {},
+      { shared: sharedBag, layer: { id: 2, name: "S" }, onError: () => {} },
+    );
+    const sbSharedTxt = evalTextScript(
+      "export function init() { shared = { fromText: 'ok' }; }\nexport function update() { return shared.fromText + ':' + shared.token; }",
+      {},
+      { shared: sharedBag, layer: { id: 3, name: "ST", text: "" }, onError: () => {} },
+    );
+    sbSharedObj.init(0);
+    sbSharedTxt.init("");
+    check(
+      sharedBag.keep === 9 && sharedBag.token === 42 && sharedBag.flag === true && sharedBag.fromText === "ok" &&
+        sbSharedObj.callUpdate(0) === 51 && sbSharedTxt.callUpdate("") === "ok:42",
+      `shared = { ... } 整体重赋值同步回宿主 shared 且保持既有键（${JSON.stringify(sharedBag)}）`,
+    );
+
+    // 6c: 跨脚本调用时 thisLayer / thisObject 随激活上下文切换，且无分号换行不被 ASI 合并报错
+    const dynShared = {};
+    const layerA = { id: 10, name: "LayerA", origin: [11, 0, 0], effects: [{ name: "A", visible: false }] };
+    const layerB = { id: 11, name: "LayerB", origin: [77, 0, 0], effects: [{ name: "A", visible: false }, { name: "B", visible: true }] };
+    const sbA = evalObjectScript(
+      "export function init() { shared.who = function() { return thisLayer.name + ':' + thisObject.origin.x; }; }",
+      {},
+      { shared: dynShared, layer: layerA, onError: () => {} },
+    );
+    const sbB = evalObjectScript(
+      "export function update() {\n  thisLayer.getEffect('A').visible = true\n  thisLayer.getEffect('B').visible = false\n  return shared.who()\n}",
+      {},
+      { shared: dynShared, layer: layerB, onError: () => {} },
+    );
+    sbA.init(0);
+    const dynRet = sbB.callUpdate(0);
+    check(
+      dynRet === "LayerB:77" && sbB.errCount === 0 && layerB.effects[0].visible === true && layerB.effects[1].visible === false,
+      `跨脚本动态 thisLayer/thisObject 切换且无分号换行 ASI 安全（ret=${dynRet}, errs=${sbB.errCount}）`,
+    );
+
+    // 6d: constantTarget + !hasUpdate + 未改写值时保留 keyframe 动画（!sb.__constMutated）
+    const matDiags = [];
+    const matRt = createMaterialRuntime(null, null, {
+      diag: (m) => matDiags.push(String(m)),
+      getRenderWidth: () => 1920,
+      getRenderHeight: () => 1080,
+      getLastFrametime: () => 1 / 60,
+      daytimeFraction: () => 0.5,
+      readPointer: () => null,
+      evalLayerColorScript: () => null,
+    });
+    matRt.setConstantScriptRuntime(evalObjectScript, { shared: {} });
+    const animDef = {
+      c0: [{ frame: 0, value: 0 }, { frame: 30, value: 200 }],
+      options: { fps: 30, length: 30, mode: "loop" },
+    };
+    const constNoMut = {
+      Radius: { value: 100, script: "export function init(v) { return v; }", animation: animDef },
+    };
+    matRt.ensureConstAnimRecs(constNoMut, "k-nomut", 0);
+    const outNoMut = matRt.animatedConstants(matRt.scriptedConstants(constNoMut, "k-nomut", 0, layerA), "k-nomut", 0, layerA);
+    const constWithMut = {
+      Radius: { value: 100, script: "export function init() { thisObject.Radius = thisObject.Radius - 45; }", animation: animDef },
+    };
+    matRt.ensureConstAnimRecs(constWithMut, "k-mut", 0);
+    const outWithMut = matRt.animatedConstants(matRt.scriptedConstants(constWithMut, "k-mut", 0, layerA), "k-mut", 0, layerA);
+    check(
+      Number(outNoMut.Radius) === 0 && Number(outWithMut.Radius) === 55,
+      `constantTarget 未变异保留动画初值(0) vs init 读写 thisObject.Radius 覆写为(55)（实得 ${outNoMut.Radius} / ${outWithMut.Radius}）`,
+    );
+
+    // 6e: ES6 对象简写 { thisLayer } / 解构与冻结 shared / setTimeout 内 shared = { ... } 同步
+    const frozenShared = Object.freeze({ ro: 1 });
+    const sbFrozen = evalObjectScript(
+      "export function update() { return thisLayer.name + ':' + shared.ro; }",
+      {},
+      { shared: frozenShared, layer: { id: 12, name: "Frozen" }, onError: () => {} },
+    );
+    check(sbFrozen && sbFrozen.callUpdate(0) === "Frozen:1", "冻结 shared 对象时沙箱不抛 TypeError");
+
+    let timerCb = null;
+    const timerShared = {};
+    const sbShorthand = evalObjectScript(
+      "export function update() {\n  const { a, thisLayer: alias } = { a: 1, thisLayer };\n  const pack = { thisLayer };\n  setTimeout(function () { shared = { fromTimer: pack.thisLayer.name }; }, 0);\n  return a + ':' + alias.name;\n}",
+      {},
+      {
+        shared: timerShared,
+        layer: { id: 13, name: "TimerL" },
+        setTimeout: (fn) => { timerCb = fn; return 1; },
+        onError: () => {},
+      },
+    );
+    const shRet = sbShorthand ? sbShorthand.callUpdate(0) : null;
+    if (timerCb) timerCb();
+    check(
+      shRet === "1:TimerL" && timerShared.fromTimer === "TimerL",
+      `对象简写 { thisLayer } 不报 SyntaxError 且 timer 内 shared = {...} 同步回宿主（shRet=${shRet}, fromTimer=${timerShared.fromTimer}）`,
+    );
+  }
 }
 
 // ── 五、真 GPU 浏览器端到端脚本隔离验真（--headless）────────────────────────

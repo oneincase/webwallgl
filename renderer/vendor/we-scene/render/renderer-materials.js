@@ -368,6 +368,16 @@ export function createMaterialRuntime(gl, glReg, deps) {
             setInterval: scriptTimers ? scriptTimers.setInterval : undefined,
             clearInterval: scriptTimers ? scriptTimers.clearInterval : undefined,
             storage: scriptStorage || undefined,
+            constantTarget: {
+              key,
+              get: () => sb?.__lastConstValue,
+              set: (val) => {
+                if (sb) {
+                  sb.__lastConstValue = val
+                  sb.__constMutated = true
+                }
+              },
+            },
             getAnimationForProperty: () => {
               const rec = constAnimCache.get(cacheKey + '|anim|' + key)
               return rec ? rec.ctrl : null
@@ -388,8 +398,15 @@ export function createMaterialRuntime(gl, glReg, deps) {
           const base0 = parseVecValue(rawVal)
           const scalar = typeof rawVal === 'number'
           const initArg = scalar ? base0[0] : { x: base0[0], y: base0[1], z: base0[2] }
+          sb.__lastConstValue = scalar ? initArg : { x: initArg.x, y: initArg.y, z: initArg.z }
           const ir = sb.init(initArg)
+          const initWritten = !!sb.__constMutated
+          const writtenVal = sb.__lastConstValue
           sb.__lastConstValue = constShapeOk(ir, scalar) ? ir : initArg
+          if (initWritten && !constShapeOk(ir, scalar)) sb.__lastConstValue = writtenVal
+          sb.__constMutated = initWritten || (constShapeOk(ir, scalar) && (scalar
+            ? ir !== initArg
+            : (Number(ir.x) !== initArg.x || Number(ir.y) !== initArg.y || Number(ir.z ?? 0) !== initArg.z)))
         }
         if (sb && typeof sb.applyUserProperties === 'function') {
           try { sb.applyUserProperties(userProps || {}) } catch { /* 初值应用失败不拖垮渲染 */ }
@@ -398,7 +415,22 @@ export function createMaterialRuntime(gl, glReg, deps) {
           try { constScriptSink(sb, { layer, key }) } catch { /* 登记失败不该拖垮渲染 */ }
         }
       }
-      if (!sb || sb.disabled || !sb.hasUpdate) continue
+      if (!sb || sb.disabled) continue
+      const isScalar = typeof (v.value !== undefined ? v.value : v) === 'number'
+      if (!sb.hasUpdate) {
+        if (v.animation && v.animation.options && !sb.__constMutated) continue
+        const src = sb.__lastConstValue
+        if (src !== undefined && src !== null) {
+          if (typeof src === 'number' && Number.isFinite(src)) out[key] = src
+          else if (src && typeof src === 'object') {
+            const x = Number(src.x), y = Number(src.y), z = Number(src.z)
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+              out[key] = Number.isFinite(z) ? `${x} ${y} ${z}` : `${x} ${y} 0`
+            }
+          }
+        }
+        continue
+      }
       if (sb.engine) {
         sb.engine.runtime = time
         sb.engine.frametime = deps.getLastFrametime()
@@ -408,7 +440,6 @@ export function createMaterialRuntime(gl, glReg, deps) {
           sb.engine.screenResolution = { x: ptr.screenW, y: ptr.screenH }
         }
       }
-      const isScalar = typeof (v.value !== undefined ? v.value : v) === 'number'
       if (!constShapeOk(sb.__lastConstValue, isScalar)) {
         const base = parseVecValue(v.value !== undefined ? v.value : v)
         sb.__lastConstValue = isScalar ? base[0] : { x: base[0], y: base[1], z: base[2] }

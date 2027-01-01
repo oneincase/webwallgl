@@ -48,7 +48,7 @@ const readText = (b) => new TextDecoder().decode(b);
  * 不变量 —— 旧实现（平移写死左下角 + 参考点写死 (0, boxH)）在 center/center 上
  * 正好差 (−hw,−hh)，本节能当场逮住。
  */
-function runAnchorNone() {
+async function runAnchorNone() {
   const errors = [];
   const place = wtext.anchorNonePlacement;
   if (typeof place !== "function") {
@@ -125,6 +125,90 @@ function runAnchorNone() {
     }
   } catch {
     /* 没装壁纸库：跳过语料项（与其它 verifier 同策略） */
+  }
+
+  // 4) anchor:"none" 的偏移走 textAnchorOffset（不改写 layer.origin / localOrigin）：
+  //    3543723414 中 287 Clock（parent=286, valign=bottom, scale 脚本）曾因把半盒偏移写进
+  //    layer.origin / localOrigin，在 recomposeWorld 后把子层 288 PM / 289 Date 一并拽跑，
+  //    同时把 anchorRef(0,0) 再放大 scale 倍导致上下错位。
+  try {
+    const camMod = await imp("renderer/vendor/we-scene/render/renderer-camera.js");
+    const hitMod = await imp("renderer/vendor/we-scene/render/hittest.js");
+    const rndMod = await imp("renderer/vendor/we-scene/render/renderer.js");
+    const { mat4Scale, mat4TransformPoint } = await imp("renderer/vendor/we-scene/render/math.js");
+    const sc = parseMod.parseScene({
+      general: { orthogonalprojection: { width: 1920, height: 1080 } },
+      objects: [
+        { id: 286, text: "Day", origin: "600 600 0", scale: "1 1 1", size: "120 40", horizontalalign: "center", verticalalign: "center" },
+        { id: 287, text: "7:42", parent: 286, origin: "10 -20 0", scale: { value: "1.2 1.2 1", script: "export function update(v){ return v; }" }, size: "100 50", anchor: "none", horizontalalign: "center", verticalalign: "bottom" },
+        { id: 289, text: "1 Jan", parent: 287, origin: "30 -10 0", scale: "1 1 1", size: "80 30", horizontalalign: "center", verticalalign: "center" },
+      ],
+    }, {});
+    const clock = sc.layers.find((l) => l.id === 287);
+    const date = sc.layers.find((l) => l.id === 289);
+    const p = place(clock.textHAlign, clock.textVAlign, clock.size[0], clock.size[1]);
+    clock.textAnchorOffset = [(p.sx * clock.size[0]) / 2, (p.sy * clock.size[1]) / 2];
+    if (clock.textAnchorOffset[0] !== 0 || clock.textAnchorOffset[1] !== 25) {
+      errors.push(`textAnchorOffset 计算偏差：应 (0,25)，实得 (${clock.textAnchorOffset.join(",")})`);
+    }
+    clock.localScale = [1.5, 1.5, 1];
+    parseMod.recomposeWorld(sc.layers, parseMod.collectTransformDirty(sc.layers));
+    // 关键不变量：Clock 自己的 origin 不被半盒偏移污染，子层 Date 仅跟随 Clock 原点 (610,580) + 1.5*(30,-10) = (655,565)
+    if (Math.abs(clock.origin[0] - 610) > 1e-6 || Math.abs(clock.origin[1] - 580) > 1e-6) {
+      errors.push(`recomposeWorld 后 parent origin 不应含半盒偏移：期望 (610,580)，实得 (${clock.origin[0]},${clock.origin[1]})`);
+    }
+    if (Math.abs(date.origin[0] - 655) > 1e-6 || Math.abs(date.origin[1] - 565) > 1e-6) {
+      errors.push(`recomposeWorld 把半盒偏移传染给了子层：期望 Date origin (655,565)，实得 (${date.origin[0]},${date.origin[1]})`);
+    }
+    const cam = { perspective: false, projH: 1080, viewW: 1920, viewH: 1080, offX: 0, offY: 0 };
+    const camCtrl = camMod.createCameraTransformController({ active: false });
+    const m = camCtrl.layerModelMatrix(clock, cam);
+    const quad = mat4Scale(m, clock.size[0] * clock.scale[0], clock.size[1] * clock.scale[1], 1);
+    const qWorld = hitMod.layerQuadWorld(clock, 1080, rndMod.ALIGN);
+    const want = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+    for (let i = 0; i < want.length; i++) {
+      const [lx, ly] = want[i];
+      const pt = mat4TransformPoint(quad, lx, ly, 0);
+      const qc = qWorld.corners[i];
+      if (Math.abs(pt[0] - qc[0]) > 1e-4 || Math.abs(pt[1] - qc[1]) > 1e-4) {
+        errors.push(`layerModelMatrix 与 layerQuadWorld 角点 ${i} 不一致：model=(${pt[0]},${pt[1]}) quad=(${qc[0]},${qc[1]})`);
+      }
+      const inv = hitMod.worldToLayerLocal(clock, pt[0], pt[1], 1080, 0, 0, rndMod.ALIGN);
+      if (Math.abs(inv.lx - lx) > 1e-5 || Math.abs(inv.ly - ly) > 1e-5) {
+        errors.push(`textAnchorOffset 逆变换误差过大：期望 (${lx},${ly})，实得 (${inv.lx},${inv.ly})`);
+      }
+    }
+    const cb = camMod.layerCullBoundsOf(clock, cam, { active: false });
+    // origin=(610,580), projH=1080 -> 500; textAnchorOffset=(0,25), scale=1.5 -> cy = 500 - 25*1.5 = 462.5
+    if (!cb || Math.abs(cb.cx - 610) > 1e-4 || Math.abs(cb.cy - 462.5) > 1e-4) {
+      errors.push(`layerCullBoundsOf 未应用 textAnchorOffset：期望 (610,462.5)，实得 (${cb?.cx},${cb?.cy})`);
+    }
+
+    // 5) 文字 color/alpha 只乘一次，且忽略 layer.brightness / textBackgroundbrightness（3543723414 / 3855193145 官方实测）：
+    //    Canvas2D 在非 opaquebackground 下以纯白 alpha=1 栅格化，renderer.js/renderer-fsr.js 单次乘 textCol 与 alpha，
+    //    且 `bright = layer.isText ? 1 : layer.brightness`，避免 0.25 平方变 0.0625 或 brightness=2..6 触发误 bloom/白化。
+    const rSrc = readRendererSources();
+    const fsrSrc = fs.readFileSync(join(ROOT, "renderer/vendor/we-scene/render/renderer-fsr.js"), "utf8");
+    if (!/layer\.isText\s*\?\s*1\s*:\s*layer\.brightness/.test(rSrc)) {
+      errors.push("renderer.js 文字层未屏蔽 layer.brightness（会把 3543723414 点击提示送进 HDR bloom 或把 3855193145 蓝字冲白）");
+    }
+    if (!/layer\.isText\s*\?\s*1\s*:\s*layer\.brightness/.test(fsrSrc)) {
+      errors.push("renderer-fsr.js 文字层未同步屏蔽 layer.brightness 与 textOpaquebackground 单乘");
+    }
+    if (!/layer\.isText && layer\.textOpaquebackground[\s\S]{0,60}\?\s*\[1,\s*1,\s*1,\s*1\]/.test(rSrc)) {
+      errors.push("renderer.js textOpaquebackground=true 时未绕开二次颜色/alpha 乘法");
+    }
+    if (!/color:\s*opq\s*\?\s*\(layer\.textColor \|\| layer\.color \|\| \[1, 1, 1\]\)\s*:\s*\[1, 1, 1\]/.test(mount) ||
+        !/alpha:\s*opq\s*\?\s*layer\.alpha\s*:\s*1/.test(mount) ||
+        !/brightness:\s*1,/.test(mount) ||
+        !/backgroundbrightness:\s*1,/.test(mount)) {
+      errors.push("puppets.ts drawTextLayer 参数未按透明底纯白掩码 / opaquebackground 单乘与 brightness=1 接线");
+    }
+    if (!/textLimitwidth \? 1 : 0/.test(mount) || !/textLimituseellipsis \? 1 : 0/.test(mount)) {
+      errors.push("puppets.ts 文字重绘缓存 key 缺 limitwidth / maxrows / limitrows / limituseellipsis");
+    }
+  } catch (e) {
+    errors.push(`textAnchorOffset / 单乘接线校验异常：${String(e.message || e)}`);
   }
   return errors;
 }
@@ -3348,6 +3432,10 @@ async function runFontsChannel() {
       // ① URL 解析表（node 无 location 时 stub）
       globalThis.location = { search: "?localAssets=fonts" };
       if (mod.resolveLocalAssetsMode(undefined) !== "fonts") errors.push(`?localAssets=fonts 应解析为 fonts，实得 ${mod.resolveLocalAssetsMode(undefined)}`);
+      for (const q of ["?localAssets=lazy", "?localAssets=1", "?localAssets=on", "?localAssets=true"]) {
+        globalThis.location = { search: q };
+        if (mod.resolveLocalAssetsMode(undefined) !== "lazy") errors.push(`${q} 应解析为 lazy，实得 ${mod.resolveLocalAssetsMode(undefined)}`);
+      }
       globalThis.location = { search: "?fonts=1" };
       if (mod.resolveLocalAssetsMode(undefined) !== "fonts") errors.push("?fonts=1 应等价 localAssets=fonts");
       globalThis.location = { search: "?localAssets=0" };
@@ -3498,8 +3586,8 @@ if (action === "all" || action === "script" || action === "p21") {
 }
 
 if (action === "all" || action === "script" || action === "anchor") {
-  const errors = runAnchorNone();
-  console.log(`\n【anchor:none 放置】按文字对齐贴 origin（3509578940 时钟回归） → 问题 ${errors.length}`);
+  const errors = await runAnchorNone();
+  console.log(`\n【anchor:none 放置】按文字对齐贴 origin（3509578940 / 3543723414 时钟回归） → 问题 ${errors.length}`);
   errors.forEach((e) => console.log("  ! " + e));
   failed += errors.length;
 }

@@ -80,7 +80,7 @@ type Pixel = {
 /** 已解码像素缓存：跨挂载复用（切壁纸 / 改画质不重新下载解码）。 */
 const pixels = new Map<string, Pixel>();
 /** 素材源信息（null = 本机没装素材 / 已关闭 / 还没探测；names 为空 = 只探到根、没拉贴图清单） */
-let source: { id: string; names: Set<string> } | null = null;
+let source: { id: string; dir?: string; names: Set<string>; hasMaterials?: boolean } | null = null;
 /** 探测失败的挂载内缓存：同一次挂载里缺 N 个字体只发一次探测请求（resolveLocalAssetsMode 时重置） */
 let probeFailed = false;
 let eagerDone = false;
@@ -103,7 +103,7 @@ function queryMode(): LocalAssetsMode {
   if (la === "0" || la === "off" || la === "false") return "off";
   if (la === "all") return "all";
   if (la === "fonts" || q.get("fonts") === "1" || q.get("fonts") === "true") return "fonts";
-  if (la === "1" || la === "on" || la === "true") return "lazy";
+  if (la === "lazy" || la === "1" || la === "on" || la === "true") return "lazy";
   const dev = typeof import.meta !== "undefined" && (import.meta as { env?: { DEV?: boolean } }).env?.DEV;
   return dev ? "lazy" : "off";
 }
@@ -126,23 +126,55 @@ export function resolveLocalAssetsMode(cfgMode?: LocalAssetsMode): LocalAssetsMo
  * 只实现 `/api/local-assets/local/<rel>` 路由、没有 materials 索引的宿主也能供字体）。
  * 幂等 + 并发合流；失败缓存到下次 resolveLocalAssetsMode（缺 N 个字体只发一次探测）。
  */
+function resetLocalAssetState() {
+  pixels.clear();
+  files.clear();
+  pending.clear();
+  source = null;
+  eagerDone = false;
+  lastStats = null;
+}
+
+/**
+ * 探测素材源：默认命中缓存；`forceRefresh=true` 时重查 `/api/local-assets`，
+ * 若根 id 或磁盘目录切换（用户在编辑器改了 WE 官方资产目录），清掉旧缓存再加载新目录。
+ */
 let probeInFlight: Promise<boolean> | null = null;
-function probeRoot(): Promise<boolean> {
-  if (source) return Promise.resolve(true);
-  if (probeFailed) return Promise.resolve(false);
+function probeRoot(forceRefresh = false): Promise<boolean> {
+  if (source && !forceRefresh) return Promise.resolve(true);
+  if (probeFailed && !forceRefresh) return Promise.resolve(false);
   if (!probeInFlight) {
     probeInFlight = (async () => {
       try {
         const res = await fetch(BASE, { cache: "no-store" });
-        if (!res.ok) return false;
-        const info = (await res.json()) as { ok?: boolean; roots?: Array<{ id: string; dir: string }> };
-        if (!info?.ok || !info.roots?.length) return false;
-        source = { id: info.roots[0].id, names: new Set() };
+        if (!res.ok) {
+          resetLocalAssetState();
+          probeFailed = true;
+          return false;
+        }
+        const info = (await res.json()) as {
+          ok?: boolean;
+          roots?: Array<{ id: string; dir: string; hasMaterials?: boolean; hasFonts?: boolean }>;
+        };
+        const top = info?.ok && info.roots?.length ? info.roots[0] : null;
+        if (!top) {
+          resetLocalAssetState();
+          probeFailed = true;
+          return false;
+        }
+        if (!source || source.id !== top.id || source.dir !== top.dir) {
+          resetLocalAssetState();
+          source = { id: top.id, dir: top.dir, names: new Set(), hasMaterials: top.hasMaterials !== false };
+        } else {
+          source.hasMaterials = top.hasMaterials !== false;
+        }
+        probeFailed = false;
         return true;
       } catch {
+        resetLocalAssetState();
+        probeFailed = true;
         return false;
       } finally {
-        if (!source) probeFailed = true;
         probeInFlight = null;
       }
     })();
@@ -155,11 +187,11 @@ function probeRoot(): Promise<boolean> {
  * 只取字体的路径不需要。在 installLocalAssets 里按需拉一次。
  */
 async function loadMaterialNames(): Promise<boolean> {
-  if (!source) return false;
+  if (!source || source.hasMaterials === false) return false;
   if (source.names.size) return true;
   try {
     const idxRes = await fetch(`${BASE}/${encodeURIComponent(source.id)}/materials/index.json`, {
-      cache: "force-cache",
+      cache: "no-store",
     });
     if (!idxRes.ok) return false;
     const idx = (await idxRes.json()) as { names?: string[] };
@@ -208,7 +240,7 @@ async function mipToRgba(m: DecodedMip | undefined): Promise<Pixel | null> {
 }
 
 async function fetchTex(url: string): Promise<Pixel | null> {
-  const res = await fetch(url, { cache: "force-cache" });
+  const res = await fetch(url, { cache: "no-cache" });
   if (!res.ok) return null;
   const buf = new Uint8Array(await res.arrayBuffer());
   const parsed = tex.parseTex(buf);
@@ -290,30 +322,32 @@ export async function installLocalAssets(cfgMode?: LocalAssetsMode): Promise<Loc
   if (mode === "off") return null;
   if (mode === "fonts") {
     // 只探根（materials/index.json 是贴图清单，fonts 路径不需要）。
-    // probeRoot 幂等 + 失败缓存，这里 await 一次即完成字体通路的全部准备。
-    await probeRoot();
+    // probeRoot 幂等 + 若根目录变化会刷新缓存。
+    await probeRoot(true);
     return null;
   }
-  if (eagerDone) return lastStats;
   if (inFlight) return inFlight;
 
   inFlight = (async (): Promise<LocalAssetStats | null> => {
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     // 1) 探测源 + 素材名清单：端点不存在（生产 / 没装素材）就静默回落。
-    //    探测失败写进 probeFailed，同一次挂载里后续字体懒探测不再重复发请求。
-    if (!(await probeRoot())) return null;
+    //    若目录在编辑器里改过，probeRoot(true) 会清掉旧目录缓存。
+    if (!(await probeRoot(true))) return null;
+    if (eagerDone && lastStats && (lastStats.mode === "all" || mode === "lazy")) return lastStats;
     if (!(await loadMaterialNames())) return null;
 
     // 3) provider 必须先装：util 注册循环、粒子取贴图都会立刻问它
-    sysTex.setSystemTextureProvider((name: string) => pixels.get(name) ?? null);
-    ptex.setParticleTextureProvider((name: string) => pixels.get(name) ?? null);
+    //    切到 off / fonts 时不从历史像素缓存喂贴图。
+    const texActive = () => activeMode === "lazy" || activeMode === "all";
+    sysTex.setSystemTextureProvider((name: string) => (texActive() ? (pixels.get(name) ?? null) : null));
+    ptex.setParticleTextureProvider((name: string) => (texActive() ? (pixels.get(name) ?? null) : null));
     // gradient/gradient_*（shimmer 等效果的 gradient map 默认值）同构覆盖：
     // 本机拷了原版 materials/gradient/*.tex 时命中官方像素，否则程序化复刻兜底。
-    gtex.setGradientTextureProvider((name: string) => pixels.get(name) ?? null);
+    gtex.setGradientTextureProvider((name: string) => (texActive() ? (pixels.get(name) ?? null) : null));
     // pattern/voronoi[_local]（watercaustics 的槽 2/5 默认值）同构覆盖：本机拷了
     // 原版 materials/pattern/*.tex 时命中官方像素（含 flags→clampUvs=REPEAT），
     // 否则 pattern-textures.js 的程序化复刻兜底。
-    patTex.setPatternTextureProvider((name: string) => pixels.get(name) ?? null);
+    patTex.setPatternTextureProvider((name: string) => (texActive() ? (pixels.get(name) ?? null) : null));
 
     // 4) 急切装载：util（默认）或全量（mode=all）。source 是模块级可变量，
     //    await 之后 TS 不再收窄，取局部快照。
@@ -365,6 +399,7 @@ export async function installLocalAssets(cfgMode?: LocalAssetsMode): Promise<Loc
  * 已在缓存 / 素材里没有这个名字 → 立即返回 false（调用方继续走程序化复刻）。
  */
 export async function ensureLocalAsset(name: string): Promise<boolean> {
+  if (activeMode !== "lazy" && activeMode !== "all") return false;
   if (typeof name !== "string" || !name) return false;
   if (pixels.has(name)) return true;
   if (!source) return false;
@@ -406,7 +441,7 @@ export async function fetchLocalAssetFile(rel: string): Promise<Uint8Array | nul
       .split("/")
       .map(encodeURIComponent)
       .join("/")}`;
-    const res = await fetch(url, { cache: "force-cache" });
+    const res = await fetch(url, { cache: "no-cache" });
     if (!res.ok) return null;
     const buf = new Uint8Array(await res.arrayBuffer());
     files.set(rel, buf);
@@ -419,6 +454,11 @@ export async function fetchLocalAssetFile(rel: string): Promise<Uint8Array | nul
 /** 调试 / 测试用：已装载的引擎素材名单 */
 export function loadedLocalAssetNames(): string[] {
   return [...pixels.keys()];
+}
+
+/** 直读已加载的官方 .tex 解码像素（供 particle/* 之外的 cookie/gradient/lut 等路径使用） */
+export function getLocalAssetPixel(name: string): Pixel | null {
+  return pixels.get(name) ?? null;
 }
 
 /**

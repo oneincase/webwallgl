@@ -376,6 +376,10 @@ export type RuntimeLayer = {
   text?: string;
   textScript?: string | null;
   textAnchor?: string;
+  textAnchorOffset?: [number, number];
+  textOpaquebackground?: boolean;
+  textBackgroundcolor?: number[];
+  textBackgroundbrightness?: number;
   textSpacing?: number[];
   textPadding?: number;
   textLimitwidth?: boolean;

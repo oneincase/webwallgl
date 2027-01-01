@@ -2395,6 +2395,72 @@ rl.on("line", (raw) => {
   }
 }
 
+// ---------- 14. audio.ts 首次空闲不得误派 mediaPlaybackChanged（lastMediaSnap === null 守卫） ----------
+{
+  const { build } = await import("esbuild");
+  const out = await build({
+    entryPoints: [join(ROOT, "renderer/src/scene/audio.ts")],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  });
+  const tmpAudio = join(ROOT, "scripts", `.tmp-audio-guard-${process.pid}.mjs`);
+  fs.writeFileSync(tmpAudio, out.outputFiles[0].text);
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.window = Object.assign(globalThis.window || {}, { addEventListener: () => {}, removeEventListener: () => {} });
+    globalThis.document = Object.assign(globalThis.document || {}, { addEventListener: () => {}, removeEventListener: () => {} });
+    const { mountAudioMediaStage } = await import(`${pathToFileURL(tmpAudio).href}?t=${Date.now()}`);
+    const mockAssets = {
+      rt: { audioDisabled: false },
+      cfg: {},
+      renderer: { setAudioSnapshot: () => {}, setAudioProvider: () => {} },
+      project: { general: { supportsaudioprocessing: false } },
+      scene: { layers: [] },
+      readAsset: async () => null,
+      cleanup: [],
+      lateHooks: {},
+    };
+    const stage = mountAudioMediaStage(mockAssets);
+    const fired = [];
+    stage.registerMediaHook({ hasMediaHook: true, callMedia(name, event) { fired.push({ name, event }); } });
+    stage.pumpAudioAndMedia(0, () => null);
+    stage.pumpAudioAndMedia(1, () => null);
+    check(fired.length === 0, `无媒体空闲首泵不得误派 mediaPlaybackChanged（实得 ${JSON.stringify(fired.map((x) => x.name))}）`);
+    mockAssets.rt.mediaSource = {
+      snapshot: {
+        hasMedia: true,
+        state: MEDIA_PLAYBACK.PLAYING,
+        title: "Real Song",
+        artist: "Real Artist",
+        album: "",
+        duration: 120,
+        position: 5,
+        hasThumbnail: false,
+        thumbnail: "",
+        primaryColor: mediaVec3(1, 0, 0),
+        secondaryColor: mediaVec3(0, 1, 0),
+        tertiaryColor: mediaVec3(0, 0, 1),
+        lyricLine: "",
+      },
+    };
+    stage.pumpAudioAndMedia(2, () => null);
+    check(
+      fired.some((x) => x.name === "mediaPlaybackChanged") && fired.some((x) => x.name === "mediaPropertiesChanged"),
+      `真实媒体到来后必须立即派发 mediaPlaybackChanged 与 mediaPropertiesChanged（实得 ${JSON.stringify(fired.map((x) => x.name))}）`,
+    );
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    fs.unlinkSync(tmpAudio);
+  }
+}
+
 if (errors.length) {
   console.error(`verify-media: ${errors.length} 处失败`);
   for (const e of errors) console.error("  - " + e);

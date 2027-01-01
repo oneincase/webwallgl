@@ -2213,7 +2213,9 @@ export class ParticleSystem {
     p.size = size
 
     // --- 颜色 ---
-    if (O.colorChange) {
+    // instanceoverride 的 color/colorn 优先级高于内置 colorchange 调色（如 3543723414 野火
+    // preset 自带橙红 colorchange，但实例覆写为青蓝 colorn）
+    if (O.colorChange && !this._ov.color) {
       const cc = O.colorChange
       const span = cc.endTime - cc.startTime
       const k = span > 0 ? Math.min(1, Math.max(0, (lt - cc.startTime) / span)) : lt >= cc.startTime ? 1 : 0
@@ -2584,7 +2586,7 @@ export class ParticleSystem {
         const vv = v === 2 || v === 4 || v === 5 ? 1 : 0
         data[k++] = c[0]
         data[k++] = c[1]
-        data[k++] = 0
+        data[k++] = p.z + (this.worldSpace ? 0 : (this.originZ || 0))
         data[k++] = u
         data[k++] = vv
         data[k++] = rz
@@ -2697,16 +2699,25 @@ export class ParticleSystem {
     // 世界空间系统的位置/速度在 spawn 时已含图层 origin/scale/angle，渲染端只做
     // 投影翻转（视差偏移仍整体生效）；尺寸也不再乘图层 scale（官方几何 size=p.size*0.5）。
     const ws = this.worldSpace
-    const sysScale = ws ? 1 : this.sysScale
+    const gx = ws ? this._groupXform : null
+    const gcsx = gx ? (gx.csx || 1) : 1
+    const gcsy = gx ? (gx.csy || 1) : 1
+    const acsx = Math.abs(gcsx)
+    const acsy = Math.abs(gcsy)
+    const minC = Math.min(acsx, acsy) || 1
+    const gcang = gx ? (gx.cang || 0) : 0
+    const gcos = gx ? Math.cos(-gcang) : 1
+    const gsin = gx ? Math.sin(-gcang) : 0
+    const sysScale = gx ? (1 / minC) : ws ? 1 : this.sysScale
     // [we-scene patch] 官方公式下 size=100 对 50×50 帧自然得到 50px 宽（100×0.5），
     // 旧实现需要一条「80~120 → 帧长边百分比」的补偿 hack 才等价，已在 quad 映射里
     // 一次性解决（见 setTexture 的 texAspect）。此处只保留图层缩放。
     const sizePx = (s) => Math.abs(s) * sysScale
     // 精灵形状 = 贴图宽高比 × 图层非等比 scale（worldspace 不含图层 scale）
-    const stretchX = (ws ? 1 : this.spriteStretchX) * (this.texAspectX || 1)
-    const stretchY = (ws ? 1 : this.spriteStretchY) * (this.texAspectY || 1)
-    const cos = ws ? 1 : Math.cos(this.angleZ)
-    const sin = ws ? 0 : Math.sin(this.angleZ)
+    const stretchX = (gx ? (minC / acsx) : ws ? 1 : this.spriteStretchX) * (this.texAspectX || 1)
+    const stretchY = (gx ? (minC / acsy) : ws ? 1 : this.spriteStretchY) * (this.texAspectY || 1)
+    const cos = gx ? gcos : ws ? 1 : Math.cos(this.angleZ)
+    const sin = gx ? gsin : ws ? 0 : Math.sin(this.angleZ)
     const ox = ws ? (this.parallaxX || 0) : this.originX + (this.parallaxX || 0)
     const oy = ws ? (this.parallaxY || 0) : this.originY + (this.parallaxY || 0)
     const sx = ws ? 1 : this.scaleX
@@ -2714,6 +2725,14 @@ export class ParticleSystem {
 
     // 局部 → 世界（含图层 origin/scale/angles），再 y 翻转到投影空间
     const toWorld = (lx, ly) => {
+      if (gx) {
+        const dx = ox + lx - gx.cx
+        const dy = oy + ly - gx.cy
+        return [
+          gx.gw / 2 + (dx * gcos - dy * gsin) / gcsx,
+          projH - (gx.gh / 2 + (dx * gsin + dy * gcos) / gcsy),
+        ]
+      }
       const px = lx * sx
       const py = ly * sy
       return [ox + px * cos - py * sin, projH - (oy + px * sin + py * cos)]

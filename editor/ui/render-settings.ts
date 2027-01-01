@@ -7,11 +7,28 @@
 // 试听元素接进来的频谱源（setPreviewAudio）优先于系统音频：点「试听」时看的是那首歌。
 
 import type { AntiAliasingMode, AudioSource, MediaSource, MountOptions, ParticleQuality, PostQuality, QualityOptions, SceneInstance } from "../../renderer/src/api/editor";
+
+export type LocalAssetsMode = NonNullable<MountOptions["localAssets"]>;
 import { createSystemAudioSource, mountAudioMeter, type AudioSourceStatus, type BandsSource } from "../audio-live";
 import { et } from "../i18n";
 
 /** 带状态查询的音频源（两条源都满足；面板状态文案用） */
 export type LiveBandsSource = BandsSource & { status(): AudioSourceStatus };
+
+type WeAssetsHostState = {
+  ok?: boolean;
+  configuredDir?: string | null;
+  activeDir?: string | null;
+  sourceId?: string | null;
+  hasMaterials?: boolean;
+  hasFonts?: boolean;
+  materialCount?: number;
+  fontCount?: number;
+  pickSupported?: boolean;
+  cancelled?: boolean;
+  unsupported?: boolean;
+  error?: string;
+};
 
 export type RenderSettingsOptions = {
   fps: HTMLSelectElement;
@@ -28,6 +45,16 @@ export type RenderSettingsOptions = {
    * 勾选变化后由调用方重挂预览（keepTime），否则用户看不到任何反馈、开关就成了摆设。
    */
   onFadeChange?: () => void;
+  /** WE 官方软件资产引用模式与目录配置（全局偏好，不写进工程） */
+  weAssetsMode?: HTMLSelectElement;
+  weAssetsDir?: HTMLInputElement;
+  weAssetsPick?: HTMLButtonElement;
+  weAssetsClear?: HTMLButtonElement;
+  weAssetsStatus?: HTMLElement;
+  /** 修改 WE 官方资产模式或目录后回调（重挂预览、刷新字体列表） */
+  onAssetsChange?: () => void;
+  /** 可选日志回调（记录设置成功/失败，不阻塞编辑） */
+  assetsLog?: (msg: string, level?: "info" | "warn" | "error") => void;
   /** 「系统音频」开关 */
   sysAudio: HTMLInputElement;
   /** 音频状态文案（关 / 等待信号 / 已连接 / 试听中） */
@@ -40,14 +67,24 @@ export type RenderSettingsOptions = {
 
 export type RenderSettings = {
   fpsCap(): number;
-  /** 挂载期选项：fps / volume / quality / fadeIn，开着系统音频时再带 audio 与媒体源 */
-  mountOptions(): Pick<MountOptions, "fps" | "volume" | "quality" | "fadeIn"> & { audio?: AudioSource; media?: MediaSource };
+  localAssetsMode(): LocalAssetsMode;
+  whenAssetsReady(): Promise<void>;
+  stockFonts(): string[];
+  refreshAssetLabels(): void;
+  /** 挂载期选项：fps / volume / quality / fadeIn / localAssets，开着系统音频时再带 audio 与媒体源 */
+  mountOptions(): Pick<MountOptions, "fps" | "volume" | "quality" | "fadeIn" | "localAssets"> & { audio?: AudioSource; media?: MediaSource };
   /** 试听元素的分析源（null = 试听结束，回落到系统音频 / 引擎内置源） */
   setPreviewAudio(src: LiveBandsSource | null): void;
 };
 
 const QUALITY_KEY = "webwallgl-quality";
 const RENDER_KEY = "webwallgl-render";
+const WE_ASSETS_KEY = "webwallgl-we-assets";
+const ASSET_MODES = new Set<LocalAssetsMode>(["off", "fonts", "lazy", "all"]);
+
+function isLocalAssetsMode(v: unknown): v is LocalAssetsMode {
+  return typeof v === "string" && ASSET_MODES.has(v as LocalAssetsMode);
+}
 
 function read(key: string): Record<string, unknown> {
   try {
@@ -80,6 +117,256 @@ export function mountRenderSettings(o: RenderSettingsOptions): RenderSettings {
   if (r.sysAudio === true) o.sysAudio.checked = true;
   // 渐显默认关：localStorage 只记 true 的显式开启（缺省形态与「从没这个键」同义）
   if (r.fadeIn === true) o.fadeIn.checked = true;
+
+  // ── WE 官方软件资产 ───────────────────────────────────────────────────
+  const wa = read(WE_ASSETS_KEY);
+  const hasExplicitMode = isLocalAssetsMode(wa.mode);
+  const devDefault =
+    typeof import.meta !== "undefined" && !!(import.meta as { env?: { DEV?: boolean } }).env?.DEV;
+  let savedCustomDir: string | null = typeof wa.dir === "string" && wa.dir.trim() ? wa.dir.trim() : null;
+  let weMode: LocalAssetsMode = hasExplicitMode ? (wa.mode as LocalAssetsMode) : savedCustomDir || devDefault ? "lazy" : "off";
+  if (o.weAssetsMode && hasOption(o.weAssetsMode, weMode)) o.weAssetsMode.value = weMode;
+  if (o.weAssetsDir && savedCustomDir) o.weAssetsDir.value = savedCustomDir;
+
+  let hostState: WeAssetsHostState | null = null;
+  let hostDown = false;
+  let lastError: string | null = null;
+  let busy = false;
+  let cachedFonts: string[] = [];
+  let fontsLoadedFor = "";
+
+  const saveWeAssets = () => write(WE_ASSETS_KEY, { mode: weMode, ...(savedCustomDir ? { dir: savedCustomDir } : {}) });
+
+  const sourceLabel = (id: string | null | undefined) => {
+    if (id === "custom") return et("render.weAssetsSrcCustom");
+    if (id === "env") return et("render.weAssetsSrcEnv");
+    return et("render.weAssetsSrcLocal");
+  };
+
+  const renderWeAssetsUi = () => {
+    if (o.weAssetsMode && hasOption(o.weAssetsMode, weMode)) o.weAssetsMode.value = weMode;
+    const displayDir = hostState?.configuredDir ?? savedCustomDir ?? "";
+    if (o.weAssetsDir && document.activeElement !== o.weAssetsDir) o.weAssetsDir.value = displayDir;
+    if (o.weAssetsDir) {
+      o.weAssetsDir.disabled = busy || hostDown;
+      o.weAssetsDir.title = hostState?.activeDir || displayDir || et("render.weAssetsDirTip");
+    }
+    if (o.weAssetsPick) o.weAssetsPick.disabled = busy || hostDown;
+    if (o.weAssetsClear) o.weAssetsClear.disabled = busy || hostDown || !(hostState?.configuredDir || savedCustomDir);
+    if (o.weAssetsStatus) {
+      o.weAssetsStatus.classList.remove("is-ok", "is-err");
+      if (lastError) {
+        o.weAssetsStatus.classList.add("is-err");
+        o.weAssetsStatus.textContent = lastError;
+        o.weAssetsStatus.title = lastError;
+      } else if (hostDown) {
+        o.weAssetsStatus.textContent = et("render.weAssetsNoHost");
+        o.weAssetsStatus.title = "";
+      } else if (hostState?.activeDir) {
+        if (weMode === "off") {
+          o.weAssetsStatus.textContent = et("render.weAssetsStatusOff", { src: sourceLabel(hostState.sourceId) });
+        } else {
+          o.weAssetsStatus.classList.add("is-ok");
+          o.weAssetsStatus.textContent = et("render.weAssetsStatusConnected", {
+            src: sourceLabel(hostState.sourceId),
+            m: hostState.materialCount ?? 0,
+            f: hostState.fontCount ?? 0,
+          });
+        }
+        o.weAssetsStatus.title = hostState.activeDir;
+      } else {
+        o.weAssetsStatus.textContent = et("render.weAssetsStatusDisconnected");
+        o.weAssetsStatus.title = "";
+      }
+    }
+  };
+
+  async function refreshStockFonts() {
+    if (weMode === "off" || !hostState?.hasFonts || !hostState.sourceId || !hostState.activeDir) {
+      cachedFonts = [];
+      fontsLoadedFor = "";
+      return;
+    }
+    const key = `${hostState.sourceId}|${hostState.activeDir}`;
+    if (fontsLoadedFor === key) return;
+    try {
+      const res = await fetch(`/api/local-assets/${encodeURIComponent(hostState.sourceId)}/fonts/index.json`, {
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { names?: string[] };
+      cachedFonts = Array.isArray(data.names) ? data.names : [];
+      fontsLoadedFor = key;
+    } catch {
+      cachedFonts = [];
+      fontsLoadedFor = "";
+    }
+  }
+
+  async function reqJson(url: string, init?: RequestInit): Promise<WeAssetsHostState> {
+    const res = await fetch(url, init);
+    const ct = res.headers.get("content-type") ?? "";
+    if (!ct.includes("application/json")) throw new Error(`HOST_UNAVAILABLE:${res.status}`);
+    const data = (await res.json()) as WeAssetsHostState;
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function postWeAssetsDir(body: unknown): Promise<WeAssetsHostState> {
+    return reqJson("/api/local-assets-dir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  const assetsReadyPromise: Promise<void> = (async () => {
+    if (!o.weAssetsMode && !o.weAssetsDir && !o.weAssetsPick && !o.weAssetsClear && !o.weAssetsStatus) return;
+    try {
+      if (savedCustomDir) {
+        try {
+          hostState = await postWeAssetsDir({ dir: savedCustomDir });
+          savedCustomDir = hostState.configuredDir ?? savedCustomDir;
+          saveWeAssets();
+        } catch (e) {
+          const msg = (e as Error).message;
+          if (msg.startsWith("HOST_UNAVAILABLE:")) throw e;
+          lastError = msg;
+          savedCustomDir = null;
+          saveWeAssets();
+          hostState = await reqJson("/api/local-assets-dir");
+        }
+      } else {
+        hostState = await reqJson("/api/local-assets-dir");
+        // 非开发环境（桌面安装包/静态构建）若宿主已有官方目录（host-config.json / WE_LOCAL_ASSETS）且用户未显式关闭，自动启用
+        if (!hasExplicitMode && hostState.activeDir && weMode === "off") {
+          weMode = "lazy";
+        }
+      }
+      await refreshStockFonts();
+    } catch {
+      hostDown = true;
+    }
+    renderWeAssetsUi();
+  })();
+
+  const applyHostState = async (st: WeAssetsHostState, { clear, promote }: { clear?: boolean; promote?: boolean } = {}) => {
+    hostState = st;
+    hostDown = false;
+    lastError = null;
+    savedCustomDir = clear ? null : (st.configuredDir ?? null);
+    if (promote && weMode === "off") weMode = "lazy";
+    saveWeAssets();
+    await refreshStockFonts();
+    renderWeAssetsUi();
+    o.onAssetsChange?.();
+  };
+
+  const commitDir = async (rawDir: string) => {
+    const trimmed = rawDir.trim();
+    if (!trimmed) {
+      await clearDir();
+      return;
+    }
+    if (trimmed === (hostState?.configuredDir ?? savedCustomDir ?? "") && !lastError) return;
+    busy = true;
+    renderWeAssetsUi();
+    try {
+      const st = await postWeAssetsDir({ dir: trimmed });
+      await applyHostState(st, { promote: true });
+      o.assetsLog?.(
+        et("log.weAssetsSet", {
+          dir: st.activeDir ?? trimmed,
+          m: st.materialCount ?? 0,
+          f: st.fontCount ?? 0,
+        }),
+      );
+    } catch (e) {
+      const msg = (e as Error).message;
+      lastError = msg;
+      if (o.weAssetsDir) o.weAssetsDir.value = hostState?.configuredDir ?? savedCustomDir ?? "";
+      o.assetsLog?.(et("err.weAssetsDir", { msg }), "error");
+    } finally {
+      busy = false;
+      renderWeAssetsUi();
+    }
+  };
+
+  const clearDir = async () => {
+    if (busy || hostDown) return;
+    busy = true;
+    renderWeAssetsUi();
+    try {
+      const st = await postWeAssetsDir({ clear: true });
+      await applyHostState(st, { clear: true });
+      o.assetsLog?.(et("log.weAssetsCleared"));
+    } catch (e) {
+      const msg = (e as Error).message;
+      lastError = msg;
+      o.assetsLog?.(et("err.weAssetsDir", { msg }), "error");
+    } finally {
+      busy = false;
+      renderWeAssetsUi();
+    }
+  };
+
+  if (o.weAssetsMode) {
+    o.weAssetsMode.onchange = () => {
+      if (!isLocalAssetsMode(o.weAssetsMode!.value) || o.weAssetsMode!.value === weMode) return;
+      weMode = o.weAssetsMode!.value;
+      saveWeAssets();
+      void refreshStockFonts().then(() => {
+        renderWeAssetsUi();
+        o.onAssetsChange?.();
+      });
+    };
+  }
+  if (o.weAssetsDir) {
+    o.weAssetsDir.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void commitDir(o.weAssetsDir!.value);
+      }
+    };
+    o.weAssetsDir.onchange = () => void commitDir(o.weAssetsDir!.value);
+  }
+  if (o.weAssetsPick) {
+    o.weAssetsPick.onclick = async () => {
+      if (busy || hostDown) return;
+      busy = true;
+      renderWeAssetsUi();
+      try {
+        const data = await postWeAssetsDir({ pick: true });
+        if (data.cancelled) {
+          if (!data.unsupported) return;
+          const typed = window.prompt(et("prompt.weAssetsDir"), o.weAssetsDir?.value || hostState?.activeDir || "");
+          if (typed === null) return;
+          busy = false;
+          await commitDir(typed);
+          return;
+        }
+        await applyHostState(data, { promote: true });
+        o.assetsLog?.(
+          et("log.weAssetsSet", {
+            dir: data.activeDir ?? "",
+            m: data.materialCount ?? 0,
+            f: data.fontCount ?? 0,
+          }),
+        );
+      } catch (e) {
+        const msg = (e as Error).message;
+        lastError = msg;
+        o.assetsLog?.(et("err.weAssetsDir", { msg }), "error");
+      } finally {
+        busy = false;
+        renderWeAssetsUi();
+      }
+    };
+  }
+  if (o.weAssetsClear) {
+    o.weAssetsClear.onclick = () => void clearDir();
+  }
+  renderWeAssetsUi();
 
   const quality = () => ({
     antiAliasing: o.aa.value as AntiAliasingMode,
@@ -155,12 +442,17 @@ export function mountRenderSettings(o: RenderSettingsOptions): RenderSettings {
 
   return {
     fpsCap: () => Number(o.fps.value),
+    localAssetsMode: () => weMode,
+    whenAssetsReady: () => assetsReadyPromise,
+    stockFonts: () => cachedFonts,
+    refreshAssetLabels: renderWeAssetsUi,
     mountOptions: () => {
-      const opts: Pick<MountOptions, "fps" | "volume" | "quality" | "fadeIn"> & { audio?: AudioSource; media?: MediaSource } = {
+      const opts: Pick<MountOptions, "fps" | "volume" | "quality" | "fadeIn" | "localAssets"> & { audio?: AudioSource; media?: MediaSource } = {
         fps: Number(o.fps.value),
         volume: Number(o.volume.value),
         quality: quality(),
         fadeIn: o.fadeIn.checked,
+        localAssets: weMode,
       };
       // 只在真开着音频源时才带 audio 键：mount.ts 里「键存在」= 显式接管整条音频模拟，
       // 传 null 会连引擎内置的 BGM 分析一起关掉（音频反应层连壁纸自带的歌都不跟）。

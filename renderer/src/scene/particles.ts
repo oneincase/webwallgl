@@ -1,5 +1,5 @@
 // Stage 4: Unified pointer source, engine timers, and particle system loading/simulation/rendering.
-import { ensureLocalAsset } from "../local-assets";
+import { ensureLocalAsset, getLocalAssetPixel } from "../local-assets";
 import { readText, reportDiag } from "../shell";
 import { SKIP_PARTICLES } from "../types";
 import { eff, particles, pointerLib, ptex, rnd, wtimers, wtext } from "../vendor";
@@ -122,7 +122,20 @@ export async function mountParticlesStage(
     const inPkg = (await readAsset(`materials/${name}.tex`)) ? await loadTex(name) : null;
     if (inPkg) return inPkg;
     await ensureLocalAsset(name);
-    let gen = ptex.buildBuiltinParticleTexture(name);
+    let gen: any = ptex.buildBuiltinParticleTexture(name);
+    if (!gen) {
+      const px = getLocalAssetPixel(name);
+      if (px) {
+        gen = {
+          width: px.width,
+          height: px.height,
+          rgba: px.rgba,
+          format: px.format,
+          clampUvs: px.clampUvs,
+          frames: px.frames,
+        };
+      }
+    }
     if (!gen) return null;
     gen =
       purpose === "normal"
@@ -354,11 +367,58 @@ export async function mountParticlesStage(
         }
       }
     },
-    (layerId: number, cam: any, viewProj: any, w: number, h: number) => {
+    (layerId: number, cam: any, viewProj: any, w: number, h: number, groupXform?: { cx: number; cy: number; csx: number; csy: number; cang: number; gw: number; gh: number }) => {
       if (particleQualityOff) return;
       if (layerId === undefined) return;
       const list = particleSystemsByLayer.get(layerId);
       if (!list) return;
+      if (groupXform) {
+        const cx = groupXform.cx;
+        const cy = groupXform.cy;
+        const csx = groupXform.csx || 1;
+        const csy = groupXform.csy || 1;
+        const cang = groupXform.cang || 0;
+        const gw = groupXform.gw;
+        const gh = groupXform.gh;
+        const cos = Math.cos(-cang);
+        const sin = Math.sin(-cang);
+        for (const ps of list) {
+          if (ps.worldSpace) {
+            ps._groupXform = groupXform;
+            try {
+              ps.render(viewProj, w, h, cam.projW, cam.projH);
+            } finally {
+              ps._groupXform = null;
+            }
+            continue;
+          }
+          const prev = {
+            ox: ps.originX, oy: ps.originY, sx: ps.scaleX, sy: ps.scaleY,
+            az: ps.angleZ, ss: ps.sysScale, stx: ps.spriteStretchX, sty: ps.spriteStretchY,
+          };
+          const dx = prev.ox - cx;
+          const dy = prev.oy - cy;
+          ps.originX = gw / 2 + (dx * cos - dy * sin) / csx;
+          ps.originY = gh / 2 + (dx * sin + dy * cos) / csy;
+          ps.scaleX = prev.sx / csx;
+          ps.scaleY = prev.sy / csy;
+          ps.angleZ = prev.az - cang;
+          const asx = Math.abs(ps.scaleX);
+          const asy = Math.abs(ps.scaleY);
+          ps.sysScale = Math.min(asx, asy) || 1;
+          ps.spriteStretchX = asx / ps.sysScale;
+          ps.spriteStretchY = asy / ps.sysScale;
+          try {
+            ps.render(viewProj, w, h, cam.projW, cam.projH);
+          } finally {
+            ps.originX = prev.ox; ps.originY = prev.oy;
+            ps.scaleX = prev.sx; ps.scaleY = prev.sy;
+            ps.angleZ = prev.az; ps.sysScale = prev.ss;
+            ps.spriteStretchX = prev.stx; ps.spriteStretchY = prev.sty;
+          }
+        }
+        return;
+      }
       for (const ps of list) ps.render(viewProj, w, h, cam.projW, cam.projH);
     },
   );

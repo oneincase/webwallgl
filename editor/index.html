@@ -153,6 +153,25 @@
               <input id="fadein" type="checkbox" />
             </span>
           </label>
+          <div class="ed-menu-title" data-et="render.secWeAssets">WE 官方软件资产</div>
+          <label class="wb-field" data-et-title="render.weAssetsModeTip" title="配置引用本地 Wallpaper Engine 安装目录或其 assets 目录中的官方贴图（materials）与字体（fonts）；修改后自动重挂预览">
+            <span class="wb-field-label" data-et="render.weAssetsMode">引用模式</span>
+            <select id="we-assets-mode">
+              <option value="off" data-et="render.weModeOff">关（程序化复刻）</option>
+              <option value="fonts" data-et="render.weModeFonts">仅字体</option>
+              <option value="lazy" data-et="render.weModeLazy">标准（按需）</option>
+              <option value="all" data-et="render.weModeAll">全量预载</option>
+            </select>
+          </label>
+          <div class="wb-field ed-assets-field" data-et-title="render.weAssetsDirTip" title="指向 Wallpaper Engine 安装目录（含 assets/）或直接指向 assets 目录；素材留在本地，不写进工程">
+            <span class="wb-field-label" data-et="render.weAssetsDir">软件目录</span>
+            <div class="ed-assets-ctl">
+              <input id="we-assets-dir" type="text" data-et-ph="render.weAssetsDirPh" placeholder="WE 目录或 assets 路径" spellcheck="false" />
+              <button type="button" class="wb-btn" id="we-assets-pick" data-et="render.weAssetsPick">选择…</button>
+              <button type="button" class="wb-btn" id="we-assets-clear" data-et="render.weAssetsClear" disabled>清除</button>
+            </div>
+          </div>
+          <p class="wb-hint ed-we-assets-status" id="we-assets-status"></p>
           <p class="wb-hint" data-et="render.hint">全局设置，所有文档共用；改动即时生效，不影响导出的工程。</p>
         </div>
         <!-- 场景设置：写进这个工程的 scene.json（general 段），可撤销；与上面的全局「渲染选项」不是一回事 -->

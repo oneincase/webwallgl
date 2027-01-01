@@ -27,6 +27,8 @@ export type ServeOptions = {
   webShimPath?: string;
   /** 壁纸属性覆盖值目录（缺省仓库根 .we-props/） */
   propsDir?: string;
+  /** 宿主持久化配置文件（如 ~/.webwallgl/config.json，记 WE 官方资产目录等） */
+  configFile?: string;
   bridgeMissingHint?: string;
 };
 
@@ -138,7 +140,12 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const logger = opts.logger ?? { info: (msg: string) => console.log(msg) };
   if (opts.webShimPath) process.env.WWGL_WEB_SHIM = resolve(opts.webShimPath);
   if (opts.propsDir) process.env.WWGL_PROPS_DIR = resolve(opts.propsDir);
-  const handler = createHostMiddleware({ logger, pickFolder: opts.pickFolder, bridgeMissingHint: opts.bridgeMissingHint });
+  const handler = createHostMiddleware({
+    logger,
+    pickFolder: opts.pickFolder,
+    bridgeMissingHint: opts.bridgeMissingHint,
+    configFile: opts.configFile,
+  });
 
   const server = createServer((req, res) => {
     const fallthrough = () => {

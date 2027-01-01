@@ -138,6 +138,11 @@ export function worldToLayerLocal(layer, wx, wy, projH, parOffX, parOffY, alignT
     px -= (0.5 - a[0]) * w
     py -= (0.5 - a[1]) * h
   }
+  const ao = layer.textAnchorOffset
+  if (ao && (ao[0] || ao[1])) {
+    px -= ao[0] * scale[0]
+    py -= -ao[1] * scale[1]
+  }
 
   // 归一化到局部 quad（[-0.5, 0.5]）
   return { lx: px / w, ly: py / h, w, h }
@@ -184,6 +189,11 @@ function perspLayerLocal(layer, wx, wy, cx, cy, w, h, alignTable, eye) {
   if (a[0] !== 0.5 || a[1] !== 0.5) {
     lx -= (0.5 - a[0]) * w
     ly -= (0.5 - a[1]) * h
+  }
+  const ao = layer.textAnchorOffset
+  if (ao && (ao[0] || ao[1])) {
+    lx -= ao[0] * scale[0]
+    ly -= -ao[1] * scale[1]
   }
   return { lx: lx / w, ly: ly / h, w, h }
 }
@@ -284,8 +294,9 @@ export function layerQuadWorld(layer, projH, alignTable, parallaxCtx) {
   const c = Math.cos(-ang)
   const s = Math.sin(-ang)
   const a = (alignTable && alignTable[layer.alignment]) || [0.5, 0.5]
-  const offX = (0.5 - a[0]) * w
-  const offY = (0.5 - a[1]) * h
+  const ao = layer.textAnchorOffset
+  const offX = (0.5 - a[0]) * w + (ao ? ao[0] * scale[0] : 0)
+  const offY = (0.5 - a[1]) * h + (ao ? -ao[1] * scale[1] : 0)
   const corners = []
   for (const [lx, ly] of [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) {
     const qx = lx * w + offX

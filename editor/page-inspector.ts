@@ -832,6 +832,8 @@ function textGroup(node: LayerNode): HTMLElement {
   optGroup(et("tx.fontsSystem"), SYSTEM_FONTS.includes(f.font) || !isSystemFont(f.font) ? SYSTEM_FONTS : [...SYSTEM_FONTS, f.font]);
   const proj = projectFonts(f.font);
   if (proj.length) optGroup(et("tx.fontsProject"), proj);
+  const stock = (host.stockFonts?.() ?? []).filter((s) => !proj.includes(s));
+  if (stock.length) optGroup(et("tx.fontsWeStock"), stock);
   const imp = document.createElement("option");
   imp.value = "";
   imp.textContent = et("tx.importFont");

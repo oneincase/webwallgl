@@ -663,11 +663,13 @@ export function mountAudioMediaStage(assets: AssetsStage): AudioMediaStage {
       const snap = drv.snapshot;
       const evts = media.diffMediaEvents(lastMediaSnap, snap);
       if (lastMediaSnap === null || evts.length) {
-        for (const { name, event } of evts) {
-          for (const sb of mediaHooks) {
-            try {
-              sb.callMedia(name, event);
-            } catch {}
+        if (lastMediaSnap !== null || snap.hasMedia) {
+          for (const { name, event } of evts) {
+            for (const sb of mediaHooks) {
+              try {
+                sb.callMedia(name, event);
+              } catch {}
+            }
           }
         }
         lastMediaSnap = media.cloneMediaSnapshot(snap);

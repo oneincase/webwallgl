@@ -73,8 +73,8 @@ export function cropDecodedMipToTex(tex, mip) {
   return { ...mip, width: sw, height: sh, rgba: cropRgba(mip.rgba, mip.width, mip.height, sw, sh) }
 }
 
-export function decodeMipLevel(tex, level) {
-  const image = tex.images[0];
+export function decodeMipLevel(tex, level, imageIndex = 0) {
+  const image = tex.images[imageIndex];
   if (!image || image.length === 0) throw new Error('无图像数据');
   const k = Math.max(0, Math.min(image.length - 1, Math.floor(level) || 0));
   const m = image[k];

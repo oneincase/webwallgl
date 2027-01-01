@@ -735,6 +735,7 @@ export function applyAttachmentBindOrigins(layers) {
     // 另有 1 行 bind=[0,0]（压不压等价）；MDLV0019 的 4 个父模型（全在 3226487183）
     // 本来就被「有动画 / 有静态姿势」两条排除，一行未动。
     const d = attachmentAtlasBind(parent) ? [0, 0] : parentMeshToWorldDelta(parent, bx, by)
+    const atlasBind = attachmentAtlasBind(parent)
     const desc = []
     collectDesc(layer, desc)
     layer.origin[0] += d[0]
@@ -750,7 +751,7 @@ export function applyAttachmentBindOrigins(layers) {
     // 加的是附着点**局部**矩阵的 z，不是骨骼绑定世界角——3441873795 的鱼骨
     // 绑定世界角 −165°，但 MDAT 局部角是 0，气泡不该跟着翻。
     // 图集散开位与上面的平移一样压成 0（那份旋转也是散开姿势的一部分）。
-    const az = attachmentAtlasBind(parent) ? 0 : attachmentLocalZ(parent.puppet, name)
+    const az = atlasBind ? 0 : attachmentLocalZ(parent.puppet, name)
     if (Math.abs(az) > 1e-5 && Array.isArray(layer.angles)) {
       layer.angles[2] += az
       for (const c of desc) {
@@ -780,27 +781,59 @@ export function applyAttachmentBindOrigins(layers) {
       name,
       bindX: bx,
       bindY: by,
+      atlasBind,
+      restAngle: Math.atan2(bindM[1], bindM[0]),
       desc,
     })
+  }
+  // 在 t=0 初始姿势采样各附着点的基准朝向（clone clock:null 避免污染脚本时钟）：
+  // 静态装配姿势（3396722575 1x1 含 97°）与带非零帧 0 的循环动画（3363252053 +7.93°、
+  // 3600333874 +5.34°）在编辑器里就是按这个初始姿势摆放子层 localOrigin 的，
+  // 只有骨骼相对该基准继续旋转的增量 Δθ 才需要做刚体绕枢旋转，避免把初始姿势歪出画外。
+  const sampledParents = new Set()
+  for (const f of follows) {
+    const puppet = f.parent && f.parent.puppet
+    if (!puppet || f.atlasBind) continue
+    if (!sampledParents.has(puppet)) {
+      sampledParents.add(puppet)
+      const safeLayers = Array.isArray(f.parent.animationLayers)
+        ? f.parent.animationLayers.map((l) => (l && l.clock ? { ...l, clock: null } : l))
+        : f.parent.animationLayers
+      computeSkinMatrices(puppet, 0, safeLayers, null)
+    }
+    const cur0 = attachmentWorld(puppet, f.name)
+    if (cur0) f.restAngle = Math.atan2(cur0[1], cur0[0])
   }
   // 全部附着点加完再快照：嵌套挂件的子孙 origin 已经含祖先偏移。
   for (const f of follows) {
     f.baseX = f.layer.origin[0]
     f.baseY = f.layer.origin[1]
-    f.subtree = [{ layer: f.layer, x: f.layer.origin[0], y: f.layer.origin[1] }]
-    for (const c of f.desc) f.subtree.push({ layer: c, x: c.origin[0], y: c.origin[1] })
+    const bAng = Array.isArray(f.layer.angles) ? f.layer.angles[2] || 0 : 0
+    f.subtree = [{ layer: f.layer, x: f.layer.origin[0], y: f.layer.origin[1], angleZ: bAng }]
+    for (const c of f.desc) {
+      f.subtree.push({
+        layer: c,
+        x: c.origin[0],
+        y: c.origin[1],
+        angleZ: Array.isArray(c.angles) ? c.angles[2] || 0 : 0,
+      })
+    }
     // [we-scene patch] 给整棵子树挂上「本帧绑定姿势基准」槽。
     // 静态场景里它恒等于挂载期快照；祖先带脚本/动画变换时由 recomposeWorld
     // 每帧重写（见 scene/parse.js）。followAttachments 只读不写，保证幂等。
     for (const s of f.subtree) {
       if (!s.layer.attachBase) s.layer.attachBase = [s.x, s.y]
+      if (s.layer.attachBaseAngle === undefined && Array.isArray(s.layer.angles)) {
+        s.layer.attachBaseAngle = s.angleZ
+      }
     }
   }
   return follows
 }
 
 /**
- * 每帧把挂件 origin 写成 base + (当前附着点 − 绑定附着点)。
+ * 每帧把挂件 origin 写成 base + (当前附着点 − 绑定附着点)，并按骨骼相对基准帧的
+ * 旋转增量 Δθ 做围绕附着点枢轴的刚体旋转（含 `angles[2]`）。
  * 必须从 base 重写，不能在 layer.origin 上累加。getBoneOverrides(parent)
  * 与 puppet draw 喂给 computeSkinMatrices 的是同一张表。
  *
@@ -818,12 +851,36 @@ export function applyAttachmentBindOrigins(layers) {
  */
 export function followAttachments(follows, time, getBoneOverrides) {
   if (!follows || follows.length === 0) return
+  // 本帧基准：优先用 recomposeWorld 刚写下的 `attachBase`（父子变换重算后的
+  // 绑定姿势世界位），否则退回挂载期快照 s.x/s.y（静态场景走这条，与改动前逐位相同）。
+  // **绝不能拿 `layer.origin` 当基准** —— 那是上一次 follow 的输出，连调两次就把
+  // 骨骼增量累加两遍（verify-attachments 的「调用两次必须得到同一 origin」正是锁这个）。
+  // 先全体复原再算附着点状态，保证嵌套挂件链下读取父 origin / angles 时也不受上帧污染。
+  const baseOf = (s) => {
+    const ab = s.layer.attachBase
+    if (ab) return ab
+    return [s.x, s.y]
+  }
+  const seen = new Set()
+  for (const f of follows) {
+    const tree = f.subtree || [{ layer: f.layer, x: f.baseX, y: f.baseY, angleZ: 0 }]
+    for (const s of tree) {
+      if (seen.has(s.layer)) continue
+      seen.add(s.layer)
+      const b = baseOf(s)
+      s.layer.origin[0] = b[0]
+      s.layer.origin[1] = b[1]
+      if (Array.isArray(s.layer.angles)) {
+        s.layer.angles[2] = s.layer.attachBaseAngle !== undefined ? s.layer.attachBaseAngle : s.angleZ || 0
+      }
+    }
+  }
   const computed = new Set()
-  const deltas = []
+  const states = []
   for (const f of follows) {
     const puppet = f.parent && f.parent.puppet
     if (!puppet) {
-      deltas.push(null)
+      states.push(null)
       continue
     }
     if (!computed.has(puppet)) {
@@ -833,40 +890,60 @@ export function followAttachments(follows, time, getBoneOverrides) {
     }
     const cur = attachmentWorld(puppet, f.name)
     if (!cur) {
-      deltas.push(null)
+      states.push(null)
       continue
     }
-    deltas.push(parentMeshToWorldDelta(f.parent, cur[12] - f.bindX, cur[13] - f.bindY))
-  }
-  // 本帧基准：优先用 recomposeWorld 刚写下的 `attachBase`（父子变换重算后的
-  // 绑定姿势世界位），否则退回挂载期快照 s.x/s.y（静态场景走这条，与改动前逐位相同）。
-  // **绝不能拿 `layer.origin` 当基准** —— 那是上一次 follow 的输出，连调两次就把
-  // 骨骼增量累加两遍（verify-attachments 的「调用两次必须得到同一 origin」正是锁这个）。
-  // attachBase 只由 recompose 写、follow 只读，因此本函数幂等。
-  const baseOf = (s) => {
-    const ab = s.layer.attachBase
-    if (ab) return ab
-    return [s.x, s.y]
-  }
-  const seen = new Set()
-  for (const f of follows) {
-    const tree = f.subtree || [{ layer: f.layer, x: f.baseX, y: f.baseY }]
-    for (const s of tree) {
-      if (seen.has(s.layer)) continue
-      seen.add(s.layer)
-      const b = baseOf(s)
-      s.layer.origin[0] = b[0]
-      s.layer.origin[1] = b[1]
-    }
+    let dRot = Math.atan2(cur[1], cur[0]) - (f.restAngle || 0)
+    if (dRot > Math.PI) dRot -= 2 * Math.PI
+    else if (dRot < -Math.PI) dRot += 2 * Math.PI
+    const bindD = f.atlasBind ? [0, 0] : parentMeshToWorldDelta(f.parent, f.bindX, f.bindY)
+    const pivotX = (f.parent.origin ? f.parent.origin[0] : 0) + bindD[0]
+    const pivotY = (f.parent.origin ? f.parent.origin[1] : 0) + bindD[1]
+    states.push({
+      dxMesh: cur[12] - f.bindX,
+      dyMesh: cur[13] - f.bindY,
+      dRot,
+      pivotX,
+      pivotY,
+    })
   }
   for (let i = 0; i < follows.length; i++) {
     const f = follows[i]
-    const d = deltas[i]
+    const st = states[i]
     const tree = f.subtree || [{ layer: f.layer, x: f.baseX, y: f.baseY }]
-    if (!d) continue
+    if (!st) continue
+    const hasRot = Math.abs(st.dRot) > 1e-6
+    const p = f.parent
+    const pang = p && p.angles ? p.angles[2] || 0 : 0
+    const psx = p && p.scale ? p.scale[0] : 1
+    const psy = p && p.scale ? p.scale[1] : 1
+    const pcos = Math.cos(pang)
+    const psin = Math.sin(pang)
+    const rc = hasRot ? Math.cos(st.dRot) : 1
+    const rs = hasRot ? Math.sin(st.dRot) : 0
+    const rotSign = psx * psy < 0 ? -1 : 1
     for (const s of tree) {
+      let mx = st.dxMesh
+      let my = st.dyMesh
+      if (hasRot) {
+        // 挂件原点远离附着点时（如 3232289987 前发/眼球距附着点 555~630px），只加平移、
+        // 不绕附着点枢轴刚体旋转会把整块五官/留海按枢轴末端大半径甩出头颅之外。
+        const b = baseOf(s)
+        const dxw = b[0] - st.pivotX
+        const dyw = b[1] - st.pivotY
+        const ux = dxw * pcos + dyw * psin
+        const uy = -dxw * psin + dyw * pcos
+        const rx = Math.abs(psx) > 1e-6 ? ux / psx : 0
+        const ry = Math.abs(psy) > 1e-6 ? uy / psy : 0
+        mx += rx * rc - ry * rs - rx
+        my += rx * rs + ry * rc - ry
+      }
+      const d = parentMeshToWorldDelta(p, mx, my)
       s.layer.origin[0] += d[0]
       s.layer.origin[1] += d[1]
+      if (hasRot && Array.isArray(s.layer.angles)) {
+        s.layer.angles[2] += rotSign * st.dRot
+      }
     }
   }
 }

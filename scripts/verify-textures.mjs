@@ -1723,6 +1723,14 @@ function texPreviewCorpusDir() {
   return process.env.WE_LOCAL_ASSETS || join(ROOT, "local-assets");
 }
 
+function hasTexPreviewCorpus(dir) {
+  if (!fs.existsSync(dir)) return false;
+  if (process.env.WWL_TEST_TIER === "core" && !process.env.WE_LOCAL_ASSETS) return false;
+  // 仓库根的 local-assets/ 在无原版素材提取时也可能存在其它研究/归档子目录；
+  // 只有实际存在 .tex 文件（或显式传入 WE_LOCAL_ASSETS）时才算启用本机 .tex 语料。
+  return !!process.env.WE_LOCAL_ASSETS || walkTexFiles(dir).length > 0;
+}
+
 function walkTexFiles(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, e.name);
@@ -1915,7 +1923,7 @@ async function texPreviewChecks(mod, opts = {}) {
 
   // (4) 真语料（本机装了原版素材时）：逐张咬非全零 / 不超 max / 挑级逐字节
   const dir = texPreviewCorpusDir();
-  if (!fs.existsSync(dir)) {
+  if (!hasTexPreviewCorpus(dir)) {
     if (!quiet) console.log(`  （跳过本机 .tex 语料：没有 ${dir}）`);
   } else {
     const files = walkTexFiles(dir).sort();
@@ -2176,7 +2184,7 @@ async function texPreviewMutations() {
   const srcPath = join(ROOT, "renderer/src/tex-preview.ts");
   const sha = () => createHash("sha256").update(fs.readFileSync(srcPath)).digest("hex");
   const before = sha();
-  const hasCorpus = fs.existsSync(texPreviewCorpusDir());
+  const hasCorpus = hasTexPreviewCorpus(texPreviewCorpusDir());
   const cases = [
     ["M1 忽略 mip 挑级（永远从第 0 级重采样）", [["if (Math.max(d.width, d.height) <= limit) {", "if (false) {"]], true],
     ["M2 非 RGBA 载荷也当缩略图返回", [["if (!rgba) return null; // 内嵌 PNG/JPEG：见上面的「走哪条路」", "if (false) return null;"]], false],
@@ -3190,6 +3198,197 @@ await compressedSpriteSheetMutations();
 console.log("\n[11] 旧版 genericimage / 无 VERSION 的 genericimage2 材质忽略 layer.color");
 await legacyGenericImageColorChecks();
 await legacyGenericImageColorMutations();
+
+// [12] TEXS u32 imageId + 多页 decodeMipLevel(..., imageIndex) + getLocalAssetPixel 直读
+{
+  const { parseTex } = await import(pathToFileURL(join(ROOT, "renderer/vendor/we-scene/pkg/texture.js")).href);
+  const { decodeMipLevel } = await import(pathToFileURL(join(ROOT, "renderer/vendor/we-scene/pkg/tex-codecs.js")).href);
+  const buildMultiPageTex = () => {
+    const head = Buffer.alloc(46);
+    head.write("TEXV0005\0", 0, "latin1");
+    head.write("TEXI0001\0", 9, "latin1");
+    head.writeUInt32LE(0, 18); // format 0 (RGBA)
+    head.writeUInt32LE(0, 22);
+    head.writeUInt32LE(2, 26); head.writeUInt32LE(2, 30);
+    head.writeUInt32LE(2, 34); head.writeUInt32LE(2, 38);
+    const body = Buffer.alloc(17);
+    body.write("TEXB0003\0", 0, "latin1");
+    body.writeUInt32LE(2, 9); // imageCount = 2
+    body.writeInt32LE(-1, 13); // FIF.UNKNOWN = raw RGBA
+    const page0Px = Buffer.from([10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]);
+    const page1Px = Buffer.from([90, 80, 70, 255, 90, 80, 70, 255, 90, 80, 70, 255, 90, 80, 70, 255]);
+    const mkImgRec = (px) => {
+      const m = Buffer.alloc(24);
+      m.writeUInt32LE(1, 0); m.writeUInt32LE(2, 4); m.writeUInt32LE(2, 8);
+      m.writeUInt32LE(0, 12); m.writeInt32LE(16, 16); m.writeInt32LE(16, 20);
+      return Buffer.concat([m, px]);
+    };
+    const texs = Buffer.alloc(9 + 12 + 32);
+    texs.write("TEXS0003\0", 0, "latin1");
+    texs.writeUInt32LE(1, 9); // frameCount = 1
+    texs.writeUInt32LE(2, 13); // frameW
+    texs.writeUInt32LE(2, 17); // frameH
+    // u32 imageId = 1（旧 f32|0 会读成 0）, duration=0.1, x=0, y=0, ux=2, uy=0, vx=0, vy=2
+    texs.writeUInt32LE(1, 21);
+    texs.writeFloatLE(0.1, 25);
+    texs.writeFloatLE(0, 29); texs.writeFloatLE(0, 33);
+    texs.writeFloatLE(2, 37); texs.writeFloatLE(0, 41);
+    texs.writeFloatLE(0, 45); texs.writeFloatLE(2, 49);
+    return Buffer.concat([head, body, mkImgRec(page0Px), mkImgRec(page1Px), texs]);
+  };
+  const mpBuf = buildMultiPageTex();
+  const parsedMp = parseTex(new Uint8Array(mpBuf));
+  const f0 = parsedMp.frames?.list?.[0];
+  check(f0?.imageId === 1, `TEXS 首字段 u32 imageId=1 不得被按 float 误读为 0（实得 ${f0?.imageId}）`);
+  const mipP0 = decodeMipLevel(parsedMp, 0, 0);
+  const mipP1 = decodeMipLevel(parsedMp, 0, 1);
+  check(mipP0?.rgba?.[0] === 10 && mipP1?.rgba?.[0] === 90, `decodeMipLevel(tex, 0, imageIndex) 必须按页返回不同像素（实得 p0=${mipP0?.rgba?.[0]}, p1=${mipP1?.rgba?.[0]}）`);
+
+  const texTsSrc = fs.readFileSync(join(ROOT, "renderer/src/scene/textures.ts"), "utf8");
+  check(
+    texTsSrc.includes("decodeMipLevel(parsedTex, 0, pageIndex)") && texTsSrc.includes("if (m00.rgba !== undefined)"),
+    "textures.ts uploadPage 嵌入图兜底不得硬编码 page0 decodeMip0 或无守卫访问 m00.rgba",
+  );
+
+  const laOut = await build({
+    stdin: {
+      contents: `export * from "./renderer/src/local-assets.ts";`,
+      resolveDir: ROOT,
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  });
+  const tmpLa = join(ROOT, "scripts", `.tmp-local-assets-direct-${process.pid}.mjs`);
+  fs.writeFileSync(tmpLa, laOut.outputFiles[0].text);
+  const prevFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s === "/api/local-assets") {
+        return { ok: true, async json() { return { ok: true, roots: [{ id: "mock-src", dir: "/mock" }] }; } };
+      }
+      if (s === "/api/local-assets/mock-src/materials/index.json") {
+        return { ok: true, async json() { return { names: ["util/test_direct"] }; } };
+      }
+      if (s === "/api/local-assets/mock-src/materials/util/test_direct.tex") {
+        return { ok: true, async arrayBuffer() { return mpBuf.buffer.slice(mpBuf.byteOffset, mpBuf.byteOffset + mpBuf.byteLength); } };
+      }
+      return { ok: false };
+    };
+    const laMod = await import(`${pathToFileURL(tmpLa).href}?t=${Date.now()}`);
+    await laMod.installLocalAssets("lazy");
+    const hit = laMod.getLocalAssetPixel("util/test_direct");
+    check(hit && hit.width === 2 && hit.height === 2 && hit.rgba?.[0] === 10, `getLocalAssetPixel 应直读已装载的官方 .tex 像素（实得 ${hit ? `${hit.width}x${hit.height}:${hit.rgba?.[0]}` : null}）`);
+  } finally {
+    globalThis.fetch = prevFetch;
+    fs.unlinkSync(tmpLa);
+  }
+}
+
+// [13] TEXS 均匀网格列宽误算恢复（WE floor(pw/u0) 少算 1 列导致末行溢出被整表丢弃，2292075934）
+{
+  const { parseTex } = await import(pathToFileURL(join(ROOT, "renderer/vendor/we-scene/pkg/texture.js")).href);
+  const buildWrappedGridTex = ({ pw, ph, count, fw, fh, u0, v0, wrapCols, corruptFrameIdx = -1, rotated = false, pageId = 0 }) => {
+    const head = Buffer.alloc(46);
+    head.write("TEXV0005\0", 0, "latin1");
+    head.write("TEXI0001\0", 9, "latin1");
+    head.writeUInt32LE(0, 18); // RGBA
+    head.writeUInt32LE(4, 22); // SPRITESHEET
+    head.writeUInt32LE(pw, 26); head.writeUInt32LE(ph, 30);
+    head.writeUInt32LE(pw, 34); head.writeUInt32LE(ph, 38);
+    const body = Buffer.alloc(17);
+    body.write("TEXB0003\0", 0, "latin1");
+    body.writeUInt32LE(1, 9);
+    body.writeInt32LE(-1, 13);
+    const mipHdr = Buffer.alloc(24);
+    mipHdr.writeUInt32LE(1, 0);
+    mipHdr.writeUInt32LE(pw, 4); mipHdr.writeUInt32LE(ph, 8);
+    mipHdr.writeUInt32LE(0, 12);
+    const pxLen = pw * ph * 4;
+    mipHdr.writeInt32LE(pxLen, 16); mipHdr.writeInt32LE(pxLen, 20);
+    const px = Buffer.alloc(pxLen);
+    const texs = Buffer.alloc(9 + 12 + count * 32);
+    texs.write("TEXS0003\0", 0, "latin1");
+    texs.writeUInt32LE(count, 9);
+    texs.writeUInt32LE(fw, 13);
+    texs.writeUInt32LE(fh, 17);
+    for (let i = 0; i < count; i++) {
+      const o = 21 + i * 32;
+      texs.writeUInt32LE(i === corruptFrameIdx ? pageId : 0, o);
+      texs.writeFloatLE(1 / count, o + 4);
+      texs.writeFloatLE(i === corruptFrameIdx && !rotated && pageId === 0 ? 999 : (i % wrapCols) * u0, o + 8);
+      texs.writeFloatLE(Math.floor(i / wrapCols) * v0, o + 12);
+      texs.writeFloatLE(u0, o + 16);
+      texs.writeFloatLE(i === corruptFrameIdx && rotated ? u0 : 0, o + 20);
+      texs.writeFloatLE(0, o + 24);
+      texs.writeFloatLE(v0, o + 28);
+    }
+    return Buffer.concat([head, body, mipHdr, px, texs]);
+  };
+
+  // 正例 1：6x5 误按 5 列换行（leaves1 / leaves2 / bubble1 同构）
+  const p30 = parseTex(new Uint8Array(buildWrappedGridTex({ pw: 512, ph: 512, count: 30, fw: 85, fh: 102, u0: 85.334, v0: 102.4, wrapCols: 5 })));
+  check(
+    p30.frames?.list?.length === 30 &&
+      Math.abs(p30.frames.list[5].x - (512 * 5) / 6) < 0.1 &&
+      Math.abs(p30.frames.list[5].y) < 0.1 &&
+      Math.abs(p30.frames.list[6].x) < 0.1 &&
+      Math.abs(p30.frames.list[6].y - 102.4) < 0.1 &&
+      p30.frames.list.every((f) => f.x >= 0 && f.y >= 0 && f.x + f.width <= 512.01 && f.y + f.height <= 512.01),
+    `512x512 30帧误按5列换行应恢复为6x5网格（实得 frames=${p30.frames?.list?.length}, f5=(${p30.frames?.list?.[5]?.x?.toFixed(1)},${p30.frames?.list?.[5]?.y?.toFixed(1)})）`,
+  );
+
+  // 正例 2：5x1 误按 4 列换行（rosepetals 同构）
+  const p5 = parseTex(new Uint8Array(buildWrappedGridTex({ pw: 512, ph: 128, count: 5, fw: 102, fh: 128, u0: 102.5, v0: 128, wrapCols: 4 })));
+  check(
+    p5.frames?.list?.length === 5 &&
+      Math.abs(p5.frames.list[4].x - 409.6) < 0.1 &&
+      Math.abs(p5.frames.list[4].y) < 0.1 &&
+      p5.frames.list.every((f) => f.x + f.width <= 512.01 && f.y + f.height <= 128.01),
+    `512x128 5帧误按4列换行应恢复为5x1网格（实得 frames=${p5.frames?.list?.length}, f4=(${p5.frames?.list?.[4]?.x?.toFixed(1)},${p5.frames?.list?.[4]?.y?.toFixed(1)})）`,
+  );
+
+  // 反例：真越界/旋转/多页/纠正列宽后仍溢出高度，一律继续判 null（不得放水）
+  check(
+    parseTex(new Uint8Array(buildWrappedGridTex({ pw: 512, ph: 512, count: 30, fw: 85, fh: 102, u0: 85.334, v0: 102.4, wrapCols: 5, corruptFrameIdx: 3 }))).frames === null,
+    "含真越界坐标的 TEXS 必须继续拒绝",
+  );
+  check(
+    parseTex(new Uint8Array(buildWrappedGridTex({ pw: 512, ph: 512, count: 30, fw: 85, fh: 102, u0: 85.334, v0: 102.4, wrapCols: 5, corruptFrameIdx: 3, rotated: true }))).frames === null,
+    "含旋转基的越界 TEXS 不得按均匀网格改写",
+  );
+  check(
+    parseTex(new Uint8Array(buildWrappedGridTex({ pw: 512, ph: 512, count: 30, fw: 85, fh: 102, u0: 85.334, v0: 102.4, wrapCols: 5, corruptFrameIdx: 3, pageId: 1 }))).frames === null,
+    "多页图集的越界 TEXS 不得误恢复",
+  );
+  check(
+    parseTex(new Uint8Array(buildWrappedGridTex({ pw: 512, ph: 256, count: 30, fw: 85, fh: 102, u0: 85.334, v0: 102.4, wrapCols: 5 }))).frames === null,
+    "即使按 6 列排版仍超出图集高度的 TEXS 必须拒绝",
+  );
+
+  // 真实官方 Steam 素材自检（--core 未配 WE_LOCAL_ASSETS 时按本地存在才跑）
+  const steamMat =
+    (process.env.WE_LOCAL_ASSETS && join(process.env.WE_LOCAL_ASSETS, "materials")) ||
+    ("/Volumes/bit2t/SteamLibrary/steamapps/common/wallpaper_engine/assets/materials");
+  if (fs.existsSync(join(steamMat, "particle/nature/leaves1.tex"))) {
+    for (const [rel, expectN] of [
+      ["particle/nature/leaves1.tex", 30],
+      ["particle/nature/leaves2.tex", 30],
+      ["particle/nature/rosepetals.tex", 5],
+      ["particle/bubbles/bubble1.tex", 30],
+      ["particle/animals/jellyfish1.tex", 36],
+    ]) {
+      const f = join(steamMat, rel);
+      if (!fs.existsSync(f)) continue;
+      const pt = parseTex(new Uint8Array(fs.readFileSync(f)));
+      check(pt.frames?.list?.length === expectN, `官方素材 ${rel} 应恢复完整 ${expectN} 帧（实得 ${pt.frames?.list?.length ?? null}）`);
+    }
+  }
+}
 
 console.log(failed === 0 ? "\nverify-textures: 全部通过 ✓" : `\nverify-textures: ${failed} 项失败 ✗`);
 process.exit(failed === 0 ? 0 : 1);

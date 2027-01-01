@@ -991,6 +991,217 @@ function engineCanvasSize(cs) {
  * @param opts { text, font, pointsize, color, angles, origin, scale,
  *               canvasSize, userProperties, getLayerText(name): string }
  */
+const SANDBOX_ACTIVE_CTX_STACK = Symbol.for('we.sandbox.ctxStack')
+const SANDBOX_CTX_POSTLUDE =
+  '\nfunction __wwgl_ctx_layer__(){return (shared&&shared.__wwglCtx&&shared.__wwglCtx.layer)||thisLayer}' +
+  '\nfunction __wwgl_ctx_obj__(){return (shared&&shared.__wwglCtx&&shared.__wwglCtx.obj)||thisObject}'
+
+function ensureSharedCtxGetter(shared) {
+  if (!shared || typeof shared !== 'object') return null
+  if (!Object.isExtensible(shared)) {
+    return Array.isArray(shared[SANDBOX_ACTIVE_CTX_STACK]) ? shared[SANDBOX_ACTIVE_CTX_STACK] : null
+  }
+  if (!Array.isArray(shared[SANDBOX_ACTIVE_CTX_STACK])) {
+    Object.defineProperty(shared, SANDBOX_ACTIVE_CTX_STACK, {
+      enumerable: false,
+      configurable: true,
+      writable: true,
+      value: [],
+    })
+  }
+  if (!Object.prototype.hasOwnProperty.call(shared, '__wwglCtx')) {
+    Object.defineProperty(shared, '__wwglCtx', {
+      enumerable: false,
+      configurable: true,
+      get() {
+        const st = shared[SANDBOX_ACTIVE_CTX_STACK]
+        return st && st.length ? st[st.length - 1] : null
+      },
+    })
+  }
+  return shared[SANDBOX_ACTIVE_CTX_STACK]
+}
+
+function withSandboxCtx(shared, layer, obj, fn) {
+  const stack = ensureSharedCtxGetter(shared)
+  if (!stack) return fn()
+  stack.push({ layer, obj })
+  try {
+    return fn()
+  } finally {
+    stack.pop()
+  }
+}
+
+function syncSandboxShared(fns, hostShared) {
+  if (!fns || typeof fns.__getShared !== 'function' || !hostShared || typeof hostShared !== 'object') return
+  const cur = fns.__getShared()
+  if (cur !== hostShared) {
+    if (cur && typeof cur === 'object' && Object.isExtensible(hostShared)) Object.assign(hostShared, cur)
+    if (typeof fns.__setShared === 'function') fns.__setShared(hostShared)
+  }
+}
+
+function makeConstantObjectProxy(layerProxy, ct) {
+  if (!ct || typeof ct.key !== 'string' || typeof ct.set !== 'function') return layerProxy
+  return new Proxy(layerProxy, {
+    get(t, prop) {
+      if (prop === ct.key) return typeof ct.get === 'function' ? ct.get() : undefined
+      const v = Reflect.get(t, prop)
+      return typeof v === 'function' ? v.bind(t) : v
+    },
+    set(t, prop, val) {
+      if (prop === ct.key) {
+        ct.set(val)
+        return true
+      }
+      return Reflect.set(t, prop, val)
+    },
+  })
+}
+
+/**
+ * Rewrite bare read references to `thisLayer` / `thisObject` to follow the active
+ * caller's dynamic context (`shared.__wwglCtx`) unless the script locally reassigns
+ * or binds that identifier (preserving `D1` `var thisObject = ...` semantics).
+ */
+function rewriteDynamicSandboxRefs(body) {
+  if (!body || (!body.includes('thisLayer') && !body.includes('thisObject'))) return body
+  const tokens = []
+  let q = null
+  let tplDepth = 0
+  const tplBraceStack = []
+  const bracketStack = []
+  let prevSig = ''
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]
+    if (q) {
+      if (c === '\\') { i++; continue }
+      if (q === '`' && c === '$' && body[i + 1] === '{') {
+        q = null
+        tplBraceStack.push(tplDepth)
+        tplDepth++
+        bracketStack.push('{')
+        i++
+        prevSig = '{'
+        continue
+      }
+      if (c === q) { q = null; prevSig = '"' }
+      continue
+    }
+    if (tplDepth > 0 && c === '}') {
+      if (bracketStack.length) bracketStack.pop()
+      if (tplDepth - 1 === tplBraceStack[tplBraceStack.length - 1]) {
+        tplBraceStack.pop()
+        tplDepth--
+        q = '`'
+        continue
+      }
+      tplDepth--
+      prevSig = '}'
+      continue
+    }
+    if (tplDepth > 0 && c === '{') {
+      tplDepth++
+      bracketStack.push('{')
+      prevSig = '{'
+      continue
+    }
+    if (c === "'" || c === '"' || c === '`') { q = c; continue }
+    if (c === '/' && body[i + 1] === '/') {
+      while (i < body.length && body[i] !== '\n') i++
+      continue
+    }
+    if (c === '/' && body[i + 1] === '*') {
+      i += 2
+      while (i < body.length && !(body[i] === '*' && body[i + 1] === '/')) i++
+      i++
+      continue
+    }
+    if (c === '/' && /[(,=:[!&|?{};\n]|^$/.test(prevSig)) {
+      let j = i + 1
+      let inClass = false
+      for (; j < body.length; j++) {
+        const d = body[j]
+        if (d === '\\') { j++; continue }
+        if (d === '[') inClass = true
+        else if (d === ']') inClass = false
+        else if (d === '/' && !inClass) break
+        else if (d === '\n') break
+      }
+      i = j
+      prevSig = '/'
+      continue
+    }
+    if (c === '(' || c === '[' || c === '{') {
+      bracketStack.push(c)
+      prevSig = c
+      continue
+    }
+    if (c === ')' || c === ']' || c === '}') {
+      if (bracketStack.length) bracketStack.pop()
+      prevSig = c
+      continue
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1
+      while (j < body.length && /[\w$]/.test(body[j])) j++
+      const id = body.slice(i, j)
+      if (id === 'thisLayer' || id === 'thisObject') {
+        let p = i - 1
+        while (p >= 0 && /\s/.test(body[p])) p--
+        const chP = p >= 0 ? body[p] : ''
+        const isDot = chP === '.'
+        let a = j
+        while (a < body.length && /\s/.test(body[a])) a++
+        const chA = a < body.length ? body[a] : ''
+        const isKey = chA === ':'
+        const isDeclKw = /\b(?:var|let|const)$/.test(body.slice(Math.max(0, i - 16), p + 1))
+        const topBr = bracketStack[bracketStack.length - 1]
+        const isObjShorthand = topBr === '{' && (
+          (chP === '{' && (chA === ',' || chA === '}' || chA === '=')) ||
+          (chP === ',' && (chA === ',' || chA === '}'))
+        )
+        const isAssign = isDeclKw || (chA === '=' && body[a + 1] !== '=' && body[a + 1] !== '>')
+        if (!isDot && !isKey && !isObjShorthand) tokens.push({ start: i, end: j, id, isAssign })
+      }
+      i = j - 1
+      prevSig = id === 'return' || id === 'case' || id === 'typeof' ? '(' : 'a'
+      continue
+    }
+    if (!/\s/.test(c)) prevSig = c
+  }
+  if (!tokens.length) return body
+  const skipLayer = tokens.some((t) => t.id === 'thisLayer' && t.isAssign)
+  const skipObject = tokens.some((t) => t.id === 'thisObject' && t.isAssign)
+  let out = ''
+  let last = 0
+  for (const t of tokens) {
+    if (t.isAssign || (t.id === 'thisLayer' && skipLayer) || (t.id === 'thisObject' && skipObject)) continue
+    out += body.slice(last, t.start)
+    out += t.id === 'thisLayer'
+      ? '__wwgl_ctx_layer__()'
+      : '__wwgl_ctx_obj__()'
+    last = t.end
+  }
+  return out + body.slice(last)
+}
+
+function wrapSandboxTimers(engine, shared, layer, obj, onAfterCall) {
+  const wrap = (rawFn) => (cb, ms, ...args) => {
+    if (typeof cb !== 'function') return rawFn(cb, ms)
+    return rawFn(() => withSandboxCtx(shared, layer, obj, () => {
+      try {
+        return cb(...args)
+      } finally {
+        if (onAfterCall) onAfterCall()
+      }
+    }), ms)
+  }
+  engine.setTimeout = wrap(engine.setTimeout)
+  engine.setInterval = wrap(engine.setInterval)
+}
+
 export function evalTextScript(script, scriptprops, opts = {}) {
   if (typeof script !== 'string' || script.length === 0) return null
   // ES module → 函数体：剥 import / export 声明符。export 不总在行首（压缩过的脚本
@@ -1192,6 +1403,9 @@ export function evalTextScript(script, scriptprops, opts = {}) {
   }
   // shared：WE 的跨脚本共享状态对象（同场景全部文字脚本共用一份，一脚本写、其它读）
   const shared = opts.shared || {}
+  ensureSharedCtxGetter(shared)
+  let fns
+  wrapSandboxTimers(engine, shared, thisLayer, thisLayer, () => syncSandboxShared(fns, shared))
   // 消毒全局对象：globalThis/self/window 都指向它。语料里的反调试脚本会
   // `(function(){return this})()` 或 `window` 找全局再覆写 console —— 拿到的是这份
   // 每次求值独立的 sterile 对象，宿主全局不可达、覆写也不外泄。
@@ -1199,7 +1413,9 @@ export function evalTextScript(script, scriptprops, opts = {}) {
   // [we-scene patch] input 由宿主注入共享视图（每帧就地重填），未注入时退化为全 0
   const input = makeInput(opts.inputView)
 
-  let fns
+  const execBody = rewriteDynamicSandboxRefs(body)
+  const ctxStack = ensureSharedCtxGetter(shared)
+  if (ctxStack) ctxStack.push({ layer: thisLayer, obj: thisLayer })
   try {
     // 宿主全局一律用参数遮蔽：脚本跑在 new Function 的全局作用域里，能摸到
     // window/document/console/process 等。实测语料里有反调试脚本把 console.log
@@ -1212,7 +1428,7 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       ...TEXT_SANDBOX_PARAM_NAMES,
       // [we-scene patch] 别名注入：2955378002 的脚本把 localStorage 写成小写
       // `localstorage`（作者笔误），WE 侧可运行而这里会 ReferenceError 熔断该入口。
-      '"use strict";\nvar localstorage = localStorage;\n' + body +
+      '"use strict";\nvar localstorage = localStorage;\n' + execBody +
       '\n;return {' +
       'update: typeof update === "function" ? update : null,' +
       'init: typeof init === "function" ? init : null,' +
@@ -1237,8 +1453,10 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       'animationEvent: typeof animationEvent === "function" ? animationEvent : null,' +
       // [we-scene patch] resizeScreen(size)（同对象路径；3396722575 自适应缩放）。
       'resizeScreen: typeof resizeScreen === "function" ? resizeScreen : null,' +
+      '__getShared: function(){ return shared; },' +
+      '__setShared: function(s){ shared = s; },' +
       'dummy_: 0' +
-      '};',
+      '};' + SANDBOX_CTX_POSTLUDE,
     )
     fns = factory(
       spValues, wrapEngine(engine), thisLayer, thisScene, WEMATH, WECOLOR, WEVECTOR, builder, shared,
@@ -1261,9 +1479,12 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       // 「记住状态」类文字脚本（时钟制式记忆）ReferenceError 熔断。
       opts.storage || makeSandboxStorage(),
     )
+    syncSandboxShared(fns, shared)
   } catch (e) {
     if (opts.onError) opts.onError(e, 'parse')
     return null
+  } finally {
+    if (ctxStack) ctxStack.pop()
   }
   const hasMediaHook = !!(fns && MEDIA_CALLBACKS.some((n) => fns[n]))
   // [we-scene patch] 纯 applyUserProperties 脚本也没有 update：2847470774 的颜色常量
@@ -1359,23 +1580,29 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       // [we-scene patch] init(value) 的返回值是属性的**新初值**（WE 官方语义：
       // 淡出脚本 `return oldState ? initValue : 0`、拖拽预设 `return value`）。
       // 此前返回值被丢弃 —— 静音加载时 alpha 恒快照值、visible 恒 true。
-      try { return fns.init(value) } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'init') }
+      try {
+        return withSandboxCtx(shared, thisLayer, thisLayer, () => { return fns.init(value) })
+      } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'init') }
+      finally { syncSandboxShared(fns, shared) }
       return undefined
     },
     applyUserProperties(props) {
       if (!fns.applyUserProperties) return
-      try { fns.applyUserProperties(props || {}) } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'applyUserProperties') }
+      try {
+        withSandboxCtx(shared, thisLayer, thisLayer, () => fns.applyUserProperties(props || {}))
+      } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'applyUserProperties') }
+      finally { syncSandboxShared(fns, shared) }
     },
     /** 直调 update 不做文本加工：层可见性脚本（visible.script）要拿原始返回值
      *  ——布尔控可见，callUpdate 会把它吞成 null（防画到画面上的文字版语义）。 */
     callUpdateRaw(value) {
       if (!fns.update || sandbox.entryDisabled.update) return undefined
       try {
-        return fns.update(value)
+        return withSandboxCtx(shared, thisLayer, thisLayer, () => fns.update(value))
       } catch (e) {
         noteEntryErr('update', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     /** 求值当前文本：返回新文本；undefined/null 保留原值；连续出错 3 次熔断回退静态文本 */
     callUpdate(value) {
@@ -1384,11 +1611,11 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       const before = thisLayer.text
       let ret
       try {
-        ret = fns.update(before)
+        ret = withSandboxCtx(shared, thisLayer, thisLayer, () => fns.update(before))
       } catch (e) {
         noteEntryErr('update', e)
         return null
-      }
+      } finally { syncSandboxShared(fns, shared) }
       if (typeof ret === 'string') {
         thisLayer.text = ret
         return ret
@@ -1411,11 +1638,11 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       const fn = fns[name]
       if (typeof fn !== 'function') return undefined
       try {
-        return fn(event)
+        return withSandboxCtx(shared, thisLayer, thisLayer, () => fn(event))
       } catch (e) {
         noteEntryErr('cursor', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     /**
      * [we-scene patch] 派发媒体回调（歌名/歌手文字层的唯一数据入口）。
@@ -1426,11 +1653,11 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       const fn = fns[name]
       if (typeof fn !== 'function') return undefined
       try {
-        return fn(toScriptMediaEvent(event))
+        return withSandboxCtx(shared, thisLayer, thisLayer, () => fn(toScriptMediaEvent(event)))
       } catch (e) {
         noteEntryErr('cursor', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     // [we-scene patch] 官方 AnimationEvent 消费口：value 是当前文本，返回
     // 字符串成为新文本（undefined = 保持不变，宿主按 update 同构规则写回）。
@@ -1438,11 +1665,11 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       if (sandbox.entryDisabled.anim) return undefined
       if (typeof fns.animationEvent !== 'function') return undefined
       try {
-        return fns.animationEvent(event, value)
+        return withSandboxCtx(shared, thisLayer, thisLayer, () => fns.animationEvent(event, value))
       } catch (e) {
         noteEntryErr('anim', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     /**
      * [we-scene patch] 派发 resizeScreen（官方第 8 个生命周期事件）。
@@ -1464,13 +1691,13 @@ export function evalTextScript(script, scriptprops, opts = {}) {
       engine.screenResolution = { x: w, y: h }
       const size = { x: w, y: h, width: w, height: h }
       try {
-        const ret = fns.resizeScreen(size)
+        const ret = withSandboxCtx(shared, thisLayer, thisLayer, () => fns.resizeScreen(size))
         if (typeof ret === 'string') thisLayer.text = ret
         return ret
       } catch (e) {
         noteEntryErr('resize', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     // [we-scene patch] 脚本是写回式 update（无 return，打字机模板）：value 链从
     // 空串起步，沙箱创建时 store 已清空。
@@ -2977,6 +3204,7 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
   }
 
   const shared = opts.shared || {}
+  ensureSharedCtxGetter(shared)
   const sandboxGlobal = { console: makeSandboxConsole() }
   // [we-scene patch] input 由宿主注入共享视图（每帧就地重填），未注入时退化为全 0
   const input = makeInput(opts.inputView)
@@ -3009,8 +3237,13 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
   // （2732362906 的 visible 脚本末行）。此前这里另起一个 makeObjectLayerProxy，
   // 与 getLayer 的缓存代理是两个对象，`==` 恒 false ⇒ 层被脚本隐藏到整屏纯黑。
   const thisLayer = thisScene[LAYER_PROXY_KEY](layerRef)
-
+  const effectiveThisObject = makeConstantObjectProxy(thisLayer, opts.constantTarget)
   let fns
+  wrapSandboxTimers(engine, shared, thisLayer, effectiveThisObject, () => syncSandboxShared(fns, shared))
+
+  const execBody = rewriteDynamicSandboxRefs(body)
+  const ctxStack = ensureSharedCtxGetter(shared)
+  if (ctxStack) ctxStack.push({ layer: thisLayer, obj: effectiveThisObject })
   try {
     const factory = new Function(
       // [we-scene patch] P1-3：形参不再手抄。对象沙箱的形参序列**就是声明表原序**
@@ -3019,7 +3252,7 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       ...SANDBOX_PARAM_NAMES,
       // [we-scene patch] 别名注入：2955378002 的脚本把 localStorage 写成小写
       // `localstorage`（作者笔误），WE 侧可运行而这里会 ReferenceError 熔断该入口。
-      '"use strict";\nvar localstorage = localStorage;\n' + body +
+      '"use strict";\nvar localstorage = localStorage;\n' + execBody +
       '\n;return {' +
       'update: typeof update === "function" ? update : null,' +
       'init: typeof init === "function" ? init : null,' +
@@ -3045,8 +3278,10 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       // [we-scene patch] resizeScreen(size: Vec2)：画布尺寸变化（含首帧）回调，
       // 3396722575 / 3405117965 的自适应缩放模板唯一的钩子。
       'resizeScreen: typeof resizeScreen === "function" ? resizeScreen : null,' +
+      '__getShared: function(){ return shared; },' +
+      '__setShared: function(s){ shared = s; },' +
       'dummy_: 0' +
-      '};',
+      '};' + SANDBOX_CTX_POSTLUDE,
     )
     fns = factory(
       spValues, wrapEngine(engine), WEMATH, WECOLOR, WEVECTOR, builder, shared,
@@ -3064,9 +3299,12 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       opts.storage || makeSandboxStorage(),
       MEDIA_PLAYBACK_EVENT,
     )
+    syncSandboxShared(fns, shared)
   } catch (e) {
     if (opts.onError) opts.onError(e, 'parse')
     return null
+  } finally {
+    if (ctxStack) ctxStack.pop()
   }
   // [we-scene patch] 放宽「必须有 update」：纯指针交互脚本没有 update，
   // 只导出 cursorMove / cursorDown 等（3299228616 的拖拽猫、2998757800 的骨骼拖拽
@@ -3128,13 +3366,19 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       beginGetLayerEntry()
       if (!fns.init) return undefined
       // [we-scene patch] 同对象沙箱：init 返回值是属性新初值，透传给宿主消费。
-      try { return fns.init(asScriptVec3(value)) } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'init') }
+      try {
+        return withSandboxCtx(shared, thisLayer, effectiveThisObject, () => { return fns.init(asScriptVec3(value)) })
+      } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'init') }
+      finally { syncSandboxShared(fns, shared) }
       return undefined
     },
     applyUserProperties(props) {
       beginGetLayerEntry()
       if (!fns.applyUserProperties) return
-      try { fns.applyUserProperties(props || {}) } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'applyUserProperties') }
+      try {
+        withSandboxCtx(shared, thisLayer, effectiveThisObject, () => fns.applyUserProperties(props || {}))
+      } catch (e) { sandbox.errCount++; if (opts.onError) opts.onError(e, 'applyUserProperties') }
+      finally { syncSandboxShared(fns, shared) }
     },
     /** 求值：value 为字段当前值（可变对象/数字），返回脚本的原始返回值（可能 undefined） */
     callUpdate(value) {
@@ -3143,11 +3387,11 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       if (!fns.update) return undefined
       let ret
       try {
-        ret = fns.update(asScriptVec3(value))
+        ret = withSandboxCtx(shared, thisLayer, effectiveThisObject, () => fns.update(asScriptVec3(value)))
       } catch (e) {
         noteEntryErr('update', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
       return ret
     },
     /**
@@ -3162,11 +3406,11 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       const fn = fns[name]
       if (typeof fn !== 'function') return undefined
       try {
-        return fn(event)
+        return withSandboxCtx(shared, thisLayer, effectiveThisObject, () => fn(event))
       } catch (e) {
         noteEntryErr('cursor', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     hasMediaHook,
     /**
@@ -3183,11 +3427,11 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       const fn = fns[name]
       if (typeof fn !== 'function') return undefined
       try {
-        return fn(toScriptMediaEvent(event))
+        return withSandboxCtx(shared, thisLayer, effectiveThisObject, () => fn(toScriptMediaEvent(event)))
       } catch (e) {
         noteEntryErr('cursor', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     // [we-scene patch] 官方 AnimationEvent 消费口（见工厂表注释）：
     // 宿主按「图层级广播」派发——该层任一动画出事件，这层所有带 animationEvent
@@ -3199,11 +3443,11 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       if (sandbox.entryDisabled.anim) return undefined
       if (typeof fns.animationEvent !== 'function') return undefined
       try {
-        return fns.animationEvent(event, asScriptVec3(value))
+        return withSandboxCtx(shared, thisLayer, effectiveThisObject, () => fns.animationEvent(event, asScriptVec3(value)))
       } catch (e) {
         noteEntryErr('anim', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
     // [we-scene patch] 是否导出 resizeScreen（画布尺寸变化时宿主派发，含首帧）。
     hasResizeHook,
@@ -3222,11 +3466,11 @@ export function evalObjectScript(script, scriptprops, opts = {}) {
       engine.screenResolution = { x: w, y: h }
       const size = { x: w, y: h, width: w, height: h }
       try {
-        return fns.resizeScreen(size)
+        return withSandboxCtx(shared, thisLayer, effectiveThisObject, () => fns.resizeScreen(size))
       } catch (e) {
         noteEntryErr('resize', e)
         return undefined
-      }
+      } finally { syncSandboxShared(fns, shared) }
     },
   }
   // [we-scene patch] 按入口记错误并熔断该入口（见 sandbox.errByEntry 注释）。

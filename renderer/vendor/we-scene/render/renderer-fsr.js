@@ -253,11 +253,15 @@ export function createFsrController(gl, glReg, deps) {
       const prevMvp = reset ? mvp : previous.layers[index].mvp
       if (stationary && prevMvp !== mvp && mvp.some((value, i) => value !== prevMvp[i])) stationary = false
       const baseCol = layer.ignoreLayerColor ? [1, 1, 1] : layer.color
+      const textCol = layer.isText && !layer.ignoreLayerColor && layer.textColor ? layer.textColor : baseCol
+      const bright = layer.isText ? 1 : layer.brightness
       draws.push({
         texture,
         mvp,
         prevMvp,
-        color: [baseCol[0] * layer.brightness, baseCol[1] * layer.brightness, baseCol[2] * layer.brightness, layer.alpha],
+        color: (layer.isText && layer.textOpaquebackground)
+          ? [1, 1, 1, 1]
+          : [textCol[0] * bright, textCol[1] * bright, textCol[2] * bright, layer.alpha],
         depth: fsrModsCache.fsr31LayerDepth(index, layers.length),
       })
     }

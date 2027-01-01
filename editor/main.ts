@@ -330,6 +330,8 @@ async function mountCurrent(keepTime = false) {
     } else {
       return;
     }
+    await renderSettings.whenAssetsReady();
+    if (gen !== ed.openGen) return;
     const mountOptions: MountOptions = {
       source,
       fit: fitEl.value as Fit,
@@ -2255,6 +2257,16 @@ const renderSettings = mountRenderSettings({
   onFadeChange: () => {
     void mountCurrent(true);
   },
+  weAssetsMode: $<HTMLSelectElement>("#we-assets-mode"),
+  weAssetsDir: $<HTMLInputElement>("#we-assets-dir"),
+  weAssetsPick: $<HTMLButtonElement>("#we-assets-pick"),
+  weAssetsClear: $<HTMLButtonElement>("#we-assets-clear"),
+  weAssetsStatus: $<HTMLElement>("#we-assets-status"),
+  onAssetsChange: () => {
+    renderInspector();
+    if (ed.doc || ed.previewItem) void mountCurrent(true);
+  },
+  assetsLog: log,
   sysAudio: $("#audio-sys"),
   audioStatus: $("#audio-state"),
   audioMeter: $("#audio-meter"),
@@ -2306,6 +2318,7 @@ function playerUrl(it: LibraryItem): string {
   p.set("muted", String(!(r.volume! > 0)));
   p.set("loop", "true");
   p.set("mediaBase", MEDIA_BASE);
+  p.set("localAssets", renderSettings.localAssetsMode());
   p.set("scriptTrust", ed.scriptsAllowed ? "trusted" : "off");
   return `${import.meta.env.BASE_URL}renderer/index.html?${p}`;
 }
@@ -2503,6 +2516,7 @@ onChangeLang(() => {
   renderDocsView();
   libraryPanel.render();
   wallpaperConfig.refresh();
+  renderSettings.refreshAssetLabels();
   perfPanel.render();
 });
 
@@ -3082,6 +3096,7 @@ registerHost({
   selectLeftTab: (id) => panelTabs.left.select(id),
   libraryPanel,
   renderSettings,
+  stockFonts: () => renderSettings.stockFonts(),
   pointerStudioTick: () => !!pointerStudio.tick(),
   modeIsPro: () => viewTools.mode.value !== "base",
   isPointerStudioRecording: () => pointerStudio.recording(),

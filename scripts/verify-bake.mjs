@@ -14,6 +14,7 @@
  * 这里只管纯逻辑与不变量 —— 两者合起来才是「烘焙不改画面」的完整证据。
  */
 import fs from "node:fs";
+import zlib from "node:zlib";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ROOT, createChecker, readSceneSources } from "./lib/verify-kit.mjs";
@@ -78,8 +79,55 @@ try {
 
 // ---- ③ 不变量：源码守卫（函数搬家时必须跟着更新）
 {
+  check(B.BAKE_VERSION >= 2, `BAKE_VERSION 必须 >= 2（作废早期 2D canvas 预乘失真缓存）：实得 ${B.BAKE_VERSION}`);
+  // 无损直通 PNG 编解码：A=0 像素保留非零 RGB，A=1 半透明不被预乘/截断（3189665546 剑光）
+  {
+    const w = 4, h = 2;
+    const rgba = new Uint8Array([
+      224, 227, 218, 0,   245, 250, 239, 0,   216, 178, 128, 1,   255, 255, 249, 255,
+      10, 20, 30, 0,      120, 60, 200, 17,   0, 0, 0, 0,         255, 190, 80, 128,
+    ]);
+    const blob = await B.encodeRgbaPng(w, h, rgba);
+    const png = Buffer.from(await blob.arrayBuffer());
+    // 最小 PNG 读取器：解 IHDR + IDAT，验证无损还原含 A=0 的每一字节
+    let pos = 8;
+    const idats = [];
+    let pw = 0, ph = 0, bitDepth = 0, colorType = 0;
+    while (pos + 8 <= png.length) {
+      const len = png.readUInt32BE(pos);
+      const type = png.subarray(pos + 4, pos + 8).toString("latin1");
+      const data = png.subarray(pos + 8, pos + 8 + len);
+      if (type === "IHDR") {
+        pw = data.readUInt32BE(0); ph = data.readUInt32BE(4);
+        bitDepth = data[8]; colorType = data[9];
+      } else if (type === "IDAT") idats.push(data);
+      else if (type === "IEND") break;
+      pos += 12 + len;
+    }
+    check(pw === w && ph === h && bitDepth === 8 && colorType === 6, `PNG 头必须为 8bit RGBA：实得 ${pw}x${ph} depth=${bitDepth} type=${colorType}`);
+    const raw = zlib.inflateSync(Buffer.concat(idats));
+    const stride = w * 4;
+    const decoded = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const f = raw[y * (stride + 1)];
+      const rowOff = y * (stride + 1) + 1;
+      for (let x = 0; x < stride; x++) {
+        const cur = raw[rowOff + x];
+        const left = f === 1 && x >= 4 ? decoded[y * stride + x - 4] : 0;
+        decoded[y * stride + x] = (cur + left) & 0xff;
+      }
+    }
+    const exactMatch = Buffer.compare(Buffer.from(rgba), Buffer.from(decoded)) === 0;
+    check(exactMatch, "encodeRgbaPng 解回后必须与原 RGBA 逐字节一致（不得抹零 A=0 RGB 或预乘）");
+  }
   const sm = readSceneSources({ includeEditorControls: false });
-  check(/premultiplyAlpha: "none"/.test(sm), "命中路径必须带 premultiplyAlpha:'none'（否则半透明像素被预乘，细线变刻线）");
+  const bakeSrc = fs.readFileSync(join(ROOT, "renderer/src/bake-cache.ts"), "utf8");
+  check(!/getContext\(\s*["']2d["']/.test(bakeSrc), "bake-cache 禁止使用 2D canvas 导出 PNG（强制预乘会抹零 A=0 RGB）");
+  const hitRe = /createImageBitmap\([^)]*premultiplyAlpha:\s*"none"[^)]*\)/g;
+  const hitMatches = sm.match(hitRe) || [];
+  check(hitMatches.length >= 3, `所有位图解码/缓存命中缩放路径都必须显式 premultiplyAlpha:"none"（实得 ${hitMatches.length} 处）`);
+  const resizeWithoutNone = /createImageBitmap\([^;]*resizeWidth(?![^;]*premultiplyAlpha:\s*"none")/;
+  check(!resizeWithoutNone.test(sm), "缓存命中二次缩放 createImageBitmap 不得遗漏 premultiplyAlpha:'none'");
   check(/cfg\.bake !== false/.test(sm), "烘焙开关必须接到 cfg.bake（默认开、可关）");
   // 队列开跑必须在**纹理装配之后**（不许在加载期抢主线程）。用装配完成点比用
   // rAF 更稳：`requestAnimationFrame(renderLoop)` 在源里出现多次（暂停/恢复路径都有）。

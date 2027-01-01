@@ -27,6 +27,7 @@ const {
   applyAttachmentBindOrigins,
   followAttachments,
   computeSkinMatrices,
+  skinnedMeshes,
   attachmentWorld,
 } = await imp("renderer/vendor/we-scene/render/mdl.js");
 
@@ -34,7 +35,7 @@ const hypot = (x, y) => Math.hypot(x, y);
 
 // 对照壁纸按本机订阅情况跳过（与其它 verifier「本机无此壁纸」同约定）；
 // 全部缺席时整条校验等于空跑，结尾判失败。
-const FIXTURE_COUNT = 8;
+const FIXTURE_COUNT = 9;
 const skipped = new Set();
 function skipMissing(id) {
   skipped.add(id);
@@ -762,6 +763,272 @@ function neckOf(parent, attName) {
         `recompose 两遍后 ${eye.name} 的 z 被冲掉了（${eye.angles[2].toFixed(5)}，期望 ${expect.toFixed(5)}）`);
     }
     console.log("   3810943704 眼睛角度：附着点局部 z 已进入 world，recompose 不冲掉");
+  }
+}
+
+// ---------- 合成刚体附着点旋转（无库可跑：偏心挂件绕枢旋转 / t=0 非零基准 / 镜像缩放） ----------
+{
+  const matT = (tx, ty) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1]);
+  const makeRig = ({ sx = 0.78, sy = 0.78, restZ = 0, dAng = -0.1162, withClock = false } = {}) => {
+    const animLayer = {
+      animation: 1,
+      visible: true,
+      blend: 1,
+      rate: 1,
+      additive: false,
+      ...(withClock ? { clock: { frame: 0, paused: false, anchor: 0 } } : {}),
+    };
+    const parent = {
+      id: 1,
+      name: "body",
+      parentId: null,
+      origin: [2730, 911, 0],
+      localOrigin: [2730, 911, 0],
+      angles: [0, 0, 0],
+      localAngles: [0, 0, 0],
+      scale: [sx, sy, 1],
+      localScale: [sx, sy, 1],
+      parallaxDepth: [-1.06, -1.06],
+      animationLayers: [animLayer],
+      puppet: {
+        bones: [
+          { name: "root", parent: -1, matrix: matT(0, 0) },
+          { name: "head", parent: 0, matrix: matT(0, 500) },
+        ],
+        invBindWorld: [matT(0, 0), matT(0, -500)],
+        bindTRS: [
+          new Float32Array([0, 0, 0, 0, 0, 0, 1, 1, 1]),
+          new Float32Array([0, 500, 0, 0, 0, 0, 1, 1, 1]),
+        ],
+        attachments: [{ name: "face", bone: 1, matrix: matT(0, 700) }],
+        animations: [{
+          id: 1,
+          fps: 1,
+          mode: "single",
+          frameCount: 2,
+          tracks: [
+            { frameCount: 2, keyframes: new Float32Array([0,0,0,0,0,0,1,1,1, 0,0,0,0,0,0,1,1,1]) },
+            { frameCount: 2, keyframes: new Float32Array([0,500,0,0,0,restZ,1,1,1, 0,500,0,0,0,restZ + dAng,1,1,1]) },
+          ],
+        }],
+      },
+    };
+    const localOrigin = [-20, -555, 0];
+    const bangs = {
+      id: 2,
+      name: "bangs",
+      parentId: 1,
+      attachment: "face",
+      origin: [2730 + sx * localOrigin[0], 911 + sy * localOrigin[1], 0],
+      localOrigin: localOrigin.slice(),
+      angles: [0, 0, 0.05],
+      localAngles: [0, 0, 0.05],
+      scale: [sx, sy, 1],
+      localScale: [sx, sy, 1],
+      parallaxDepth: null,
+    };
+    return { layers: [parent, bangs], parent, bangs, animLayer };
+  };
+
+  // 1) 正向缩放：附着点在骨上方 700px、挂件在附着点下方 555px → 旋转 -6.66° 时必须绕骨枢平移并转角
+  {
+    const { layers, bangs } = makeRig({ sx: 0.78, sy: 0.78, restZ: 0, dAng: -0.1162 });
+    const follows = applyAttachmentBindOrigins(layers);
+    check(
+      bangs.parallaxDepth && Math.abs(bangs.parallaxDepth[0] - (-1.06)) < 1e-6,
+      "合成刚体：挂件须继承父 puppet 的 parallaxDepth",
+    );
+    const base = bangs.origin.slice();
+    followAttachments(follows, 1, null);
+    // 网格空间里 (local=[-20, 645]) 绕骨枢 (0, 500) 旋转 dAng 的精确位移
+    const rx = -20, ry = 145;
+    const expX = 2730 + 0.78 * (rx * Math.cos(-0.1162) - ry * Math.sin(-0.1162));
+    const expY = 911 + 0.78 * (500 + rx * Math.sin(-0.1162) + ry * Math.cos(-0.1162));
+    check(
+      hypot(bangs.origin[0] - expX, bangs.origin[1] - expY) < 1e-3,
+      `合成刚体：t=1 位移应落在绕骨枢圆弧 (${expX.toFixed(2)},${expY.toFixed(2)})，实得 (${bangs.origin[0].toFixed(2)},${bangs.origin[1].toFixed(2)})` +
+        `（纯平移误差 ~50px 时此条必红）`,
+    );
+    check(
+      Math.abs(bangs.angles[2] - (0.05 - 0.1162)) < 1e-4,
+      `合成刚体：angles[2] 应跟随骨骼转角 ${(0.05 - 0.1162).toFixed(4)}，实得 ${bangs.angles[2].toFixed(4)}`,
+    );
+    const snap = bangs.origin.slice();
+    const snapAng = bangs.angles[2];
+    followAttachments(follows, 1, null);
+    check(
+      hypot(bangs.origin[0] - snap[0], bangs.origin[1] - snap[1]) < 1e-6 &&
+        Math.abs(bangs.angles[2] - snapAng) < 1e-6,
+      "合成刚体：连调两次 followAttachments 必须幂等（origin 与 angles[2] 不累加）",
+    );
+    recomposeWorld(layers, new Set([2]));
+    recomposeWorld(layers, new Set([2]));
+    followAttachments(follows, 1, null);
+    followAttachments(follows, 1, null);
+    check(
+      hypot(bangs.origin[0] - snap[0], bangs.origin[1] - snap[1]) < 1e-6 &&
+        Math.abs(bangs.angles[2] - snapAng) < 1e-6,
+      "合成刚体：recomposeWorld + 多次 followAttachments 仍须保持同一绕枢位置与旋转角",
+    );
+    followAttachments(follows, 0, null);
+    check(
+      hypot(bangs.origin[0] - base[0], bangs.origin[1] - base[1]) < 1e-6 &&
+        Math.abs(bangs.angles[2] - 0.05) < 1e-6,
+      "合成刚体：回到 t=0 时 origin 与 angles[2] 必须恢复基准姿势",
+    );
+  }
+
+  // 2) 非零 t=0 初始姿态（3396722575 / 3363252053 / 3600333874 同款）+ clock 保护
+  {
+    const { layers, bangs, animLayer } = makeRig({ sx: 0.78, sy: 0.78, restZ: 0.5, dAng: 0.2, withClock: true });
+    const follows = applyAttachmentBindOrigins(layers);
+    check(
+      animLayer.clock.frame === 0 && animLayer.clock.anchor === 0,
+      "applyAttachmentBindOrigins 在 t=0 采样 restAngle 不得污染脚本 clip.clock",
+    );
+    followAttachments(follows, 0, null);
+    // 在 t=0 处：平移相对 bindPos 来自 restZ=0.5 处附着点位置，但 dRot 必须为 0（不额外拧开）
+    check(
+      Math.abs(bangs.angles[2] - 0.05) < 1e-6,
+      `t=0 非零 restAngle 基准下 follow(0) 不得额外旋转 angles[2]（实得 ${bangs.angles[2].toFixed(4)}）`,
+    );
+    followAttachments(follows, 1, null);
+    check(
+      Math.abs(bangs.angles[2] - (0.05 + 0.2)) < 1e-4,
+      `t=0 基准之后再旋转 +0.2 rad 应准确叠加 dRot=+0.2（实得 ${(bangs.angles[2] - 0.05).toFixed(4)}）`,
+    );
+  }
+
+  // 3) 负向镜像缩放：世界角方向反向，圆弧轨迹保持与镜像骨枢刚性贴合
+  {
+    const { layers, bangs } = makeRig({ sx: -0.78, sy: 0.78, restZ: 0, dAng: -0.1162 });
+    const follows = applyAttachmentBindOrigins(layers);
+    followAttachments(follows, 1, null);
+    const rx = -20, ry = 145;
+    const expX = 2730 - 0.78 * (rx * Math.cos(-0.1162) - ry * Math.sin(-0.1162));
+    const expY = 911 + 0.78 * (500 + rx * Math.sin(-0.1162) + ry * Math.cos(-0.1162));
+    check(
+      hypot(bangs.origin[0] - expX, bangs.origin[1] - expY) < 1e-3,
+      `合成镜像：origin 应落在镜像刚体弧 (${expX.toFixed(2)},${expY.toFixed(2)})，实得 (${bangs.origin[0].toFixed(2)},${bangs.origin[1].toFixed(2)})`,
+    );
+    check(
+      Math.abs(bangs.angles[2] - (0.05 + 0.1162)) < 1e-4,
+      `合成镜像：rotSign=-1 应使 angles[2] 变为 ${(0.05 + 0.1162).toFixed(4)}，实得 ${bangs.angles[2].toFixed(4)}`,
+    );
+  }
+  console.log("   合成刚体附着点旋转（正向/t=0非零基准+clock保护/镜像缩放）：全部通过");
+}
+
+// ---------- 3232289987 流萤：点击入场动画旋转时前发/眼球须绕附着点枢轴刚体跟随 ----------
+{
+  const wp = loadWallpaper(3232289987);
+  if (!wp) {
+    skipMissing("3232289987");
+  } else {
+    attachPuppets(wp.scene, wp.parsed);
+    const body = wp.scene.layers.find((l) => l.id === 409 && l.puppet);
+    const bangs = wp.scene.layers.find((l) => l.id === 413 && l.attachment === "五官");
+    const eyeR = wp.scene.layers.find((l) => l.id === 1619 && l.attachment === "五官");
+    check(!!(body && bangs && eyeR), "3232289987 应包含 躯干#409、前发#413、右眼球#1619");
+    if (body && bangs && eyeR) {
+      const follows = applyAttachmentBindOrigins(wp.scene.layers);
+      check(
+        bangs.parallaxDepth && body.parallaxDepth &&
+          Math.abs(bangs.parallaxDepth[0] - body.parallaxDepth[0]) < 1e-6,
+        "3232289987 前发必须继承 躯干 的 parallaxDepth (-1.06)",
+      );
+      check(
+        eyeR.parallaxDepth && body.parallaxDepth &&
+          Math.abs(eyeR.parallaxDepth[0] - body.parallaxDepth[0]) < 1e-6,
+        "3232289987 右眼球（原显式 0 0）必须覆盖为 躯干 的 parallaxDepth (-1.06)",
+      );
+
+      const bind = attachmentBind(body.puppet, "五官");
+      const at = body.puppet.attachments.find((a) => a.name === "五官");
+      const base = [bangs.origin[0], bangs.origin[1]];
+      const eyeBase = [eyeR.origin[0], eyeR.origin[1]];
+      const baseAng = bangs.angles[2];
+
+      const skin = computeSkinMatrices(body.puppet, 1.5, body.animationLayers, null);
+      const cur = attachmentWorld(body.puppet, "五官");
+      followAttachments(follows, 1.5, () => null);
+
+      // 真实现对照：用 躯干 头部同骨（bone 2）最靠近前发的真实蒙皮顶点位移当真值
+      const m0 = skinnedMeshes(body.puppet, null, false);
+      const m1 = skinnedMeshes(body.puppet, skin, false);
+      const meshes = body.puppet.meshes && body.puppet.meshes.length > 1 ? body.puppet.meshes : [body.puppet];
+      const targetX = bind[12] + bangs.localOrigin[0];
+      const targetY = bind[13] + bangs.localOrigin[1];
+      let best = { d: 1e9, dx: 0, dy: 0 };
+      for (let mi = 0; mi < meshes.length; mi++) {
+        const me = meshes[mi];
+        if (!m0[mi] || !m1[mi]) continue;
+        for (let i = 0; i < me.vertexCount; i++) {
+          let wAt = 0;
+          for (let k = 0; k < 4; k++) {
+            if (me.boneIdx[i * 4 + k] === at.bone) wAt += me.weights[i * 4 + k];
+          }
+          if (wAt < 0.9) continue;
+          const x0 = m0[mi].pos[i * 3];
+          const y0 = m0[mi].pos[i * 3 + 1];
+          const d = hypot(x0 - targetX, y0 - targetY);
+          if (d < best.d) {
+            best = {
+              d,
+              dx: (m1[mi].pos[i * 3] - x0) * body.scale[0],
+              dy: (m1[mi].pos[i * 3 + 1] - y0) * body.scale[1],
+            };
+          }
+        }
+      }
+      const bangsDx = bangs.origin[0] - base[0];
+      const bangsDy = bangs.origin[1] - base[1];
+      const attDx = (cur[12] - bind[12]) * body.scale[0];
+      check(
+        best.d < 50 && hypot(bangsDx - best.dx, bangsDy - best.dy) < 5,
+        `3232289987 t=1.5s 前发位移 (${bangsDx.toFixed(1)},${bangsDy.toFixed(1)}) 应紧贴头部真实骨顶点 ` +
+          `(${best.dx.toFixed(1)},${best.dy.toFixed(1)})，不得按五官远端仅平移 Δx=${attDx.toFixed(1)}`,
+      );
+      check(
+        Math.abs(attDx - bangsDx) > 40,
+        `3232289987 判别力守卫：纯平移与刚体旋转差值应 >40px（实测 ${Math.abs(attDx - bangsDx).toFixed(1)}px）`,
+      );
+      const boneRot = Math.atan2(cur[1], cur[0]) - Math.atan2(bind[1], bind[0]);
+      check(
+        Math.abs(boneRot) > 0.08 && Math.abs((bangs.angles[2] - baseAng) - boneRot) < 5e-3,
+        `3232289987 t=1.5s 前发角度增量应等于头部骨骼旋转 ${boneRot.toFixed(4)}，实得 ${(bangs.angles[2] - baseAng).toFixed(4)}`,
+      );
+      check(
+        hypot((eyeR.origin[0] - eyeBase[0]) - bangsDx, (eyeR.origin[1] - eyeBase[1]) - bangsDy) < 12 &&
+          Math.abs(eyeR.angles[2] - bangs.angles[2]) < 1e-4,
+        "3232289987 右眼球须与前发同角度、同轨迹跟随头部刚体运动",
+      );
+
+      // 幂等 + recompose 交互
+      const snap = bangs.origin.slice();
+      const snapAng = bangs.angles[2];
+      const bangsRotDeg = (snapAng * 180 / Math.PI).toFixed(2);
+      recomposeWorld(wp.scene.layers, new Set([413, 1619]));
+      followAttachments(follows, 1.5, () => null);
+      followAttachments(follows, 1.5, () => null);
+      check(
+        hypot(bangs.origin[0] - snap[0], bangs.origin[1] - snap[1]) < 1e-5 &&
+          Math.abs(bangs.angles[2] - snapAng) < 1e-5,
+        "3232289987 recomposeWorld + 连调 followAttachments 必须幂等",
+      );
+
+      followAttachments(follows, 7, () => null);
+      check(
+        hypot(bangs.origin[0] - base[0], bangs.origin[1] - base[1]) < 6 &&
+          Math.abs(bangs.angles[2] - baseAng) < 0.01,
+        `3232289987 t=7s 入场动画结束后前发应回到静息位（Δpos=${hypot(bangs.origin[0] - base[0], bangs.origin[1] - base[1]).toFixed(1)}px）`,
+      );
+      console.log(
+        `   3232289987 前发/眼球 t=1.5s: 位移=(${bangsDx.toFixed(1)},${bangsDy.toFixed(1)}) ` +
+          `vs 骨顶点=(${best.dx.toFixed(1)},${best.dy.toFixed(1)})（纯平移会甩偏 Δx=${attDx.toFixed(1)}），` +
+          `转角=${bangsRotDeg}°`,
+      );
+    }
   }
 }
 

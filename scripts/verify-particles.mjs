@@ -4367,11 +4367,75 @@ if (!CORE_MODE && fs.existsSync(LIB)) {
   failed += bl.length;
 }
 
+function runColorOverrideAndMaterialZ() {
+  const errors = [];
+  const ck = (ok, msg) => { if (!ok) errors.push(msg); };
+  const model = {
+    maxcount: 8,
+    emitter: [{ name: "boxrandom", rate: 200, distancemax: "0 0 0" }],
+    initializer: [{ name: "lifetimerandom", min: 5, max: 5 }],
+    operator: [
+      { name: "movement" },
+      { name: "colorchange", starttime: 0, endtime: 0.5, startvalue: "1 0.75 0", endvalue: "1 0 0" },
+    ],
+    renderer: [{ name: "sprite" }],
+  };
+  const layer = { origin: [0, 0, 0], scale: [1, 1, 1], angles: [0, 0, 0] };
+  const psCyan = new ParticleSystem(null, model, { colorn: "0.118 0.231 0.353" }, layer);
+  const psRaw = new ParticleSystem(null, model, {}, layer);
+  for (let i = 0; i < 6; i++) {
+    psCyan.advance(0.1);
+    psRaw.advance(0.1);
+  }
+  const aliveCyan = psCyan.pool.filter((q) => q.alive);
+  const aliveRaw = psRaw.pool.filter((q) => q.alive);
+  ck(
+    aliveCyan.length > 0 && aliveCyan.every((q) => Math.abs(q.r - 0.118) < 1e-3 && Math.abs(q.g - 0.231) < 1e-3 && Math.abs(q.b - 0.353) < 1e-3),
+    `colorn override 必须优先于内置 colorchange（野火 cyan 不得被染橙，实得 ${aliveCyan[0] ? [aliveCyan[0].r, aliveCyan[0].g, aliveCyan[0].b] : "none"}）`,
+  );
+  ck(
+    aliveRaw.length > 0 && aliveRaw.some((q) => q.r > 0.9 && q.b < 0.05),
+    "无 color override 时 colorchange 仍应正常变色",
+  );
+
+  let uploaded = null;
+  const mockGl = new Proxy(
+    { ARRAY_BUFFER: 0x8892, DYNAMIC_DRAW: 0x88e8, FLOAT: 0x1406, TEXTURE0: 0x84c0, TEXTURE_2D: 0x0de1, BLEND: 0x0be2, SRC_ALPHA: 0x0302, ONE: 1, ONE_MINUS_SRC_ALPHA: 0x0303, TRIANGLES: 0x0004 },
+    {
+      get(t, k) {
+        if (k in t) return t[k];
+        if (k === "getAttribLocation") return () => 0;
+        if (k === "getUniformLocation") return () => ({});
+        if (k === "createVertexArray" || k === "createBuffer") return () => ({});
+        if (k === "bufferData") return (_t, buf) => { uploaded = new Float32Array(buf); };
+        return () => {};
+      },
+    },
+  );
+  const psMat = new ParticleSystem(mockGl, model, {}, layer);
+  psMat.texture = { glTex: {}, width: 16, height: 16 };
+  const p = psMat.pool[0];
+  p.alive = true; p.life = 5; p.age = 0.1; p.x = 10; p.y = 20; p.z = 42.5; p.size = 16; p.alpha = 1; p.r = 1; p.g = 1; p.b = 1;
+  const okMat = psMat._renderMaterialShader(mockGl, { prog: {}, mat: {} }, new Float32Array(16), psMat.pool, (x, y) => [x, y], (s) => s, 1);
+  ck(
+    okMat && uploaded && uploaded.length >= 13 && uploaded[2] === 42.5,
+    `_renderMaterialShader 顶点流 a_Position.z 必须保留粒子 p.z=42.5（实得 z=${uploaded ? uploaded[2] : null}）`,
+  );
+  return errors;
+}
+
 {
   const n15 = run1522OperatorsAndRopeTrail();
   console.log(`\n【1522352870 算子/ropetrail/speed=0/sizechange 回归】问题 ${n15.length}`);
   n15.forEach((e) => console.log("  ! " + e));
   failed += n15.length;
+}
+
+{
+  const cm = runColorOverrideAndMaterialZ();
+  console.log(`\n【colorn 覆写 colorchange / 材质 shader p.z 回归】问题 ${cm.length}`);
+  cm.forEach((e) => console.log("  ! " + e));
+  failed += cm.length;
 }
 
 console.log(failed === 0 ? "\n✓ 全部通过" : `\n✗ 共 ${failed} 处问题`);

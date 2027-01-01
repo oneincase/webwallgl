@@ -4,12 +4,23 @@ import path from "node:path";
 
 /** WE 安装目录候选（含外置 Steam 库的常见形态） */
 export function locateDefaultProjects() {
-  const fromEnv = [
-    process.env.WE_DEFAULTPROJECTS,
-    process.env.WE_INSTALL && path.join(process.env.WE_INSTALL, "projects", "defaultprojects"),
-  ].filter(Boolean);
+  if (process.env.WE_DEFAULTPROJECTS) {
+    try {
+      if (fs.statSync(process.env.WE_DEFAULTPROJECTS).isDirectory()) return process.env.WE_DEFAULTPROJECTS;
+    } catch {
+      /* 显式指定但不存在（如 --core 用 /nonexistent 屏蔽）：直接关闭，不回落扫描本机 Steam */
+    }
+    return null;
+  }
+  if (process.env.WE_INSTALL) {
+    const p = path.join(process.env.WE_INSTALL, "projects", "defaultprojects");
+    try {
+      if (fs.statSync(p).isDirectory()) return p;
+    } catch {}
+    return null;
+  }
   const home = os.homedir();
-  const candidates = [...fromEnv];
+  const candidates = [];
   const tails = ["steamapps/common/wallpaper_engine/projects/defaultprojects"];
   for (const h of ["Library/Application Support/Steam", ".steam/steam", ".local/share/Steam"]) {
     for (const t of tails) candidates.push(path.join(home, h, t));

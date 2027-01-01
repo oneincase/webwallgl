@@ -16,6 +16,7 @@
  *   GET /api/library                       扫描壁纸库，列出可测试条目（类型/入口/封面判据见
  *                                          we-library-scan.mjs，与原生 library.rs、perf-bench 共用一份）
  *   POST /api/library-dir                  运行时改壁纸库目录（body `{dir}` 或 `{pick:true}` 调系统选文件夹）
+ *   GET/POST /api/local-assets-dir         读取 / 设置引用 WE 官方软件资产目录（`{dir}` / `{pick:true}` / `{clear:true}`）
  *   GET /api/fx-library                    **只读**枚举库内效果目录（`effects/<目录名>/effect.json`，
  *                                          带 effect.json 元数据、pass/material 清单、combos 与依赖文件文本）。
  *                                          库内文件留在库里不复制、不写回；工程只写引用（计划 §6 决策 5 = (a)）
@@ -42,10 +43,10 @@
  * 媒体元数据与系统音频由 host/system-live.ts 经 media-bridge 子进程在 Node 侧采集
  * （Now Playing + 系统输出频谱，浏览器不再采麦克风），不依赖浏览器 MediaSession。
  */
-import { createReadStream, promises as fs } from "node:fs";
+import { createReadStream, existsSync, promises as fs, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import type { Connect, Plugin, PreviewServer, ViteDevServer } from "vite";
 import { describe, overrideProps, readOverrides, writeOverrides } from "./we-props";
@@ -117,8 +118,9 @@ export function libraryDir(): string {
  * `{ok:false}`，渲染器整条路径跳过、照旧走程序化复刻，行为与无素材完全一致。
  * 优先级（渲染端取探测通过的第一个）：env 显式指定 > 顶层平铺 > mirage 旧布局。
  */
-export function localAssetProviders(): Array<{ id: string; dir: string }> {
+export function localAssetProviders(customDir?: string | null): Array<{ id: string; dir: string }> {
   const out: Array<{ id: string; dir: string }> = [];
+  if (customDir) out.push({ id: "custom", dir: resolve(customDir) });
   const env = process.env.WE_LOCAL_ASSETS;
   if (env) out.push({ id: "env", dir: resolve(env) });
   out.push({ id: "local", dir: join(resolve("."), "local-assets") });
@@ -126,14 +128,18 @@ export function localAssetProviders(): Array<{ id: string; dir: string }> {
   return out;
 }
 
-/** 素材名清单缓存：dir → { names, at }（扫 586 个文件不值得每次挂载都做） */
+/** 素材 / 字体名清单缓存：dir → { names, at }（扫 586 个文件不值得每次挂载都做） */
 const localAssetIndexCache = new Map<string, { names: string[]; at: number }>();
+const localFontIndexCache = new Map<string, { names: string[]; at: number }>();
 
-/** 扫描 materials 目录下全部 `.tex` → 引擎名（相对 materials 的路径去掉扩展名） */
-async function listLocalAssetNames(dir: string): Promise<string[]> {
-  const hit = localAssetIndexCache.get(dir);
+async function scanLocalFiles(
+  base: string,
+  cache: Map<string, { names: string[]; at: number }>,
+  cacheKey: string,
+  formatName: (rel: string) => string | null,
+): Promise<string[]> {
+  const hit = cache.get(cacheKey);
   if (hit && Date.now() - hit.at < 60_000) return hit.names;
-  const base = join(dir, "materials");
   const names: string[] = [];
   const walk = async (d: string, prefix: string): Promise<void> => {
     let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
@@ -146,15 +152,75 @@ async function listLocalAssetNames(dir: string): Promise<string[]> {
       const rel = prefix ? `${prefix}/${e.name}` : e.name;
       if (e.isDirectory()) {
         await walk(join(d, e.name), rel);
-      } else if (e.isFile() && e.name.endsWith(".tex")) {
-        names.push(rel.slice(0, -4));
+      } else if (e.isFile()) {
+        const mapped = formatName(rel);
+        if (mapped) names.push(mapped);
       }
     }
   };
   await walk(base, "");
   names.sort();
-  localAssetIndexCache.set(dir, { names, at: Date.now() });
+  cache.set(cacheKey, { names, at: Date.now() });
   return names;
+}
+
+/** 扫描 materials 目录下全部 `.tex` → 引擎名（相对 materials 的路径去掉扩展名） */
+function listLocalAssetNames(dir: string): Promise<string[]> {
+  return scanLocalFiles(join(dir, "materials"), localAssetIndexCache, dir, (rel) =>
+    rel.endsWith(".tex") ? rel.slice(0, -4) : null,
+  );
+}
+
+/** 扫描 fonts 目录下全部 `.ttf`/`.otf` → 引擎字体相对路径（如 fonts/Alcubierre.otf） */
+function listLocalFontNames(dir: string): Promise<string[]> {
+  return scanLocalFiles(join(dir, "fonts"), localFontIndexCache, dir, (rel) =>
+    /\.(ttf|otf)$/i.test(rel) ? `fonts/${rel}` : null,
+  );
+}
+
+/** 解析用户提供的 WE 软件目录或 assets 目录，允许选软件根目录（自动落到 `<dir>/assets`）或直接选 `assets/` */
+async function resolveWeAssetsRoot(
+  rawDir: string,
+): Promise<{ dir: string; hasMaterials: boolean; hasFonts: boolean } | null> {
+  const base = await asDirectory(rawDir);
+  if (!base) return null;
+  for (const cand of [base, join(base, "assets")]) {
+    const hasMaterials = !!(await asDirectory(join(cand, "materials")));
+    const hasFonts = !!(await asDirectory(join(cand, "fonts")));
+    if (hasMaterials || hasFonts) return { dir: cand, hasMaterials, hasFonts };
+  }
+  return null;
+}
+
+function readHostWeAssetsConfig(configFile?: string): string | null {
+  if (!configFile || !existsSync(configFile)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(configFile, "utf8")) as { weAssetsDir?: unknown };
+    return typeof raw?.weAssetsDir === "string" && raw.weAssetsDir.trim() ? resolve(raw.weAssetsDir.trim()) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeHostWeAssetsConfig(configFile: string | undefined, dir: string | null) {
+  if (!configFile) return;
+  try {
+    let cur: Record<string, unknown> = {};
+    if (existsSync(configFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(configFile, "utf8"));
+        if (parsed && typeof parsed === "object") cur = parsed as Record<string, unknown>;
+      } catch {
+        /* 损坏配置文件直接重写 */
+      }
+    }
+    if (dir) cur.weAssetsDir = dir;
+    else delete cur.weAssetsDir;
+    mkdirSync(dirname(configFile), { recursive: true });
+    writeFileSync(configFile, JSON.stringify(cur, null, 2) + "\n", "utf8");
+  } catch {
+    /* 只读目录或权限不足时不拖垮请求 */
+  }
 }
 
 const execFileAsync = promisify(execFile);
@@ -833,6 +899,8 @@ export type HostOptions = {
   pickFolder?: FolderPicker;
   /** 启动时没找到 media-bridge 的提示（缺省是面向仓库开发的构建指引；打包应用换成自动安装的进度说明） */
   bridgeMissingHint?: string;
+  /** 宿主持久化配置文件路径（桌面版/app-entry 传 ~/.webwallgl/config.json；未传时不写盘，保证单元测试隔离） */
+  configFile?: string;
 };
 
 type HostHandler = (req: Connect.IncomingMessage, res: any, next: () => void) => Promise<void>;
@@ -841,8 +909,13 @@ type HostHandler = (req: Connect.IncomingMessage, res: any, next: () => void) =>
 export function createHostMiddleware(opts: HostOptions = {}): HostHandler {
   const logger = opts.logger ?? { info: (msg: string) => console.log(msg) };
   const pickFolder: FolderPicker | null =
-    opts.pickFolder ?? (process.platform === "darwin" ? pickFolderNative : null);
+    opts.pickFolder !== undefined
+      ? opts.pickFolder
+      : process.platform === "darwin"
+        ? pickFolderNative
+        : null;
   let lib = libraryDir();
+  let customLocalAssetsDir: string | null = readHostWeAssetsConfig(opts.configFile);
   /** 已连接的测试台 SSE 客户端（用于把 /diag 上报回显到页面日志区） */
   const diagClients = new Set<any>();
   // /api/system/stream 的订阅者：media/window 定时推，频谱帧随到随推
@@ -1437,26 +1510,107 @@ export function createHostMiddleware(opts: HostOptions = {}): HostHandler {
       return;
     }
 
-    // --- 本机引擎内置素材（贴图 / 法线）：/api/local-assets/... ---
-    // WE 的内置贴图（materials/util/*、materials/particle/**）不在壁纸 pkg 里，
-    // 只有官方安装目录才有。本地想按原版观感测试时把它们拷到 `local-assets/<id>/`
-    // （.gitignore 忽略、永不入库，见 docs/COMPLIANCE.md），这个端点只把它喂给渲染器；
-    // 目录不存在时返回 `{ok:false}`，渲染器整条路径静默跳过、回落到程序化复刻
-    // （system-textures.js / particle-textures.js）。
-    if (path === "/api/local-assets" || path.startsWith("/api/local-assets/")) {
-      const providers = localAssetProviders();
-      if (path === "/api/local-assets") {
-        const roots: Array<{ id: string; dir: string }> = [];
-        for (const p of providers) {
-          try {
-            const st = await fs.stat(join(p.dir, "materials"));
-            if (!st.isDirectory()) continue;
-          } catch {
-            continue;
-          }
-          roots.push({ id: p.id, dir: p.dir });
+    // --- 编辑器全局偏好：读写引用 WE 官方软件资产目录（不重启服务、即时生效）---
+    if (path === "/api/local-assets-dir") {
+      const activeRoots = async () => {
+        const roots: Array<{ id: string; dir: string; hasMaterials: boolean; hasFonts: boolean }> = [];
+        for (const p of localAssetProviders(customLocalAssetsDir)) {
+          const hasMaterials = !!(await asDirectory(join(p.dir, "materials")));
+          const hasFonts = !!(await asDirectory(join(p.dir, "fonts")));
+          if (!hasMaterials && !hasFonts) continue;
+          roots.push({ id: p.id, dir: p.dir, hasMaterials, hasFonts });
         }
-        sendJson(res, 200, { ok: roots.length > 0, roots });
+        return roots;
+      };
+      const buildState = async () => {
+        const roots = await activeRoots();
+        const top = roots[0] ?? null;
+        const materialCount = top?.hasMaterials ? (await listLocalAssetNames(top.dir)).length : 0;
+        const fontCount = top?.hasFonts ? (await listLocalFontNames(top.dir)).length : 0;
+        return {
+          ok: true,
+          configuredDir: customLocalAssetsDir,
+          activeDir: top?.dir ?? null,
+          sourceId: top?.id ?? null,
+          hasMaterials: top?.hasMaterials ?? false,
+          hasFonts: top?.hasFonts ?? false,
+          materialCount,
+          fontCount,
+          pickSupported: !!pickFolder,
+        };
+      };
+      if (req.method === "GET") {
+        sendJson(res, 200, await buildState());
+        return;
+      }
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "需要 GET 或 POST" });
+        return;
+      }
+      let body: { dir?: unknown; pick?: unknown; clear?: unknown } = {};
+      try {
+        body = JSON.parse((await readBody(req)) || "{}");
+      } catch {
+        sendJson(res, 400, { error: "body 需为 JSON" });
+        return;
+      }
+      if (body.clear || body.dir === "" || body.dir === null) {
+        customLocalAssetsDir = null;
+        writeHostWeAssetsConfig(opts.configFile, null);
+        logger.info("[host] 已清除自定义 WE 官方资产目录，恢复默认探测顺序");
+        sendJson(res, 200, await buildState());
+        return;
+      }
+      let next = typeof body.dir === "string" ? body.dir.trim() : "";
+      if (body.pick) {
+        if (!pickFolder) {
+          sendJson(res, 200, { ...(await buildState()), cancelled: true, unsupported: true });
+          return;
+        }
+        const roots = await activeRoots();
+        const fallback = customLocalAssetsDir || roots[0]?.dir || homedir();
+        const picked = await pickFolder(fallback, "选择 Wallpaper Engine 软件目录或 assets 目录");
+        if (!picked) {
+          sendJson(res, 200, { ...(await buildState()), cancelled: true });
+          return;
+        }
+        next = picked;
+      }
+      if (!next) {
+        sendJson(res, 400, { error: "缺少 dir" });
+        return;
+      }
+      const resolved = await resolveWeAssetsRoot(next);
+      if (!resolved) {
+        sendJson(res, 400, {
+          error: `目录无效：${next}（未找到 materials / fonts 或 assets/materials）`,
+        });
+        return;
+      }
+      customLocalAssetsDir = resolved.dir;
+      localAssetIndexCache.delete(resolved.dir);
+      localFontIndexCache.delete(resolved.dir);
+      writeHostWeAssetsConfig(opts.configFile, resolved.dir);
+      logger.info(`[host] WE 官方软件资产目录改为：${customLocalAssetsDir}`);
+      sendJson(res, 200, await buildState());
+      return;
+    }
+
+    // --- 本机引擎内置素材（贴图 / 法线 / 字体）：/api/local-assets/... ---
+    // WE 的内置贴图（materials/util/*、materials/particle/**）和系统字体（fonts/**）不在壁纸 pkg 里，
+    // 只有官方安装目录才有。支持在编辑器「渲染选项 → WE 官方资产」里直接指向官方目录，
+    // 或拷贝到 `local-assets/<id>/` / 设置 `WE_LOCAL_ASSETS`（.gitignore 忽略、永不入库）。
+    if (path === "/api/local-assets" || path.startsWith("/api/local-assets/")) {
+      const providers = localAssetProviders(customLocalAssetsDir);
+      if (path === "/api/local-assets") {
+        const roots: Array<{ id: string; dir: string; hasMaterials: boolean; hasFonts: boolean }> = [];
+        for (const p of providers) {
+          const hasMaterials = !!(await asDirectory(join(p.dir, "materials")));
+          const hasFonts = !!(await asDirectory(join(p.dir, "fonts")));
+          if (!hasMaterials && !hasFonts) continue;
+          roots.push({ id: p.id, dir: p.dir, hasMaterials, hasFonts });
+        }
+        sendJson(res, 200, { ok: roots.length > 0, roots, configuredDir: customLocalAssetsDir });
         return;
       }
       const segs = path
@@ -1473,9 +1627,12 @@ export function createHostMiddleware(opts: HostOptions = {}): HostHandler {
       const rel = segs.join("/");
       // 引擎素材名清单：把 materials/**/*.tex 的相对路径去掉扩展名当「引擎名」
       // （`materials/util/noise.tex` → `util/noise`，与 shader/材质引用同名）。
-      // 扫盘结果按目录 mtime 缓存 60s，避免每次挂载都重扫 586 个文件。
       if (rel === "materials/index.json") {
         sendJson(res, 200, { names: await listLocalAssetNames(provider.dir) });
+        return;
+      }
+      if (rel === "fonts/index.json") {
+        sendJson(res, 200, { names: await listLocalFontNames(provider.dir) });
         return;
       }
       const file = rel ? safeJoin(provider.dir, rel) : null;

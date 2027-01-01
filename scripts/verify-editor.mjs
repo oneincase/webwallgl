@@ -14172,6 +14172,430 @@ section("LIB-RESELECT. 壁纸库滚动重绘后切回原壁纸与切换仅预览
   );
 }
 
+// ───────────────────────────────────────────────────────────────────────────
+// WE-ASSETS-DIR. WE 官方软件资产目录（宿主端 / 缓存失效 / 渲染设置 / 接线）
+// ───────────────────────────────────────────────────────────────────────────
+section("WE-ASSETS-DIR. WE 官方软件资产目录（host / local-assets / render-settings）");
+{
+  const hostMod = await loadHostModule();
+  const makeTestTex = (r, g, b, a = 255) => {
+    const head = Buffer.alloc(46);
+    head.write("TEXV0005\0", 0, "latin1");
+    head.write("TEXI0001\0", 9, "latin1");
+    head.writeUInt32LE(0, 18); // RGBA
+    head.writeUInt32LE(0, 22);
+    head.writeUInt32LE(1, 26);
+    head.writeUInt32LE(1, 30);
+    head.writeUInt32LE(1, 34);
+    head.writeUInt32LE(1, 38);
+    const body = Buffer.alloc(41);
+    body.write("TEXB0003\0", 0, "latin1");
+    body.writeUInt32LE(1, 9);
+    body.writeInt32LE(-1, 13);
+    body.writeUInt32LE(1, 17);
+    body.writeUInt32LE(1, 21);
+    body.writeUInt32LE(1, 25);
+    body.writeUInt32LE(0, 29);
+    body.writeInt32LE(4, 33);
+    body.writeInt32LE(4, 37);
+    return Buffer.concat([head, body, Buffer.from([r, g, b, a])]);
+  };
+  const startRawHost = async (mwOpts) => {
+    const mw = hostMod.createHostMiddleware(mwOpts);
+    const srv = http.createServer((req, res) => {
+      Promise.resolve(
+        mw(req, res, () => {
+          res.statusCode = 404;
+          res.end("not found");
+        }),
+      ).catch((e) => {
+        res.statusCode = 500;
+        res.end(String(e));
+      });
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    return { base: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((r) => srv.close(r)) };
+  };
+
+  // 1) 宿主：resolveWeAssetsRoot / GET+POST /api/local-assets-dir / fonts/index.json / configFile 持久化与隔离
+  const weTmp = path.join(tmpRoot, "we-assets-host");
+  const weInstallDir = path.join(weTmp, "wallpaper_engine");
+  const weAssetsSub = path.join(weInstallDir, "assets");
+  const directAssetsDir = path.join(weTmp, "assets-direct");
+  const invalidDir = path.join(weTmp, "not-we");
+  const cfgFile = path.join(weTmp, "host-config.json");
+  fs.mkdirSync(path.join(weAssetsSub, "materials/util"), { recursive: true });
+  fs.mkdirSync(path.join(weAssetsSub, "materials/particle"), { recursive: true });
+  fs.mkdirSync(path.join(weAssetsSub, "fonts/sub"), { recursive: true });
+  fs.writeFileSync(path.join(weAssetsSub, "materials/util/white.tex"), makeTestTex(11, 22, 33));
+  fs.writeFileSync(path.join(weAssetsSub, "materials/particle/halo.tex"), makeTestTex(44, 55, 66));
+  fs.writeFileSync(path.join(weAssetsSub, "fonts/Alcubierre.otf"), Buffer.from("OTTOdummy"));
+  fs.writeFileSync(path.join(weAssetsSub, "fonts/sub/Custom.ttf"), Buffer.from("TTFdum"));
+  fs.mkdirSync(path.join(directAssetsDir, "fonts"), { recursive: true });
+  fs.writeFileSync(path.join(directAssetsDir, "fonts/DirectFont.ttf"), Buffer.from("TTFdir"));
+  fs.mkdirSync(invalidDir, { recursive: true });
+
+  const hostA = await startRawHost({ configFile: cfgFile, pickFolder: null, logger: { info() {} } });
+  try {
+    const reqJson = async (p, body) => {
+      const r = await fetch(`${hostA.base}${p}`, body === undefined ? undefined : {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: json(body),
+      });
+      return { status: r.status, body: await r.json() };
+    };
+    const st0 = await reqJson("/api/local-assets-dir");
+    check(st0.status === 200 && st0.body.ok === true && st0.body.configuredDir === null && st0.body.pickSupported === false, "local-assets-dir：初始未配置且 pickFolder:null 时 pickSupported=false");
+
+    const pickUnsupported = await reqJson("/api/local-assets-dir", { pick: true });
+    check(pickUnsupported.status === 200 && pickUnsupported.body.cancelled === true && pickUnsupported.body.unsupported === true, "local-assets-dir：pickFolder 不可用时 { pick: true } 返回 cancelled+unsupported");
+
+    const badDir = await reqJson("/api/local-assets-dir", { dir: invalidDir });
+    check(
+      badDir.status === 400 && /目录无效/.test(badDir.body.error ?? "") && !fs.existsSync(cfgFile),
+      `local-assets-dir：无效目录返回 400 且不落盘 configFile（实得 status=${badDir.status} body=${json(badDir.body)} cfg=${fs.existsSync(cfgFile)}）`,
+    );
+
+    const setInstall = await reqJson("/api/local-assets-dir", { dir: weInstallDir });
+    check(
+      setInstall.status === 200 &&
+        setInstall.body.configuredDir === weAssetsSub &&
+        setInstall.body.activeDir === weAssetsSub &&
+        setInstall.body.sourceId === "custom" &&
+        setInstall.body.hasMaterials === true &&
+        setInstall.body.hasFonts === true &&
+        setInstall.body.materialCount === 2 &&
+        setInstall.body.fontCount === 2,
+      `local-assets-dir：传入 WE 安装根目录自动解析 assets/ 并返回材质与字体数量（实得 ${json(setInstall.body)}）`,
+    );
+
+    const rootsRes = await reqJson("/api/local-assets");
+    check(
+      rootsRes.status === 200 &&
+        rootsRes.body.configuredDir === weAssetsSub &&
+        rootsRes.body.roots?.[0]?.id === "custom" &&
+        rootsRes.body.roots?.[0]?.hasMaterials === true &&
+        rootsRes.body.roots?.[0]?.hasFonts === true,
+      "GET /api/local-assets：custom 源排首位且上报 hasMaterials/hasFonts",
+    );
+
+    const matIdx = await reqJson("/api/local-assets/custom/materials/index.json");
+    const fontIdx = await reqJson("/api/local-assets/custom/fonts/index.json");
+    check(
+      json(matIdx.body.names) === json(["particle/halo", "util/white"]),
+      `custom/materials/index.json 列出所有内置 .tex 材质名（实得 ${json(matIdx.body.names)}）`,
+    );
+    check(
+      json(fontIdx.body.names) === json(["fonts/Alcubierre.otf", "fonts/sub/Custom.ttf"]),
+      `custom/fonts/index.json 列出所有官方字体（实得 ${json(fontIdx.body.names)}）`,
+    );
+    const fontFileRes = await fetch(`${hostA.base}/api/local-assets/custom/fonts/Alcubierre.otf`);
+    check(fontFileRes.status === 200 && Buffer.from(await fontFileRes.arrayBuffer()).toString() === "OTTOdummy", "GET /api/local-assets/custom/fonts/... 直接读取官方字体字节");
+
+    // 重启中间件从同一 configFile 恢复，且不传 configFile 的实例不受影响
+    const hostRestart = await startRawHost({ configFile: cfgFile, pickFolder: null, logger: { info() {} } });
+    const hostIsolated = await startRawHost({ pickFolder: null, logger: { info() {} } });
+    try {
+      const stRestart = await (await fetch(`${hostRestart.base}/api/local-assets-dir`)).json();
+      const stIsolated = await (await fetch(`${hostIsolated.base}/api/local-assets-dir`)).json();
+      check(stRestart.configuredDir === weAssetsSub && stRestart.fontCount === 2, "传 configFile 的新宿主实例启动即恢复已保存 WE 目录");
+      check(stIsolated.configuredDir === null, "未传 configFile 的宿主实例保持隔离（不读开发机 ~/.webwallgl）");
+    } finally {
+      await hostRestart.close();
+      await hostIsolated.close();
+    }
+
+    // 切到仅含 fonts/ 的直指 assets 目录
+    const setFontsOnly = await reqJson("/api/local-assets-dir", { dir: directAssetsDir });
+    check(
+      setFontsOnly.status === 200 &&
+        setFontsOnly.body.configuredDir === directAssetsDir &&
+        setFontsOnly.body.hasMaterials === false &&
+        setFontsOnly.body.hasFonts === true &&
+        setFontsOnly.body.materialCount === 0 &&
+        setFontsOnly.body.fontCount === 1,
+      `local-assets-dir：支持直接选仅含 fonts/ 的 assets 目录（实得 ${json(setFontsOnly.body)}）`,
+    );
+
+    // 清除恢复默认
+    const cleared = await reqJson("/api/local-assets-dir", { clear: true });
+    check(cleared.status === 200 && cleared.body.configuredDir === null, "local-assets-dir：{ clear: true } 清除自定义目录");
+  } finally {
+    await hostA.close();
+  }
+
+  // 验证 pickFolder 回调启用时：先取消再选中安装目录
+  let pickReturn = null;
+  const hostPick = await startRawHost({ configFile: cfgFile, pickFolder: async () => pickReturn, logger: { info() {} } });
+  try {
+    const cancelRes = await (await fetch(`${hostPick.base}/api/local-assets-dir`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: json({ pick: true }),
+    })).json();
+    check(cancelRes.cancelled === true && cancelRes.unsupported !== true, "pickFolder 返回 null 时返回 cancelled:true 且不报 unsupported");
+
+    pickReturn = weInstallDir;
+    const pickedRes = await (await fetch(`${hostPick.base}/api/local-assets-dir`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: json({ pick: true }),
+    })).json();
+    check(pickedRes.configuredDir === weAssetsSub && pickedRes.materialCount === 2, "pickFolder 选中 WE 安装目录后自动解析到 assets/ 并生效");
+  } finally {
+    await hostPick.close();
+  }
+
+  // 2) local-assets.ts：目录切换清缓存 / off 与 fonts 停供纹理 / lazy → all 补载 / fonts-only 跳过 materials 请求
+  const laOut = await build({
+    stdin: {
+      contents: [
+        `export * from "./renderer/src/local-assets.ts";`,
+        `export { buildSystemUtilTexture } from "./renderer/vendor/we-scene/render/system-textures.js";`,
+      ].join("\n"),
+      resolveDir: ROOT,
+      loader: "ts",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+    logLevel: "silent",
+  });
+  const laFile = path.join(tmpRoot, `local-assets-dir-test-${process.pid}.mjs`);
+  fs.writeFileSync(laFile, laOut.outputFiles[0].text);
+  const laMod = await import(pathToFileURL(laFile).href);
+
+  const realFetchLa = globalThis.fetch;
+  try {
+    let dirTag = "/mock/dirA";
+    let dirHasMat = true;
+    let pixelRgb = [11, 22, 33];
+    let matIndexReqs = 0;
+    const texA = makeTestTex(11, 22, 33);
+    const texA2 = makeTestTex(44, 55, 66);
+    const texB = makeTestTex(99, 88, 77);
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s === "/api/local-assets") {
+        return new Response(json({ ok: true, roots: [{ id: "custom", dir: dirTag, hasMaterials: dirHasMat, hasFonts: true }] }), { status: 200 });
+      }
+      if (s === "/api/local-assets/custom/materials/index.json") {
+        matIndexReqs += 1;
+        return new Response(json({ names: ["util/white", "particle/halo"] }), { status: 200 });
+      }
+      if (s === "/api/local-assets/custom/materials/util/white.tex") {
+        return new Response(pixelRgb[0] === 99 ? texB : texA, { status: 200 });
+      }
+      if (s === "/api/local-assets/custom/materials/particle/halo.tex") {
+        return new Response(texA2, { status: 200 });
+      }
+      return new Response("", { status: 404 });
+    };
+
+    const stLazy = await laMod.installLocalAssets("lazy");
+    check(
+      stLazy && stLazy.available === 2 && stLazy.loaded === 1 && stLazy.particle === 0,
+      `local-assets lazy 仅预载 util/*、不预载 particle/*（available=${stLazy?.available}, loaded=${stLazy?.loaded}, particle=${stLazy?.particle}）`,
+    );
+    const pxA = laMod.buildSystemUtilTexture("util/white");
+    check(pxA?.rgba?.[0] === 11 && pxA?.rgba?.[1] === 22, `lazy 装载后 white.tex 像素正确（[${pxA?.rgba?.[0]},${pxA?.rgba?.[1]}]）`);
+
+    const stAll = await laMod.installLocalAssets("all");
+    check(
+      stAll && stAll.loaded === 2 && stAll.particle === 1 && stAll.mode === "all",
+      `lazy → all 升级补齐 particle/*（loaded=${stAll?.loaded}, particle=${stAll?.particle}, mode=${stAll?.mode}）`,
+    );
+
+    await laMod.installLocalAssets("fonts");
+    check(laMod.buildSystemUtilTexture("util/white")?.rgba?.[0] === 255, "切回 fonts 档后 sysTex provider 停用、回落程序化白图");
+    await laMod.installLocalAssets("off");
+    check(laMod.buildSystemUtilTexture("util/white")?.rgba?.[0] === 255, "切回 off 档后 sysTex provider 停用");
+
+    // 切换目录 dirTag → 必须作废旧缓存（particle 计数清零，且 util/white 读到 dirB 的新像素）
+    dirTag = "/mock/dirB";
+    pixelRgb = [99, 88, 77];
+    const stB = await laMod.installLocalAssets("lazy");
+    const pxB = laMod.buildSystemUtilTexture("util/white");
+    check(
+      stB && stB.loaded === 1 && stB.particle === 0 && pxB?.rgba?.[0] === 99 && pxB?.rgba?.[1] === 88,
+      `切换目录 dir 后清空旧目录缓存并重读 dirB 像素 [99,88,77]（实得 loaded=${stB?.loaded}, particle=${stB?.particle}, rgb=[${pxB?.rgba?.[0]},${pxB?.rgba?.[1]}]）`,
+    );
+
+    // 切到 hasMaterials:false → 清空旧像素、返回 null 且不请求 materials/index.json
+    const reqsBeforeFontsOnly = matIndexReqs;
+    dirTag = "/mock/dirC";
+    dirHasMat = false;
+    const stFontsOnlyDir = await laMod.installLocalAssets("lazy");
+    check(
+      stFontsOnlyDir === null &&
+        matIndexReqs === reqsBeforeFontsOnly &&
+        laMod.buildSystemUtilTexture("util/white")?.rgba?.[0] === 255,
+      "hasMaterials:false 目录不请求 materials/index.json 且停供旧目录纹理",
+    );
+  } finally {
+    globalThis.fetch = realFetchLa;
+  }
+
+  // 3) editor/ui/render-settings.ts 实跑 + 接线与文档检查
+  const rsMod = await loadEditorModule("ui/render-settings");
+  const prevStorageRs = globalThis.localStorage;
+  const prevFetchRs = globalThis.fetch;
+  const prevDocRs = globalThis.document;
+  const prevWinRs = globalThis.window;
+  try {
+    globalThis.window = { prompt: () => null, addEventListener() {} };
+    const storeMap = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => storeMap.set(k, String(v)),
+      removeItem: (k) => storeMap.delete(k),
+    };
+    const mkEl = (val = "", opts = []) => {
+      const listeners = {};
+      const classes = new Set();
+      const el = {
+        value: val,
+        checked: false,
+        options: opts.map((v) => ({ value: v })),
+        disabled: false,
+        textContent: "",
+        title: "",
+        placeholder: "",
+        style: { setProperty() {} },
+        setAttribute() {},
+        appendChild(c) {
+          return c;
+        },
+        classList: {
+          add: (...cs) => cs.forEach((c) => classes.add(c)),
+          remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+          toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+          has: (c) => classes.has(c),
+        },
+        addEventListener: (ev, fn) => {
+          (listeners[ev] ??= []).push(fn);
+        },
+        dispatch: async (ev, e = {}) => {
+          await el[`on${ev}`]?.(e);
+          await Promise.all((listeners[ev] ?? []).map((fn) => fn(e)));
+        },
+      };
+      return el;
+    };
+    globalThis.document = { activeElement: null, createElement: () => mkEl("") };
+    const els = {
+      fps: mkEl("0", ["0", "30", "60", "120"]),
+      volume: mkEl("1"),
+      volumeVal: mkEl(""),
+      aa: mkEl("off", ["off", "fxaa", "smaa"]),
+      pq: mkEl("high", ["low", "medium", "high"]),
+      pp: mkEl("high", ["off", "low", "medium", "high"]),
+      fsr: mkEl("off", ["off", "quality", "balanced", "performance"]),
+      fadeIn: mkEl(""),
+      sysAudio: mkEl(""),
+      audioStatus: mkEl(""),
+      audioMeter: mkEl(""),
+      weAssetsMode: mkEl("off", ["off", "fonts", "lazy", "all"]),
+      weAssetsDir: mkEl(""),
+      weAssetsPick: mkEl(""),
+      weAssetsClear: mkEl(""),
+      weAssetsStatus: mkEl(""),
+    };
+    let rsState = {
+      ok: true,
+      configuredDir: weAssetsSub,
+      activeDir: weAssetsSub,
+      sourceId: "custom",
+      hasMaterials: true,
+      hasFonts: true,
+      materialCount: 2,
+      fontCount: 1,
+      pickSupported: true,
+    };
+    const rsFontList = ["fonts/Alcubierre.otf"];
+    const jsonRes = (body, status = 200) =>
+      new Response(json(body), { status, headers: { "Content-Type": "application/json" } });
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s === "/api/local-assets-dir" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        if (body.clear) {
+          rsState = { ...rsState, configuredDir: null, activeDir: null, sourceId: null, hasMaterials: false, hasFonts: false, materialCount: 0, fontCount: 0 };
+        } else if (body.dir === "/custom/we/assets") {
+          rsState = { ...rsState, configuredDir: "/custom/we/assets", activeDir: "/custom/we/assets", sourceId: "custom", hasMaterials: true, hasFonts: true, materialCount: 5, fontCount: 2 };
+        }
+        return jsonRes(rsState);
+      }
+      if (s === "/api/local-assets-dir") return jsonRes(rsState);
+      if (s === "/api/local-assets/custom/fonts/index.json") return jsonRes({ names: rsFontList });
+      return new Response("", { status: 404 });
+    };
+
+    let changeCount = 0;
+    const logs = [];
+    const rs = rsMod.mountRenderSettings({
+      ...els,
+      t: (k, p) => `${k}${p ? json(p) : ""}`,
+      instance: () => null,
+      onChange() {},
+      onAssetsChange() {
+        changeCount += 1;
+      },
+      assetsLog: (m) => logs.push(m),
+    });
+    await rs.whenAssetsReady();
+    check(rs.localAssetsMode() === "lazy" && els.weAssetsMode.value === "lazy", `宿主已有 custom 目录且用户未显式设 off 时自动升到 lazy（实得 ${rs.localAssetsMode()}）`);
+    check(json(rs.stockFonts()) === json(["fonts/Alcubierre.otf"]) && !els.weAssetsClear.disabled, "whenAssetsReady 拉回 WE 官方字体列表并启用清除按钮");
+
+    const waitChange = async (fn) => {
+      const before = changeCount;
+      await fn();
+      for (let i = 0; i < 40 && changeCount === before; i++) await new Promise((r) => setTimeout(r, 5));
+    };
+
+    els.weAssetsDir.value = "/custom/we/assets";
+    await waitChange(() => els.weAssetsDir.dispatch("change"));
+    check(els.weAssetsStatus.classList.has("is-ok") && changeCount >= 1 && /custom\/we\/assets/.test(storeMap.get("webwallgl-we-assets") ?? ""), "输入新 WE 目录提交后状态亮绿、触发 onAssetsChange 并持久化到 localStorage");
+
+    await waitChange(() => els.weAssetsClear.dispatch("click"));
+    check(els.weAssetsClear.disabled === true && rsState.configuredDir === null && rs.stockFonts().length === 0, "点清除后清空配置、禁用清除按钮并清空官方字体列表");
+
+    // 切到 custom 后切换模式为 off → 清空官方字体并保留 dir
+    els.weAssetsDir.value = "/custom/we/assets";
+    await waitChange(() => els.weAssetsDir.dispatch("change"));
+    els.weAssetsMode.value = "off";
+    await waitChange(() => els.weAssetsMode.dispatch("change"));
+    check(rs.localAssetsMode() === "off" && rs.stockFonts().length === 0 && rs.mountOptions().localAssets === "off", "切换模式为 off 后 mountOptions 透传 off 且清空 stockFonts");
+  } finally {
+    if (prevWinRs === undefined) delete globalThis.window;
+    else globalThis.window = prevWinRs;
+    if (prevDocRs === undefined) delete globalThis.document;
+    else globalThis.document = prevDocRs;
+    if (prevStorageRs === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorageRs;
+    if (prevFetchRs === undefined) delete globalThis.fetch;
+    else globalThis.fetch = prevFetchRs;
+  }
+
+  const html = fs.readFileSync(path.join(ROOT, "editor/index.html"), "utf8");
+  const mainTs = fs.readFileSync(path.join(ROOT, "editor/main.ts"), "utf8");
+  const inspTs = fs.readFileSync(path.join(ROOT, "editor/page-inspector.ts"), "utf8");
+  check(
+    ["we-assets-mode", "we-assets-dir", "we-assets-pick", "we-assets-clear", "we-assets-status"].every((id) => html.includes(`id="${id}"`)),
+    "editor/index.html 渲染菜单包含全部 WE 官方资产控件",
+  );
+  check(
+    /await renderSettings\.whenAssetsReady\(\)/.test(mainTs) &&
+      /p\.set\("localAssets",\s*renderSettings\.localAssetsMode\(\)\)/.test(mainTs) &&
+      /stockFonts:\s*\(\)\s*=>\s*renderSettings\.stockFonts\(\)/.test(mainTs),
+    "editor/main.ts 挂载前等待 whenAssetsReady、预览 URL 透传 localAssets、并向检视器注册 stockFonts",
+  );
+  check(/stockFonts\?\.\(\)/.test(inspTs) && /"tx\.fontsWeStock"/.test(inspTs), "editor/page-inspector.ts 在文字字体下拉框渲染「WE 官方字体」分组");
+}
+
 // 自证：真机两阶段都有阶段级容错（防回归；离线跑也检查这一条）
 const selfSrc = fs.readFileSync(new URL(import.meta.url), "utf8");
 check((selfSrc.match(/await phase\(/g) || []).length >= 2 && /真机阶段中断：\$\{label\}/.test(selfSrc), "真机两阶段各有一层容错（单阶段崩溃只记一条 ✗，另一阶段照跑）");

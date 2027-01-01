@@ -71,7 +71,8 @@ import { join } from "node:path";
 import { LIB, ROOT, imp, createChecker, dec, hasLibrary, skipCorpus, readSceneSources, readRendererSources } from "./lib/verify-kit.mjs";
 const { parsePkg, getEntry } = await imp("renderer/vendor/we-scene/pkg/container.js");
 const { parseMDL, computeSkinMatrices } = await imp("renderer/vendor/we-scene/render/mdl.js");
-const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
+const { parseScene, recomposeWorld, collectTransformDirty } = await imp("renderer/vendor/we-scene/scene/parse.js");
+const { createRenderer } = await imp("renderer/vendor/we-scene/render/renderer.js");
 // 视锥裁剪的 puppet 动画余量 / 图层混合：H、G 区块直接调这两份实现做回归（不在测试里另写一遍）
 const { puppetAnimMargin, applyColorBlendCPU, layerWantsPreserveBackdrop, layerWantsComposeBackdrop, collectGroupDescendantIds, layerCompositeBlendMode } = await imp("renderer/vendor/we-scene/render/renderer.js");
 
@@ -766,7 +767,6 @@ checkCorpus(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length
   checkCorpus(solidLayerSolid >= 20, `真 solidlayer 样本异常偏低: ${solidLayerSolid}（对照组失效）`);
 
   // 端到端：这些容器解析后必须 solid=false，而 solidlayer 必须仍是 solid=true
-  const { parseScene } = await imp("renderer/vendor/we-scene/scene/parse.js");
   const target = wallpapers.find((w) => w.id === "2872267921");
   if (target) {
     const parsed = parseScene(target.scene, readJson(target.pkg, "project.json"));
@@ -2632,6 +2632,202 @@ checkCorpus(wallpapers.length > 100, `壁纸库样本过少: ${wallpapers.length
   checkCorpus(skewHits.some((h) => h.id === "3486806915"),
     "3486806915 必须在语料里（本案例壁纸）");
   console.log(`   Q. skew 顶点位移层 ${skewHits.length} 个 / ${skewWalls.size} 张，其中链中非首位 ${chained.length} 个`);
+}
+
+// ---------- R. lockTransforms 动态祖先跟随 + particle-only 组背景/HDR/swap/getFrameTarget ----------
+{
+  // R1. lockTransforms 锁住静态父级，但祖先有运行时变换动画/脚本时仍需跟随（3163060610 255→379）
+  const animSceneJson = {
+    general: { orthogonalprojection: { width: 1920, height: 1080 } },
+    objects: [
+      { id: 1, name: "staticParent", origin: "100 100 0", scale: "1 1 1", angles: "0 0 0" },
+      { id: 2, name: "lockedUnderStatic", parent: 1, locktransforms: true, origin: "10 20 0", scale: "1 1 1", angles: "0 0 0" },
+      {
+        id: 255,
+        name: "animParent",
+        origin: {
+          value: "0 0 0",
+          animation: {
+            c0: [{ frame: 0, value: 0 }, { frame: 10, value: 0 }],
+            c1: [{ frame: 0, value: -528 }, { frame: 10, value: -528 }],
+            options: { fps: 30, length: 30, mode: "loop" },
+          },
+        },
+        scale: "1 1 1",
+        angles: "0 0 0",
+      },
+      { id: 379, name: "lockedClockChild", parent: 255, locktransforms: true, origin: "10 20 0", scale: "1 1 1", angles: "0 0 0" },
+    ],
+  };
+  const parsedLock = parseScene(animSceneJson, {});
+  const pStatic = parsedLock.layers.find((l) => l.id === 1);
+  const cStatic = parsedLock.layers.find((l) => l.id === 2);
+  const pAnim = parsedLock.layers.find((l) => l.id === 255);
+  const cAnim = parsedLock.layers.find((l) => l.id === 379);
+  pStatic.localOrigin = [500, 600, 0];
+  pAnim.localOrigin = [0, -528, 0];
+  const dirty = collectTransformDirty(parsedLock.layers);
+  check(dirty.has(255) && dirty.has(379), "collectTransformDirty 应把动画父级的整棵子树标脏");
+  recomposeWorld(parsedLock.layers, new Set([1, 2, 255, 379]));
+  check(
+    cStatic.origin[0] === 110 && cStatic.origin[1] === 120,
+    `lockTransforms 在静态父级移动后仍锁在初值 [110,120]，实得 [${cStatic.origin[0]},${cStatic.origin[1]}]`,
+  );
+  check(
+    cAnim.origin[0] === 10 && Math.abs(cAnim.origin[1] - (-508)) < 1e-6,
+    `lockTransforms 在动画祖先移动后必须跟随，实得 [${cAnim.origin[0]},${cAnim.origin[1]}]`,
+  );
+
+  // R2. particle-only 容器拷背景 + hdrActive rgba16f + getFrameTarget 跟随 groupTarget + hasBoundedFx + unique swap
+  const texAllocIfmts = [];
+  const texObj = { __tex: true };
+  let objId = 1;
+  let boundFbo = null;
+  let copyTexCount = 0;
+  let drawArraysCount = 0;
+  const fboDrawCounts = new Map();
+  const fakeGl = new Proxy(
+    {
+      TEXTURE0: 0x84c0, TEXTURE_2D: 0x0de1, RGBA: 0x1908, RGB: 0x1907, RED: 0x1903, RG: 0x8227,
+      RGBA8: 0x8058, RGB8: 0x8051, RGBA16F: 0x881a, HALF_FLOAT: 0x140b, R16F: 0x822d, RG16F: 0x822f,
+      UNSIGNED_BYTE: 0x1401, FLOAT: 0x1406, FRAMEBUFFER_COMPLETE: 0x8cd5,
+      ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88e4,
+      TRIANGLES: 0x0004, BLEND: 0x0be2, SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303, ONE: 1, ZERO: 0,
+      VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82,
+      COLOR_BUFFER_BIT: 0x4000, DEPTH_BUFFER_BIT: 0x0100, DEPTH_TEST: 0x0b71, CULL_FACE: 0x0b44,
+      FRAMEBUFFER: 0x8d40, READ_FRAMEBUFFER: 0x8ca8, DRAW_FRAMEBUFFER: 0x8ca9, RENDERBUFFER: 0x8d41,
+      MAX_TEXTURE_SIZE: 0x0d33, MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d, DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+    },
+    {
+      get(t, k) {
+        if (k in t) return t[k];
+        if (/^create(Shader|Program|VertexArray|Buffer|Framebuffer|Renderbuffer)$/.test(String(k))) {
+          return () => ({ __id: ++objId });
+        }
+        if (k === "createTexture") return () => ({ __tex: true, __id: ++objId });
+        if (k === "getUniformLocation") return () => ({ __loc: 1 });
+        if (k === "getShaderParameter") return () => true;
+        if (k === "getProgramParameter") return (_p, pn) => (pn === 0x8b82 ? true : 0);
+        if (k === "getShaderInfoLog" || k === "getProgramInfoLog") return () => "";
+        if (k === "getAttribLocation") return () => 0;
+        if (k === "getParameter") return (p) => (p === 0x8ca6 ? boundFbo : 2048);
+        if (k === "checkFramebufferStatus") return () => 0x8cd5;
+        if (k === "isContextLost" || k === "getError") return () => 0;
+        if (k === "getExtension") return (ext) => (ext === "KHR_parallel_shader_compile" ? null : {});
+        if (k === "bindFramebuffer") return (_target, fb) => { boundFbo = fb; };
+        if (k === "texImage2D") {
+          return (_target, _lvl, ifmt) => { texAllocIfmts.push(ifmt); };
+        }
+        if (k === "copyTexImage2D") {
+          return () => { copyTexCount++; };
+        }
+        if (k === "drawArrays") {
+          return () => {
+            drawArraysCount++;
+            const id = boundFbo ? boundFbo.__id : 0;
+            fboDrawCounts.set(id, (fboDrawCounts.get(id) || 0) + 1);
+          };
+        }
+        if (typeof k === "string" && /^[A-Z0-9_]+$/.test(k)) return 0x1000;
+        return () => {};
+      },
+    },
+  );
+  const canvas = { width: 64, height: 64, getContext: () => fakeGl, addEventListener: () => {}, removeEventListener: () => {} };
+  const renderer = createRenderer(canvas, {
+    shaderResolver: async (p) => (p.endsWith(".vert") ? "attribute vec3 a_Position; void main(){ gl_Position = vec4(a_Position, 1.0); }" : "void main(){ gl_FragColor = vec4(1.0); }"),
+  });
+  const particleTargets = [];
+  renderer.setParticleRenderer(
+    () => {},
+    (layerId) => { particleTargets.push({ layerId, target: renderer.getFrameTarget() }); },
+  );
+  const groupParticle = {
+    id: 212, name: "p", visible: true, particle: true, parentId: 164,
+    size: [32, 32], origin: [32, 32, 0], scale: [1, 1, 1], angles: [0, 0, 0],
+    color: [1, 1, 1], brightness: 1, alpha: 1, effects: [],
+  };
+  const groupImg = {
+    id: 90, name: "img", visible: true, parentId: 669,
+    size: [16, 16], origin: [32, 32, 0], scale: [1, 1, 1], angles: [0, 0, 0],
+    color: [1, 1, 1], brightness: 1, alpha: 1, tex: { glTex: texObj, w: 16, h: 16 }, effects: [],
+  };
+  const particleGroup = {
+    id: 164, name: "pg", visible: true, isContainer: true, hasChildren: true, childIds: [212],
+    copybackgroundExplicit: false, size: [64, 64], origin: [32, 32, 0], scale: [1, 1, 1], angles: [0, 0, 0],
+    color: [1, 1, 1], brightness: 1, alpha: 1,
+    effects: [{
+      file: "effects/fluidsimulation/effect.json",
+      visible: true,
+      fbos: [
+        { name: "_rt_A", scale: 1, format: "rgba8888", unique: true },
+        { name: "_rt_B", scale: 1, format: "rgba8888", unique: true },
+      ],
+      materialPasses: [
+        { shader: "dummy", target: "_rt_A" },
+        { swapCommand: true, source: "_rt_A", target: "_rt_B" },
+        { shader: "dummy" },
+      ],
+    }],
+  };
+  const boundedGroup = {
+    id: 669, name: "bg", visible: true, isContainer: true, hasChildren: true, childIds: [90],
+    size: [64, 64], origin: [32, 32, 0], scale: [1, 1, 1], angles: [0, 0, 0],
+    color: [1, 1, 1], brightness: 1, alpha: 1,
+    effects: [{ file: "effects/opacity/effect.json", visible: false, materialPasses: [] }],
+  };
+  const hdrScene = {
+    size: [64, 64],
+    general: { hdr: true, ambientcolor: [1, 1, 1], clearcolor: [0, 0, 0], orthogonalprojection: { width: 64, height: 64 }, cameraparallax: false },
+    camera: { origin: [32, 32, 0], eye: [32, 32, 0], center: [32, 32, 0], up: [0, 1, 0], zoom: 1, fov: 45, nearz: 0.1, farz: 1000 },
+    layers: [groupParticle, particleGroup, groupImg, boundedGroup],
+  };
+  await renderer.render(hdrScene, 0);
+  const tagAfterFrame1 = particleGroup._uniqueFboTags?.get("_rt_A");
+  await renderer.render(hdrScene, 0.016);
+  const tagAfterFrame2 = particleGroup._uniqueFboTags?.get("_rt_A");
+  const p212Hit = particleTargets.find((x) => x.layerId === 212);
+  check(!!p212Hit && p212Hit.target !== null && p212Hit.target.__id !== 1, `粒子子层渲染时 getFrameTarget 应返回组 FBO 而非主缓冲（实得 ${JSON.stringify(p212Hit)}）`);
+  check(texAllocIfmts.includes(fakeGl.RGBA16F), "hdrActive 时组/乒乓 FBO 必须包含 RGBA16F 分配");
+  const nonMainDraws = [...fboDrawCounts.entries()].filter(([id]) => id > 1).reduce((s, [, n]) => s + n, 0);
+  check(drawArraysCount > 0 && nonMainDraws >= 2, `particle-only 与 hasBoundedFx 容器都应往非主 FBO 绘制（draw=${drawArraysCount}, nonMain=${nonMainDraws}）`);
+  check(tagAfterFrame1 === "164:_rt_B" && tagAfterFrame2 === "164:_rt_A", `unique FBO swap 必须在 _uniqueFboTags 跨帧持久化（frame1=${tagAfterFrame1}, frame2=${tagAfterFrame2}）`);
+  check(copyTexCount === 0, `hdrActive 下 drawBackdropToFBO 不得退化到 copyTexImage2D（应直采 hdrSceneFbo，实际 copyTexCount=${copyTexCount}）`);
+
+  // R3. worldSpace 粒子系统在 composelayer 组内按容器逆变换映射进 groupFBO
+  const { ParticleSystem } = await imp("renderer/vendor/we-scene/render/particles.js");
+  let wsInstanceVerts = null;
+  const wsGl = new Proxy(fakeGl, {
+    get(t, k) {
+      if (k === "bufferData") {
+        return (target, buf) => {
+          if (target === fakeGl.ARRAY_BUFFER && ArrayBuffer.isView(buf) && buf.byteLength === 72) {
+            wsInstanceVerts = new Float32Array(buf);
+          }
+        };
+      }
+      if (k === "getAttribLocation") return () => 0;
+      if (k === "getUniformLocation") return () => ({});
+      return Reflect.get(t, k);
+    },
+  });
+  const psWs = new ParticleSystem(
+    wsGl,
+    { maxcount: 4, flags: 1, emitter: [], initializer: [], operator: [], renderer: [{ name: "sprite" }] },
+    {},
+    { id: 99, origin: [100, 100, 0], scale: [1, 1, 1], angles: [0, 0, 0] },
+  );
+  psWs._ready = true;
+  psWs.texture = { glTex: {}, width: 16, height: 16 };
+  const wp = psWs.pool[0];
+  wp.alive = true; wp.life = 5; wp.age = 0.1; wp.x = 120; wp.y = 110; wp.z = 0; wp.size = 20; wp.alpha = 1; wp.r = 1; wp.g = 1; wp.b = 1;
+  psWs._groupXform = { cx: 100, cy: 100, csx: 2, csy: 2, cang: 0, gw: 80, gh: 60 };
+  psWs.render(new Float32Array(16), 80, 60, 80, 60);
+  psWs._groupXform = null;
+  check(
+    wsInstanceVerts && Math.abs(wsInstanceVerts[0] - 50) < 1e-4 && Math.abs(wsInstanceVerts[1] - 25) < 1e-4 && Math.abs(wsInstanceVerts[3] - 10) < 1e-4,
+    `worldSpace 粒子在组内须经 groupXform 映射（期望 center=(50,25), size=10，实得 ${wsInstanceVerts ? [wsInstanceVerts[0], wsInstanceVerts[1], wsInstanceVerts[3]] : null}）`,
+  );
 }
 
 if (errors.length) {

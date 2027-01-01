@@ -41,6 +41,7 @@ export async function startApp(opts: Omit<ServeOptions, "siteDir" | "webShimPath
     siteDir: join(here, "site"),
     webShimPath: join(here, "web-shim.js"),
     propsDir: join(homedir(), ".webwallgl", "props"),
+    configFile: join(homedir(), ".webwallgl", "config.json"),
     bridgeMissingHint: MISSING_HINT[plan],
     ...opts,
   });

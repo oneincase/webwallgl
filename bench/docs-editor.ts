@@ -160,8 +160,8 @@ export const EDITOR_DOC: DocSection[] = [
       {
         k: "p",
         v: {
-          zh: "右栏另外两个标签：「壁纸配置」调壁纸库条目的自定义属性（只记在本机，场景壁纸即时生效，网页 / 视频壁纸会重新加载；勾「显示条件隐藏项」可看到被条件隐藏的项）；「渲染」是全局的帧率上限、音量、抗锯齿 / 粒子 / 后处理档位与「系统实况」开关，改动即时生效、不写进工程（见「系统实况与媒体」）。",
-          en: "The other two right-hand tabs: \"Wallpaper config\" edits a library item's custom properties (stored on this machine, live for scenes, web / video wallpapers reload; tick \"Show hidden\" to see condition-hidden entries); \"Render\" holds the global FPS cap, volume, anti-aliasing / particle / post-processing levels and the \"System live\" switch — applied instantly, never written into the project (see \"System live and media\").",
+          zh: "右栏「壁纸配置」调壁纸库条目的自定义属性（只记在本机，场景壁纸即时生效，网页 / 视频壁纸会重新加载；勾「显示条件隐藏项」可看到被条件隐藏的项）；视口工具条里的「渲染选项」是全局偏好（帧率上限、音量、抗锯齿 / 粒子 / 后处理档位、「系统实况」开关，以及指向本机 Wallpaper Engine 软件 / `assets` 目录的「WE 官方软件资产」引用），改动即时生效、不写进工程。",
+          en: "Right-side \"Wallpaper config\" edits a library item's custom properties (stored on this machine, live for scenes, web / video wallpapers reload; tick \"Show hidden\" to see condition-hidden entries); \"Render options\" on the viewport bar holds global preferences (FPS cap, volume, anti-aliasing / particle / post-processing levels, \"System live\", and the \"WE stock assets\" folder pointing at your local Wallpaper Engine installation or its `assets` folder) — applied instantly, never written into the project.",
         },
       },
     ],

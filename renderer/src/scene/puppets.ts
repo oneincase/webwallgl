@@ -945,25 +945,20 @@ export async function mountPuppetsAndTextStage(
         }
         textLayerText.set(layer.name || "", String(layer.text ?? ""));
         if (layer.textAnchor !== "center" && layer.size[0] > 0 && layer.size[1] > 0) {
-          const hw = (layer.size[0] * (layer.scale[0] || 1)) / 2;
-          const hh = (layer.size[1] * (layer.scale[1] || 1)) / 2;
           const a = String(layer.textAnchor || "");
-          let adx = 0;
-          let ady = 0;
-          if (a.includes("left")) adx += hw;
-          if (a.includes("right")) adx -= hw;
-          if (a.includes("top")) ady -= hh;
-          if (a.includes("bottom")) ady += hh;
+          let sx = 0;
+          let sy = 0;
+          if (a.includes("left")) sx += 1;
+          if (a.includes("right")) sx -= 1;
+          if (a.includes("top")) sy -= 1;
+          if (a.includes("bottom")) sy += 1;
           if (a === "none") {
             const p = wtext.anchorNonePlacement(layer.textHAlign, layer.textVAlign, layer.size[0], layer.size[1]);
-            adx += p.sx * hw;
-            ady += p.sy * hh;
+            sx += p.sx;
+            sy += p.sy;
           }
-          layer.origin[0] += adx;
-          layer.origin[1] += ady;
-          if (layer.localOrigin) {
-            layer.localOrigin[0] += adx;
-            layer.localOrigin[1] += ady;
+          if (sx !== 0 || sy !== 0) {
+            layer.textAnchorOffset = [(sx * layer.size[0]) / 2, (sy * layer.size[1]) / 2];
           }
         }
         const em0 = TEXT_EM_SCALE * Math.max(1, layer.textPointsize ?? 1);
@@ -1071,7 +1066,12 @@ export async function mountPuppetsAndTextStage(
         if (!layer.visible) continue;
         const pts = Math.max(1, it.sandbox ? it.sandbox.thisLayer.pointsize : layer.textPointsize);
         const fontPath = (it.sandbox && it.sandbox.thisLayer.font) || layer.textFont || "";
-        const key = `${content}\u0000${pts}\u0000${fontPath}\u0000${layer.alpha}\u0000${layer.textCastshadow}\u0000${layer.textMaxwidth || 0}\u0000${layer.limitwidth ? 1 : 0}\u0000${layer.maxrows || 0}\u0000${layer.limitrows ? 1 : 0}`;
+        const opq = !!layer.textOpaquebackground;
+        const bgCol = opq ? (layer.textBackgroundcolor || [0, 0, 0]).join(",") : "";
+        const fgKey = opq
+          ? `${(layer.textColor || layer.color || []).join(",")}\u0000${layer.alpha}\u0000${bgCol}`
+          : "";
+        const key = `${content}\u0000${pts}\u0000${fontPath}\u0000${layer.textCastshadow}\u0000${layer.textMaxwidth || 0}\u0000${layer.textLimitwidth ? 1 : 0}\u0000${layer.textMaxrows || 0}\u0000${layer.textLimitrows ? 1 : 0}\u0000${layer.textLimituseellipsis ? 1 : 0}\u0000${fgKey}`;
         if (it.lastKey === key) continue;
         it.lastKey = key;
         try {
@@ -1160,14 +1160,14 @@ export async function mountPuppetsAndTextStage(
           ctx.translate(M, M);
           wtext.drawTextLayer(ctx, layout, {
             font: fontCss,
-            color: layer.textColor,
-            alpha: layer.alpha,
-            brightness: layer.brightness,
+            color: opq ? (layer.textColor || layer.color || [1, 1, 1]) : [1, 1, 1],
+            alpha: opq ? layer.alpha : 1,
+            brightness: 1,
             spacing,
             pointsize: em,
-            opaquebackground: !!layer.textOpaquebackground,
+            opaquebackground: opq,
             backgroundcolor: layer.textBackgroundcolor,
-            backgroundbrightness: layer.textBackgroundbrightness,
+            backgroundbrightness: 1,
             castshadow: !!layer.textCastshadow,
           });
           const entry = it.entry;

@@ -99,8 +99,22 @@ export function layerCullBoundsOf(layer, cam, parallaxCtx) {
     halfW = rw
     halfH = rh
   }
-  const cx = layer.origin[0]
-  const cy = cam.projH - layer.origin[1]
+  let cx = layer.origin[0]
+  let cy = cam.projH - layer.origin[1]
+  const ao = layer.textAnchorOffset
+  if (ao && (ao[0] || ao[1])) {
+    const lx = ao[0] * layer.scale[0]
+    const ly = -ao[1] * layer.scale[1]
+    if (ang !== 0) {
+      const ca = Math.cos(-ang)
+      const sa = Math.sin(-ang)
+      cx += lx * ca - ly * sa
+      cy += lx * sa + ly * ca
+    } else {
+      cx += lx
+      cy += ly
+    }
+  }
   let margin = 64
   if (layer.parallaxDepthOwn || layer.parallaxDepth || layer.parallaxDepthProp) {
     if (parallaxCtx.active && parallaxCtx.mode === 'mirage') {
@@ -161,6 +175,7 @@ export function createCameraTransformController(parallaxCtx) {
   }
 
   function spriteFrameBasis(layer, texObj, time) {
+    layer.spritePageGlTex = null
     if (!layer.spriteSheet) return null
     const frames = texObj && texObj.frames
     const list = Array.isArray(frames) ? frames : frames && frames.list
@@ -212,11 +227,15 @@ export function createCameraTransformController(parallaxCtx) {
     layer.spriteFrameIndex = idx
 
     const f = list[idx]
+    const page = texObj.pages && f && f.imageId !== undefined ? texObj.pages[f.imageId] : null
+    layer.spritePageGlTex = page ? page.glTex : null
+    const pageW = (page && page.width) || texW
+    const pageH = (page && page.height) || texH
     const uX = f.uDir ? f.uDir[0] : f.width
     const uY = f.uDir ? f.uDir[1] : 0
     const vX = f.vDir ? f.vDir[0] : 0
     const vY = f.vDir ? f.vDir[1] : f.height
-    return [f.x / texW, f.y / texH, uX / texW, uY / texH, vX / texW, vY / texH]
+    return [f.x / pageW, f.y / pageH, uX / pageW, uY / pageH, vX / pageW, vY / pageH]
   }
 
   function layerModelMatrix(layer, cam) {
@@ -230,12 +249,14 @@ export function createCameraTransformController(parallaxCtx) {
     const persp = !!(cam && cam.perspective)
     const sky = !!(persp && layer.isSkybox && eye)
     const rec = modelMatrixCache.get(layer)
+    const ao = layer.textAnchorOffset
     if (rec &&
       rec.ox === o[0] && rec.oy === o[1] && rec.oz === o[2] &&
       rec.sx === sz[0] && rec.sy === sz[1] &&
       rec.scx === sc[0] && rec.scy === sc[1] && rec.scz === sc[2] &&
       rec.ax === ang[0] && rec.ay === ang[1] && rec.az === ang[2] &&
       rec.align === (layer.alignment || '') &&
+      rec.tox === (ao ? ao[0] : 0) && rec.toy === (ao ? ao[1] : 0) &&
       rec.layerPersp === !!layer.perspective &&
       rec.camPersp === persp &&
       rec.projH === (cam ? cam.projH : 0) &&
@@ -273,6 +294,9 @@ export function createCameraTransformController(parallaxCtx) {
         if (layer.angles[0]) m = mat4RotateX(m, layer.angles[0])
       }
     }
+    if (ao && (ao[0] || ao[1])) {
+      m = mat4Translate(m, ao[0] * layer.scale[0], -ao[1] * layer.scale[1], 0)
+    }
     const a = ALIGN[layer.alignment] || [0.5, 0.5]
     if (a[0] !== 0.5 || a[1] !== 0.5) {
       m = mat4Translate(m, (0.5 - a[0]) * w, (0.5 - a[1]) * h, 0)
@@ -284,6 +308,7 @@ export function createCameraTransformController(parallaxCtx) {
     next.scx = sc[0]; next.scy = sc[1]; next.scz = sc[2]
     next.ax = ang[0]; next.ay = ang[1]; next.az = ang[2]
     next.align = layer.alignment || ''
+    next.tox = ao ? ao[0] : 0; next.toy = ao ? ao[1] : 0
     next.layerPersp = !!layer.perspective
     next.camPersp = persp
     next.projH = cam ? cam.projH : 0

@@ -79,6 +79,9 @@ console.log('\n【1. OBB hit-test】')
     // 锚点偏移单位是**像素**（乘 w/h），且 x 取 (0.5-ax)：mat4Scale 在它右侧，
     // 放大不到这句平移。写成局部 quad 单位等于没偏（柱子沉出画面）。
     if (a[0] !== 0.5 || a[1] !== 0.5) m = mat4Translate(m, (0.5 - a[0]) * w, (0.5 - a[1]) * h, 0)
+    if (layer.textAnchorOffset && (layer.textAnchorOffset[0] || layer.textAnchorOffset[1])) {
+      m = mat4Translate(m, layer.textAnchorOffset[0] * layer.scale[0], -layer.textAnchorOffset[1] * layer.scale[1], 0)
+    }
     m = mat4Scale(m, w, h, 1)
     return mat4TransformPoint(m, lx, ly, 0)
   }
@@ -90,6 +93,7 @@ console.log('\n【1. OBB hit-test】')
     ['alignment=bottom（音频条基准）', L({ origin: [900, 200, 0], size: [60, 300], alignment: 'bottom' })],
     ['alignment=topleft+旋转', L({ origin: [100, 100, 0], size: [120, 90], angles: [0, 0, 0.4], alignment: 'topleft' })],
     ['alignment=right+缩放', L({ origin: [700, 300, 0], size: [150, 60], scale: [2, 1, 1], angles: [0, 0, -0.3], alignment: 'right' })],
+    ['textAnchorOffset+旋转+缩放', L({ origin: [420, 620, 0], size: [100, 60], scale: [1.5, 2, 1], angles: [0, 0, -0.3], textAnchorOffset: [0, 30] })],
     ['对象视差', L({ origin: [640, 540, 0], size: [300, 200], angles: [0, 0, 0.2], parallaxDepth: [1, 1] }), [40, -25]],
   ]
   let worst = 0
@@ -2385,17 +2389,19 @@ console.log('\n【10. 隐形点击区（Solid 层 visible:false 仍收 cursor �
   for (const alignment of Object.keys(ALIGN_TABLE)) {
     for (const ang of [0, 0.4, -1.3, Math.PI]) {
       for (const parallaxDepth of [null, [0.5, 1.2]]) {
-        const layer = {
-          origin: [700, 300, 0], size: [320, 180], scale: [1.5, 0.75, 1],
-          angles: [0, 0, ang], alignment, parallaxDepth,
+        for (const textAnchorOffset of [[0, 0], [-45, 27]]) {
+          const layer = {
+            origin: [700, 300, 0], size: [320, 180], scale: [1.5, 0.75, 1],
+            angles: [0, 0, ang], alignment, parallaxDepth, textAnchorOffset,
+          }
+          const q = layerQuadWorld(layer, projH, ALIGN_TABLE, parallaxCtx)
+          if (!q.corners) { fail(`layerQuadWorld：有尺寸的层不该缺四角（${alignment}）`); continue }
+          q.corners.forEach(([wx, wy], i) => {
+            const loc = worldToLayerLocal(layer, wx, wy, projH, 0, 0, ALIGN_TABLE, null, parallaxCtx)
+            worst = Math.max(worst, Math.abs(loc.lx - want[i][0]), Math.abs(loc.ly - want[i][1]))
+          })
+          cases++
         }
-        const q = layerQuadWorld(layer, projH, ALIGN_TABLE, parallaxCtx)
-        if (!q.corners) { fail(`layerQuadWorld：有尺寸的层不该缺四角（${alignment}）`); continue }
-        q.corners.forEach(([wx, wy], i) => {
-          const loc = worldToLayerLocal(layer, wx, wy, projH, 0, 0, ALIGN_TABLE, null, parallaxCtx)
-          worst = Math.max(worst, Math.abs(loc.lx - want[i][0]), Math.abs(loc.ly - want[i][1]))
-        })
-        cases++
       }
     }
   }

@@ -20,13 +20,13 @@ const RENDERER_FORBIDDEN_REF = /(?:fsr31|video-webcodecs|tex-write|editor|codemi
 const BUDGETS = {
   lib: {
     "dist/lib/webwallgl.mjs": 1500 * 1024,
-    "dist/lib/webwallgl.global.min.js": 1380 * 1024,
+    "dist/lib/webwallgl.global.min.js": 1410 * 1024,
     "dist/lib-core/webwallgl-core.mjs": 35 * 1024,
     "dist/lib-editor/webwallgl-editor.mjs": 260 * 1024,
   },
-  // 含 3.5.0 修复（ropetrail TRIANGLE_STRIP / 1527827385 伪 TEXS 裁剪 / gpu-timer / PR #38 BGM 延迟路由），
-  // 未压缩 eager ESM 实测 ~1503 kB，放宽至 1.5 MiB（压缩后 UMD 仍严卡 1380 kB 以内）
-  maxPlayerEagerBytes: 1536 * 1024,
+  // 含 3.6.0 对账与壁纸修复（排版/脚本/粒子组 HDR / 3189665546 直通 PNG 烘焙 / 2292075934 TEXS 列宽恢复 / 3232289987 挂件刚体跟随），
+  // 未压缩 eager ESM 实测 ~1551 kB、压缩 UMD ~1396 kB，对应放宽至 1568 / 1410 kB
+  maxPlayerEagerBytes: 1568 * 1024,
   maxSingleAssetChunkBytes: 500 * 1000,
   maxTotalAssetJsBytes: 3600 * 1024,
   maxEditorEagerChunkBytes: 360 * 1024,

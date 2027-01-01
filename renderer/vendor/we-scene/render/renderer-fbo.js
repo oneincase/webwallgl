@@ -45,7 +45,7 @@ export function collectGroupDescendantIds(layer, layerById, out) {
   if (!layerById) return out
   for (const id of layer.childIds || []) {
     const child = layerById.get(id)
-    if (!child || child.particle || child.isPostProcess) continue
+    if (!child || child.isPostProcess) continue
     out.add(id)
     collectGroupDescendantIds(child, layerById, out)
   }
@@ -426,15 +426,24 @@ export function createFboSystem(gl, glReg, deps) {
 
   function backdropForDraw(width, height) {
     const bd = captureBackdrop(width, height)
+    const blitScratchBackdrop = (srcFbo, w, h, tag, fmt) => {
+      const prevFbo = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING)
+      const scratch = getFBO(w, h, tag, fmt)
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, srcFbo)
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scratch.fbo)
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null)
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo)
+      return scratch.tex
+    }
+    const groupTarget = deps.getGroupTarget()
+    if (groupTarget && bd === groupTarget.fbo.tex) {
+      return blitScratchBackdrop(groupTarget.fbo.fbo, groupTarget.w, groupTarget.h, 'groupBackdrop', deps.getHdrActive() ? 'rgba161616f' : undefined)
+    }
     const hdrActive = deps.getHdrActive()
     if (!(hdrActive && hdrSceneFbo && bd === hdrSceneFbo.tex)) return bd
-    const scratch = getFBO(width, height, 'hdrBackdrop')
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, hdrSceneFbo.fbo)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scratch.fbo)
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST)
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null)
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null)
-    return scratch.tex
+    return blitScratchBackdrop(hdrSceneFbo.fbo, width, height, 'hdrBackdrop', 'rgba161616f')
   }
 
   function applyBloomPost(p, width, height) {

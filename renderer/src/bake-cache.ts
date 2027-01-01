@@ -20,7 +20,7 @@
  * （实测 100~170MB 的上传只要 36~98ms），贵的恰恰是解码。
  */
 
-export const BAKE_VERSION = 1;
+export const BAKE_VERSION = 2;
 
 /** 缓存后端：get/set 一个 PNG Blob。宿主可换实现（例如存到自己的目录） */
 export type BakeCache = {
@@ -93,7 +93,7 @@ export function quickHash(u8: Uint8Array): string {
 }
 
 /**
- * 缓存键：`bake3/v1/<壁纸指纹>/<贴图指纹>/<档位>`。
+ * 缓存键：`bake3/v2/<壁纸指纹>/<贴图指纹>/<档位>`。
  *
  * 档位（资源倍率 R）进键；图层足迹不进键（同一档在小窗上烘出来会更小）。
  * 消费端只允许把缓存**缩小**到本次目标，比目标更小的条目必须当未命中重解，
@@ -122,22 +122,201 @@ export function bakeCacheKey(parts: {
   return `bake3/v${BAKE_VERSION}/${wall}/${tex}/${tier}`;
 }
 
-/** 把最终位图编成 PNG（缓存产物）。PNG 无损 —— 这是像素等价的前提 */
-export function bitmapToPngBlob(bmp: ImageBitmap): Promise<Blob | null> {
-  return new Promise((resolve) => {
+const PNG_SIG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+const PNG_CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function pngChunk(typeStr: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = typeStr.charCodeAt(i);
+  out.set(data, 8);
+  let c = 0xffffffff;
+  for (let i = 4; i < 8 + data.length; i++) c = PNG_CRC_TABLE[(c ^ out[i]) & 0xff] ^ (c >>> 8);
+  dv.setUint32(8 + data.length, (c ^ 0xffffffff) >>> 0);
+  return out;
+}
+
+function adler32(buf: Uint8Array): number {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < buf.length; ) {
+    const end = Math.min(buf.length, i + 5552);
+    for (; i < end; i++) {
+      a += buf[i];
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
+function deflateZlibStored(raw: Uint8Array): Uint8Array {
+  const maxBlock = 65535;
+  const blocks = Math.max(1, Math.ceil(raw.length / maxBlock));
+  const out = new Uint8Array(2 + raw.length + blocks * 5 + 4);
+  out[0] = 0x78;
+  out[1] = 0x01;
+  let p = 2;
+  let off = 0;
+  for (let b = 0; b < blocks; b++) {
+    const len = Math.min(maxBlock, raw.length - off);
+    const last = b === blocks - 1 ? 1 : 0;
+    out[p++] = last;
+    out[p++] = len & 0xff;
+    out[p++] = (len >>> 8) & 0xff;
+    const nlen = (~len) & 0xffff;
+    out[p++] = nlen & 0xff;
+    out[p++] = (nlen >>> 8) & 0xff;
+    out.set(raw.subarray(off, off + len), p);
+    p += len;
+    off += len;
+  }
+  new DataView(out.buffer, p, 4).setUint32(0, adler32(raw));
+  return out;
+}
+
+async function deflateZlib(raw: Uint8Array): Promise<Uint8Array> {
+  const CS = (globalThis as { CompressionStream?: new (fmt: string) => TransformStream<Uint8Array, Uint8Array> }).CompressionStream;
+  if (typeof CS === "function") {
+    const cs = new CS("deflate");
+    const writer = cs.writable.getWriter();
+    const readBuf = new Response(cs.readable).arrayBuffer();
+    await writer.write(raw);
+    await writer.close();
+    return new Uint8Array(await readBuf);
+  }
+  return deflateZlibStored(raw);
+}
+
+/**
+ * 把直通 RGBA8 像素无损编成 PNG Blob。
+ * 不经过 2D `<canvas>`（2D 上下文强制预乘并抹掉 `A=0` 像素的 RGB，3189665546 剑光在第二次加载命中缓存时撕出黑边与白块）。
+ */
+export async function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Promise<Blob> {
+  const stride = width * 4;
+  const raw = new Uint8Array((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const srcOff = y * stride;
+    const dstOff = y * (stride + 1);
+    raw[dstOff] = 1; // Sub filter（无损减左邻，字节模 256）
+    for (let x = 0; x < stride; x++) {
+      const left = x >= 4 ? rgba[srcOff + x - 4] : 0;
+      raw[dstOff + 1 + x] = (rgba[srcOff + x] - left) & 0xff;
+    }
+  }
+  const idat = await deflateZlib(raw);
+  const ihdr = new Uint8Array(13);
+  const dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, width);
+  dv.setUint32(4, height);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return new Blob(
+    [
+      PNG_SIG as BlobPart,
+      pngChunk("IHDR", ihdr) as BlobPart,
+      pngChunk("IDAT", idat) as BlobPart,
+      pngChunk("IEND", new Uint8Array(0)) as BlobPart,
+    ],
+    { type: "image/png" },
+  );
+}
+
+function readBitmapStraightRgba(
+  bmp: ImageBitmap,
+  gl?: WebGL2RenderingContext | WebGLRenderingContext | null,
+  glTex?: WebGLTexture | null,
+): Uint8Array | null {
+  let ctx = gl && !gl.isContextLost() ? gl : null;
+  let ownedLose: { loseContext?: () => void } | null = null;
+  if (!ctx) {
     try {
       const cv = document.createElement("canvas");
-      cv.width = bmp.width;
-      cv.height = bmp.height;
-      const ctx = cv.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return resolve(null);
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      ctx.drawImage(bmp, 0, 0);
-      cv.toBlob((b) => resolve(b), "image/png");
+      cv.width = 1;
+      cv.height = 1;
+      ctx =
+        (cv.getContext("webgl2", { premultipliedAlpha: false }) as WebGL2RenderingContext | null) ??
+        (cv.getContext("webgl", { premultipliedAlpha: false }) as WebGLRenderingContext | null);
+      ownedLose = ctx?.getExtension("WEBGL_lose_context") as { loseContext?: () => void } | null;
     } catch {
-      resolve(null);
+      ctx = null;
     }
-  });
+  }
+  if (!ctx) return null;
+
+  const w = bmp.width;
+  const h = bmp.height;
+  const prevFbo = ctx.getParameter(ctx.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+  const prevTex = ctx.getParameter(ctx.TEXTURE_BINDING_2D) as WebGLTexture | null;
+  const prevPackAlign = ctx.getParameter(ctx.PACK_ALIGNMENT) as number;
+  const prevUnpackPremul = ctx.getParameter(ctx.UNPACK_PREMULTIPLY_ALPHA_WEBGL) as boolean;
+  let fbo: WebGLFramebuffer | null = null;
+  let tempTex: WebGLTexture | null = null;
+
+  const tryReadTex = (tex: WebGLTexture): Uint8Array | null => {
+    ctx!.bindFramebuffer(ctx!.FRAMEBUFFER, fbo);
+    ctx!.framebufferTexture2D(ctx!.FRAMEBUFFER, ctx!.COLOR_ATTACHMENT0, ctx!.TEXTURE_2D, tex, 0);
+    if (ctx!.checkFramebufferStatus(ctx!.FRAMEBUFFER) !== ctx!.FRAMEBUFFER_COMPLETE) return null;
+    ctx!.pixelStorei(ctx!.PACK_ALIGNMENT, 1);
+    const out = new Uint8Array(w * h * 4);
+    ctx!.readPixels(0, 0, w, h, ctx!.RGBA, ctx!.UNSIGNED_BYTE, out);
+    return out;
+  };
+
+  try {
+    fbo = ctx.createFramebuffer();
+    if (!fbo) return null;
+    if (glTex && ctx.isTexture(glTex)) {
+      const direct = tryReadTex(glTex);
+      if (direct) return direct;
+    }
+    tempTex = ctx.createTexture();
+    if (!tempTex) return null;
+    ctx.bindTexture(ctx.TEXTURE_2D, tempTex);
+    ctx.pixelStorei(ctx.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, ctx.RGBA, ctx.UNSIGNED_BYTE, bmp);
+    return tryReadTex(tempTex);
+  } catch {
+    return null;
+  } finally {
+    try {
+      ctx.bindFramebuffer(ctx.FRAMEBUFFER, prevFbo);
+      ctx.bindTexture(ctx.TEXTURE_2D, prevTex);
+      ctx.pixelStorei(ctx.PACK_ALIGNMENT, prevPackAlign);
+      ctx.pixelStorei(ctx.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevUnpackPremul);
+      if (tempTex) ctx.deleteTexture(tempTex);
+      if (fbo) ctx.deleteFramebuffer(fbo);
+      ownedLose?.loseContext?.();
+    } catch {
+      /* 清理尽力即可 */
+    }
+  }
+}
+
+/** 把最终位图编成无损直通 RGBA PNG（不经 premultiplied 2D canvas，逐位保真） */
+export async function bitmapToPngBlob(
+  bmp: ImageBitmap,
+  gl?: WebGL2RenderingContext | WebGLRenderingContext | null,
+  glTex?: WebGLTexture | null,
+): Promise<Blob | null> {
+  try {
+    const rgba = readBitmapStraightRgba(bmp, gl, glTex);
+    if (!rgba) return null;
+    return await encodeRgbaPng(bmp.width, bmp.height, rgba);
+  } catch {
+    return null;
+  }
 }
 
 /**
